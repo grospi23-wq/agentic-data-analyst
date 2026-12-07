@@ -49,6 +49,7 @@ from lib.path_utils import resolve_file_path, resolve_sql_connection
 from lib.data_discovery_lib import load_file_discovery, read_sql_frame, run_sql_discovery, GlobalDiscoveryMap
 from lib.joins import JoinBatch, JoinError, run_join_plan
 from lib.population import PopulationError, PopulationOverrides, frame_digest
+from lib.profile_payload import model_profile
 from lib.presentation import default_layout, resolve_layout, reviewed_sections
 from lib.validation import Attempt, EvidenceLedger, Metric, Review, check_claims, render_claims, retry_review_context
 from execution_backend import CodeExecutionBackend
@@ -228,8 +229,7 @@ async def _shared_phase5_synthesis(
     """Keep the report, evidence and decision together throughout each attempt."""
     template = _load_specialist_prompt(strategy.specialist_type)
     schema_context = "\n".join(f"{name!r}: {list(df.columns)}" for name, df in deps.dfs.items())
-    profiles = {k: v.model_dump(exclude={"outliers": {"__all__": {"sample_values"}}})
-                for k, v in combined_reports.items()}
+    profiles = {k: model_profile(v) for k, v in combined_reports.items()}
     initial = pb.build_analyst_mission_prompt(
         template, strategy.business_hypothesis, strategy.primary_questions,
         json.dumps(profiles), schema_context, strategy.analysis_mode, strategy.cross_sheet_hypothesis,
