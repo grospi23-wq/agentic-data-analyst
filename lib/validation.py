@@ -162,6 +162,42 @@ class EvidenceLedger:
                 self.add(Evidence("profiler", "computed", name, column, count, rows, spec=spec, result=result))
 
 
+def retry_review_context(previous: "Attempt", current: "Attempt") -> dict:
+    """Project the previous review for the retry prompt; Attempt.review_payload() itself is unchanged.
+
+    Historical populations and join audits are omitted only when identical to the current ones.
+    Historical profiler records whose payload (ignoring ID and attempt binding) exactly equals exactly one
+    current profiler record are replaced by an explicit historical-to-current ID mapping. Every other
+    record, including all measurements, is retained. Historical IDs are context only, never citable.
+    """
+    old, new = previous.review_payload(), current.review_payload()
+    context = dict(old)
+    omitted = [key for key in ("populations", "join_audits") if old[key] == new[key]]
+    for key in omitted:
+        del context[key]
+    def canon(item: dict) -> str:
+        return json.dumps({k: v for k, v in item.items() if k != "attempt_id"}, sort_keys=True)
+    index: dict[str, list[str]] = {}
+    for key, item in new["evidence"].items():
+        if item["source"] == "profiler":
+            index.setdefault(canon(item), []).append(key)
+    mapping, kept = {}, {}
+    for key, item in old["evidence"].items():
+        match = index.get(canon(item), []) if item["source"] == "profiler" else []
+        if len(match) == 1:
+            mapping[key] = match[0]
+        else:
+            kept[key] = item
+    del context["evidence"]
+    context["historical_evidence"] = kept
+    context["historical_profiler_evidence_to_current_id"] = mapping
+    context["omitted_identical_to_current"] = omitted
+    context["historical_context_notice"] = (
+        "Historical evidence IDs and mapping keys are not valid for citation. Mapping values identify current profiler evidence. "
+        "Cite only IDs from the current evidence catalog or issue new measurements.")
+    return context
+
+
 VALIDATION_SCOPE = (
     "Cited aggregates, group comparisons, dispersion, quartiles, outliers and Pearson association are recomputed on the stated population. "
     "Prose, including quantities in words, receives Critic review."

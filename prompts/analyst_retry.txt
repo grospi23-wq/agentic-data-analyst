@@ -1,5 +1,5 @@
 Revise the preceding attempt using its actual decision, scope-check failures and stage diagnostics.
-Previous evidence is historical context. Use current profiler evidence IDs or recalculate with
+Previous evidence is historical context; identical populations and join audits are omitted, and identical profiler records are replaced by a historical-to-current ID map. Use current evidence IDs or recalculate with
 measure_table in the current attempt. Repeat each mandatory specification as required, including
 its exact predicates, grain, groups, comparison operands, statistical method and denominator.
 For missing group-key or event-rate denominator policies, choose a complete matching specification

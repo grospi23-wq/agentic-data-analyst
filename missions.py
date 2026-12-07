@@ -50,7 +50,7 @@ from lib.data_discovery_lib import load_file_discovery, read_sql_frame, run_sql_
 from lib.joins import JoinBatch, JoinError, run_join_plan
 from lib.population import PopulationError, PopulationOverrides, frame_digest
 from lib.presentation import default_layout, resolve_layout, reviewed_sections
-from lib.validation import Attempt, EvidenceLedger, Metric, Review, check_claims, render_claims
+from lib.validation import Attempt, EvidenceLedger, Metric, Review, check_claims, render_claims, retry_review_context
 from execution_backend import CodeExecutionBackend
 from sqlalchemy import text
 
@@ -264,7 +264,7 @@ async def _shared_phase5_synthesis(
             prompt += "\n" + pb.build_retry_prompt(
                 _ANALYST_RETRY_TEMPLATE,
                 json.dumps({"failure": previous.error, "decision": decision.model_dump() if decision else None}),
-                json.dumps(previous.review_payload()),
+                json.dumps(retry_review_context(previous, attempt)),
             )
         repeat = [json.loads(key) for key in sorted(required_measurements)]
         prompt += "\nMeasurements to repeat in this attempt: " + json.dumps(repeat)
