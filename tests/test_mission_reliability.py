@@ -18,9 +18,21 @@ from execution_backend import AsyncSandbox, LocalExecBackend
 from memory_manager import MemoryManager
 from schema import (
     AggregateClaim, AnalysisStrategy, AnalystOutput, CriticReport, JoinInstruction, MultiSheetStrategy,
-    FormatterLayout, SheetAnalysisPlan, SpecialistType, mission_result,
+    SheetAnalysisPlan, SpecialistType, mission_result,
 )
 from service_layer import run_analysis_pipeline
+
+
+def break_layout(monkeypatch, *, omit=None):
+    """Make the deterministic layout incomplete so strict resolve_layout validation must fail closed."""
+    original = missions.default_layout
+
+    def faulty(sections):
+        layout = original(sections)
+        layout.section_order.remove(omit)
+        return layout
+
+    monkeypatch.setattr(missions, "default_layout", faulty)
 
 
 @pytest.mark.parametrize(("selection", "key", "error"), [
@@ -92,11 +104,10 @@ def runtime(tmp_path, monkeypatch):
     )
     report = AnalystOutput(validation_notes=["Synthetic fixture."], hypothesis_validation="Inconclusive.",
                            final_report_markdown="Sample report.")
-    deck = FormatterLayout(section_order=["title", "hypothesis", "report", "aggregates", "limitations"])
     mocks = []
     for agent, output in [(missions.orchestrator_agent, single), (missions.multi_orchestrator_agent, multi),
                           (missions.analyst_agent, report), (missions.critic_agent, CriticReport(
-                              approved=True, score=0.82, findings=[])), (missions.formatter_agent, deck)]:
+                              approved=True, score=0.82, findings=[]))]:
         run = AsyncMock(return_value=SimpleNamespace(output=output))
         monkeypatch.setattr(agent, "run", run)
         mocks.append(run)
@@ -110,8 +121,11 @@ def runtime(tmp_path, monkeypatch):
         return SimpleNamespace(output=output)
 
     mocks[2].side_effect = supported_report
+    # Spy on the real presentation stage; the implementation still runs.
+    presentation = AsyncMock(wraps=missions._shared_phase6_formatting)
+    monkeypatch.setattr(missions, "_shared_phase6_formatting", presentation)
     yield SimpleNamespace(single=mocks[0], multi=mocks[1], analyst=mocks[2], critic=mocks[3],
-                          formatter=mocks[4], agents=mocks, memory=memory_path)
+                          presentation=presentation, agents=mocks, memory=memory_path)
     cloud.assert_not_called()
 
 
@@ -218,7 +232,7 @@ async def test_outcome_matrix(kind, scenario, analysis, decision, score, present
     elif scenario == "no_critic":
         runtime.critic.side_effect = RuntimeError("Synthetic error.")
     elif scenario == "format_error":
-        runtime.formatter.side_effect = RuntimeError("Synthetic error.")
+        monkeypatch.setattr(pptx_renderer, "render_pptx", Mock(side_effect=RuntimeError("Synthetic error.")))
     elif scenario == "absent_file":
         monkeypatch.setattr(pptx_renderer, "render_pptx", lambda spec, path: path)
     elif scenario == "stale_file":
@@ -231,7 +245,7 @@ async def test_outcome_matrix(kind, scenario, analysis, decision, score, present
     assert bool(result["pptx_path"]) == (presentation == "generated")
     assert bool(result["reason"]) == (presentation != "generated")
     if presentation == "skipped":
-        runtime.formatter.assert_not_called()
+        runtime.presentation.assert_not_called()
 
 
 async def test_cli_and_gui_use_actual_decisions(sources, runtime, monkeypatch, capsys):
@@ -252,7 +266,7 @@ async def test_cli_and_gui_use_actual_decisions(sources, runtime, monkeypatch, c
         if not approved:
             assert "❌ [Mission]" in gui_log and "✅ [Mission]" not in gui_log
     runtime.critic.return_value.output = CriticReport(approved=True, score=0.82, findings=[])
-    runtime.formatter.side_effect = RuntimeError("Synthetic formatting failure.")
+    monkeypatch.setattr(pptx_renderer, "render_pptx", Mock(side_effect=RuntimeError("Synthetic formatting failure.")))
     assert await main.main() == 3
     monkeypatch.setenv("EXECUTION_BACKEND", "invalid")
     monkeypatch.setattr(main, "load_dotenv", Mock())

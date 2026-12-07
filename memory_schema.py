@@ -161,7 +161,7 @@ class AnalystMemoryStore(BaseModel):
     def to_cdo_context_block(self) -> str:
         """
         Render a compact, prompt-friendly summary to inject into the
-        Multi-Sheet CDO system prompt.
+        Multi-Sheet CDO request (user prompt, built by build_cdo_multisheet_prompt).
         """
         if self.total_runs == 0:
             return "MEMORY: No prior runs recorded for this schema family."

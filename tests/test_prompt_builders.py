@@ -12,7 +12,6 @@ from prompt_builders import (
     build_retry_prompt,
     build_self_validation_prompt,
     build_cdo_multisheet_prompt,
-    build_formatter_prompt,
 )
 
 
@@ -279,13 +278,54 @@ class TestBuildCdoMultisheetPrompt:
 
 
 # ---------------------------------------------------------------------------
-# build_formatter_prompt
+# CDO memory is injected exactly once in the real composed request
 # ---------------------------------------------------------------------------
 
-class TestBuildFormatterPrompt:
-    @pytest.mark.parametrize("sections", [
-        ["title", "report"], ["title", "chart-1", "report"], ["title", "limitations"],
-        ["title", "aggregates", "chart-2", "chart-1"], [],
-    ])
-    def test_only_section_references_are_sent(self, sections):
-        assert json.loads(build_formatter_prompt(sections)) == {"sections": sections}
+@pytest.mark.anyio
+@pytest.mark.parametrize("populated", [True, False])
+async def test_cdo_memory_context_sent_exactly_once(populated):
+    from types import SimpleNamespace
+
+    from pydantic_ai.messages import ModelResponse, ToolCallPart
+    from pydantic_ai.models.function import FunctionModel
+
+    import missions
+    from agents import AgentDeps, multi_orchestrator_agent
+    from memory_schema import AnalystMemoryStore, QualityWarning
+
+    store = AnalystMemoryStore(schema_hash="abc123")
+    if populated:
+        store.total_runs = 3
+        store.quality_warnings = [QualityWarning(
+            schema_hash="abc123", finding_type="x", affected_column_or_insight="UNIQUE_MARK_COL",
+            reason="r", severity="warn")]
+    block = store.to_cdo_context_block()
+    assert block
+
+    captured = []
+
+    valid = {
+        "business_hypothesis": "H", "primary_questions": ["Q"], "reasoning": "R",
+        "analysis_mode": "separate", "cross_sheet_hypothesis": "X",
+        "per_sheet_plans": [], "joins_to_execute": [],
+    }
+
+    def capture(messages, info):
+        captured.append(messages)
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, valid)])
+
+    gmap = SimpleNamespace(sheets={}, model_dump=lambda **_: {"sheets": {}})
+    with multi_orchestrator_agent.override(model=FunctionModel(capture)):
+        strategy = await missions._shared_phase2_strategy(
+            gmap, store, AgentDeps(memory_store=store, schema_hash="abc123"))
+
+    assert strategy is not None and strategy.business_hypothesis == "H"
+    assert len(captured) == 1
+
+    assert captured, "agent was never invoked"
+    request_text = "\n".join(
+        str(getattr(part, "content", "")) for msg in captured[0] for part in msg.parts
+    )
+    assert request_text.count(block) == 1
+    if populated:
+        assert request_text.count("UNIQUE_MARK_COL") == 1

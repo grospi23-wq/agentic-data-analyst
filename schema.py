@@ -195,7 +195,7 @@ class SlideContent(BaseModel):
 
 
 class FormatterLayout(BaseModel):
-    """The formatter can order whole application-owned sections."""
+    """Deterministic order of whole application-owned presentation sections."""
     model_config = ConfigDict(extra="forbid", strict=True)
     section_order: list[str] = Field(min_length=1)
 

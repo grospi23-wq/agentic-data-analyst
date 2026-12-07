@@ -239,7 +239,7 @@ async def test_domain_mission_publishes_checked_groups_and_editable_chart(domain
     from pptx import Presentation
     from sqlalchemy import create_engine
     import missions
-    from schema import ChartSpec, FormatterLayout
+    from schema import ChartSpec
     from service_layer import run_analysis_pipeline
 
     multi = runtime.multi.return_value.output
@@ -307,8 +307,6 @@ async def test_domain_mission_publishes_checked_groups_and_editable_chart(domain
         return SimpleNamespace(output=report)
 
     runtime.analyst.side_effect = analyst
-    runtime.formatter.side_effect = lambda prompt: SimpleNamespace(
-        output=FormatterLayout(section_order=json.loads(prompt)["sections"]))
     result = await run_analysis_pipeline(str(source), is_sql=domain == "finance")
     assert result["presentation_status"] == "generated", result["reason"]
     assert result["validation_status"] == "scoped_checks_passed" and result["critic_decision"] == "approved"
@@ -430,7 +428,7 @@ async def test_critic_approval_cannot_publish_a_reassigned_group(sources, runtim
     result = await run_route("one", sources)
     assert result["critic_decision"] == "approved" and result["validation_status"] == "failed"
     assert result["pptx_path"] is None
-    runtime.formatter.assert_not_called()
+    runtime.presentation.assert_not_called()
 
 
 def test_native_chart_cannot_redirect_values_to_the_wrong_workbook_cells(tmp_path):

@@ -32,7 +32,6 @@ from schema import (
     AnalystOutput,
     CriticReport,
     MultiSheetStrategy,
-    FormatterLayout,
 )
 from memory_schema import AnalystMemoryStore
 from lib.validation import Evidence, EvidenceLedger
@@ -156,7 +155,6 @@ DEFAULT_MODEL = "openrouter/auto"
 CDO_MODEL = os.getenv("OPENROUTER_CDO_MODEL", DEFAULT_MODEL)
 ANALYST_MODEL = os.getenv("OPENROUTER_ANALYST_MODEL", DEFAULT_MODEL)
 CRITIC_MODEL = os.getenv("OPENROUTER_CRITIC_MODEL", DEFAULT_MODEL)
-FORMATTER_MODEL = os.getenv("OPENROUTER_FORMATTER_MODEL", DEFAULT_MODEL)
 
 # --- Heavy: High-capacity planning and synthesis (CDO, Analyst) ---
 # Used for complex schema mapping and long-form report writing.
@@ -165,10 +163,6 @@ HEAVY_MODEL = ModelSettings(max_tokens=8000)
 # --- Medium: Evaluation and validation (Critic) ---
 # Balanced for thorough auditing without excessive verbosity.
 MEDIUM_CLAUDE = ModelSettings(max_tokens=5000)
-
-# --- Light: Structured output and formatting (Formatter) ---
-# Constrained for rigid JSON output to ensure speed and cost-efficiency.
-LIGHT_GPT = ModelSettings(max_tokens=3000)
 
 # ---------------------------------------------------------------------------
 # Agent Definitions
@@ -206,15 +200,6 @@ multi_orchestrator_agent: Agent[AgentDeps, MultiSheetStrategy] = Agent(
     output_type=MultiSheetStrategy,
     system_prompt=load_prompt("cdo_multi_sheet"),
     model_settings=HEAVY_MODEL,
-)
-
-# Agent 5: Formatter
-formatter_agent: Agent[None, FormatterLayout] = Agent(
-    _configured_model(FORMATTER_MODEL),
-    output_type=FormatterLayout,
-    retries=5,
-    system_prompt=load_prompt("formatter_agent"), 
-    model_settings=LIGHT_GPT,
 )
 
 # ---------------------------------------------------------------------------
@@ -344,13 +329,3 @@ async def measure_table(ctx: RunContext[AnalystDeps], table: str, missing_column
     key = ctx.deps.record(record)
     return json.dumps({"evidence_id": key, "status": record.status, "numerator": record.numerator,
                        "denominator": record.denominator, "population": population})
-
-
-# ---------------------------------------------------------------------------
-# Dynamic Context Injection
-# ---------------------------------------------------------------------------
-
-@multi_orchestrator_agent.system_prompt
-async def inject_memory_context(ctx: RunContext[AgentDeps]) -> str:
-    """Injects historical join and quality data from AgentDeps memory store."""
-    return ctx.deps.memory_store.to_cdo_context_block()

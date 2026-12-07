@@ -49,6 +49,13 @@ def reviewed_sections(report: AnalystOutput, critic: CriticReport) -> dict[str, 
     return sections
 
 
+def default_layout(sections: dict[str, list[SlideContent]]) -> FormatterLayout:
+    """Fixed order: title, hypothesis, report, aggregates, charts (original order), limitations."""
+    fixed = {"title", "hypothesis", "report", "aggregates", "limitations"}
+    charts = [name for name in sections if name not in fixed]
+    return FormatterLayout(section_order=["title", "hypothesis", "report", "aggregates", *charts, "limitations"])
+
+
 def resolve_layout(layout: FormatterLayout, sections: dict[str, list[SlideContent]]) -> list[SlideContent]:
     order = layout.section_order
     if order[0] != "title" or len(order) != len(sections) or set(order) != sections.keys():

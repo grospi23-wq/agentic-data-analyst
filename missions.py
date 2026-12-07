@@ -21,7 +21,7 @@ from typing import Dict, List, cast, Tuple
 from generated_modules.data_profiler import ProfilerReport, get_full_profile
 from schema import (
     SheetAnalysisPlan, SpecialistType, AnalystOutput, MultiSheetStrategy, CriticReport,
-    FormatterLayout, MissionRoute, MissionResult, PresentationSpec, mission_result,
+    MissionRoute, MissionResult, PresentationSpec, mission_result,
 )
 from lib.ui_bridge import UIBridge 
 from agents import (
@@ -34,7 +34,6 @@ from agents import (
     analyst_agent,
     critic_agent,
     multi_orchestrator_agent,
-    formatter_agent,
     load_prompt,
     get_execution_backend,
 )
@@ -50,7 +49,7 @@ from lib.path_utils import resolve_file_path, resolve_sql_connection
 from lib.data_discovery_lib import load_file_discovery, read_sql_frame, run_sql_discovery, GlobalDiscoveryMap
 from lib.joins import JoinBatch, JoinError, run_join_plan
 from lib.population import PopulationError, PopulationOverrides, frame_digest
-from lib.presentation import resolve_layout, reviewed_sections
+from lib.presentation import default_layout, resolve_layout, reviewed_sections
 from lib.validation import Attempt, EvidenceLedger, Metric, Review, check_claims, render_claims
 from execution_backend import CodeExecutionBackend
 from sqlalchemy import text
@@ -364,8 +363,7 @@ async def _shared_phase6_formatting(
         
     try:
         sections = reviewed_sections(report, critic)
-        response = await formatter_agent.run(pb.build_formatter_prompt(list(sections)))
-        layout = FormatterLayout.model_validate(response.output.model_dump())
+        layout = default_layout(sections)
         if attempt.review != review or attempt.publication_blocker():
             return None
         spec = PresentationSpec(deck_title=title, subtitle="Critic-reviewed report",

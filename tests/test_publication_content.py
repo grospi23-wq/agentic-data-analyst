@@ -14,7 +14,7 @@ from pptx.util import Inches
 import missions
 import pptx_renderer
 from lib.validation import VALIDATION_SCOPE
-from schema import AggregateClaim, AnalystOutput, ChartSpec, FormatterLayout
+from schema import AggregateClaim, AnalystOutput, ChartSpec
 from test_mission_reliability import runtime
 from test_validation_integrity import warning
 
@@ -47,28 +47,22 @@ def reviewed_csv(tmp_path, runtime, request):
     return path
 
 
-def approved_order(prompt):
-    sections = json.loads(prompt)["sections"]
-    return [sections[0], *reversed(sections[1:])]
+@pytest.mark.parametrize("change", ["omit_limit", "unknown", "duplicate"])
+async def test_incomplete_layout_cannot_drop_reviewed_content(change, reviewed_csv, runtime, monkeypatch):
+    original = missions.default_layout
 
-
-@pytest.mark.parametrize("change", ["percentage", "new_fact", "conclusion", "omit_limit", "unknown", "duplicate"])
-async def test_formatter_cannot_edit_or_drop_reviewed_content(change, reviewed_csv, runtime):
-    def formatter(prompt):
-        order = approved_order(prompt)
-        fields = {"section_order": order}
+    def faulty(sections):
+        layout = original(sections)
+        order = layout.section_order
         if change == "omit_limit":
             order.remove("limitations")
         elif change == "unknown":
             order[1] = "fabricated"
-        elif change == "duplicate":
-            order[1] = order[-1]
         else:
-            fields["body_bullets"] = [{"percentage": "Missing cost: 80%.", "new_fact": "Orders doubled.",
-                                      "conclusion": "Replace the policy immediately."}[change]]
-        return SimpleNamespace(output=Mock(model_dump=lambda: fields))
+            order[1] = order[-1]
+        return layout
 
-    runtime.formatter.side_effect = formatter
+    monkeypatch.setattr(missions, "default_layout", faulty)
     result = await missions.execute_analysis_mission(str(reviewed_csv))
     assert result["critic_decision"] == "approved" and result["validation_status"] == "scoped_checks_passed"
     assert result["presentation_status"] == "failed" and result["pptx_path"] is None
@@ -81,32 +75,30 @@ def slide_text(slide):
 
 @pytest.mark.parametrize("reviewed_csv", ["bar", "line", "pie"], indirect=True)
 async def test_publication_preserves_reviewed_prose_and_labels_only_checked_aggregates(reviewed_csv, runtime):
-    runtime.formatter.side_effect = lambda prompt: SimpleNamespace(output=FormatterLayout(section_order=approved_order(prompt)))
     result = await missions.execute_analysis_mission(str(reviewed_csv))
     assert result["presentation_status"] == "generated"
     deck = Presentation(result["pptx_path"])
     sections = [slide_text(s) for s in deck.slides]
     assert len(sections) == 6
-    assert "Limitations and validation scope" in sections[1]
-    assert all(text in sections[1] for text in (LIMITATION, VALIDATION_SCOPE, warning().reason))
-    assert "Whole-frame aggregate measurements" in sections[2]
-    chart, = [s.chart for s in deck.slides[2].shapes if s.has_chart]
+    assert HYPOTHESIS in sections[1] and "Critic-reviewed hypothesis assessment" in sections[1]
+    assert all(text in sections[2] for text in ("Critic-reviewed interpretation", WORDS, CONCLUSION))
+    assert "Deterministically verified aggregates" in sections[3] and "33.33% (1/3)" in sections[3]
+    assert WORDS not in sections[3] and CONCLUSION not in sections[3]
+    assert "Whole-frame aggregate measurements" in sections[4]
+    chart, = [s.chart for s in deck.slides[4].shapes if s.has_chart]
     assert chart.series[0].name == "Whole-frame aggregate measurements"
     assert [p.label for p in chart.plots[0].categories] == ["Sales: missing cost (percent)"]
     assert list(chart.series[0].values) == [33.33]
-    assert "Deterministically verified aggregates" in sections[3] and "33.33% (1/3)" in sections[3]
-    assert WORDS not in sections[3] and CONCLUSION not in sections[3]
-    assert all(text in sections[4] for text in ("Critic-reviewed interpretation", WORDS, CONCLUSION))
-    assert HYPOTHESIS in sections[5] and "Critic-reviewed hypothesis assessment" in sections[5]
+    assert "Limitations and validation scope" in sections[5]
+    assert all(text in sections[5] for text in (LIMITATION, VALIDATION_SCOPE, warning().reason))
     assert all(label not in "\n".join(sections) for label in (MISLEADING_TITLE, "Revenue loss"))
     assert result["narrative"].startswith("Critic-reviewed interpretation")
     runtime.critic.assert_awaited_once()
-    runtime.formatter.assert_awaited_once()
+    runtime.presentation.assert_awaited_once()
 
 
 @pytest.mark.parametrize("change", ["percentage", "extra_claim", "conclusion", "limitation", "chart_title", "workbook", "notes", "table"])
 async def test_staged_file_tampering_prevents_atomic_publication(change, reviewed_csv, runtime, monkeypatch):
-    runtime.formatter.side_effect = lambda prompt: SimpleNamespace(output=FormatterLayout(section_order=approved_order(prompt)))
     render = pptx_renderer.render_pptx
     altered = []
 

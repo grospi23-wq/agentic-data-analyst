@@ -171,8 +171,8 @@ async def test_empty_override_stops_before_strategy(tmp_path, runtime):
     runtime.single.assert_not_called()
 
 
-@pytest.mark.parametrize("fault", ["none", "wrong_percentage", "entity_claim", "formatter_omission"])
-async def test_end_to_end_denominator_and_mandatory_scope(tmp_path, runtime, fault):
+@pytest.mark.parametrize("fault", ["none", "wrong_percentage", "entity_claim", "layout_omission"])
+async def test_end_to_end_denominator_and_mandatory_scope(tmp_path, runtime, fault, monkeypatch):
     path = workbook_path(tmp_path, footer_sheet)
 
     async def analyst(prompt, *, deps):
@@ -196,8 +196,9 @@ async def test_end_to_end_denominator_and_mandatory_scope(tmp_path, runtime, fau
                                                    population_limitations=["Business entities are verified."]))
 
     runtime.analyst.side_effect = analyst
-    if fault == "formatter_omission":
-        runtime.formatter.return_value.output.section_order.remove("limitations")
+    if fault == "layout_omission":
+        from test_mission_reliability import break_layout
+        break_layout(monkeypatch, omit="limitations")
     result = await run_analysis_pipeline(str(path))
     assert result["profile_results"]["Sales"].missing_data.column_stats["Title"] == {"count": 33, "pct": 73.33}
     assert '"row_count":45' in runtime.single.await_args.args[0]
@@ -212,11 +213,11 @@ async def test_end_to_end_denominator_and_mandatory_scope(tmp_path, runtime, fau
         body = "\n".join(shape.text for slide in Presentation(result["pptx_path"]).slides
                          for shape in slide.shapes if shape.has_text_frame)
         assert all(limit in body for limit in limits)
-    elif fault == "formatter_omission":
+    elif fault == "layout_omission":
         assert result["presentation_status"] == "failed" and result["pptx_path"] is None
     else:
         assert result["validation_status"] == "failed" and result["pptx_path"] is None
-        runtime.formatter.assert_not_called()
+        runtime.presentation.assert_not_called()
 
 
 async def test_preflight_rejects_equal_size_row_substitution(tmp_path, runtime, monkeypatch):
@@ -274,7 +275,7 @@ async def test_source_substitution_after_preflight_blocks_critic_approved_report
     result = await run_analysis_pipeline(str(path))
     assert result["preflight"] == "passed" and result["critic_decision"] == "approved"
     assert result["validation_status"] == "failed" and "reconciled source population" in result["reason"]
-    runtime.formatter.assert_not_called()
+    runtime.presentation.assert_not_called()
 
 
 async def test_ambiguous_rows_publish_only_with_mandatory_uncertainty(tmp_path, runtime):

@@ -11,9 +11,10 @@ from pydantic import ValidationError
 
 import agents
 import missions
+import pptx_renderer
 from execution_backend import LocalExecBackend
 from lib.mission_utils import completion_summary, mission_exit_code
-from schema import AggregateClaim, AnalystOutput, ChartDataPoint, ChartSpec, CriticalFinding, CriticReport, FormatterLayout
+from schema import AggregateClaim, AnalystOutput, ChartDataPoint, ChartSpec, CriticalFinding, CriticReport
 # Share the real route fixtures, including their temporary memory and output directories.
 from test_mission_reliability import run_route, runtime, sources
 
@@ -59,7 +60,7 @@ async def test_missing_required_claims_blocks_approved_missions(route, sources, 
     assert result["critic_decision"] == "approved" and result["critic_score"] == .82
     assert result["pptx_path"] is None and result["presentation_status"] == "skipped"
     assert "Aggregate validation: failed" in completion_summary(result) and mission_exit_code(result) == 1
-    runtime.formatter.assert_not_called()
+    runtime.presentation.assert_not_called()
     if runtime.memory.exists():
         with sqlite3.connect(runtime.memory) as conn:
             assert conn.execute("SELECT COUNT(*) FROM join_records").fetchone() == (0,)
@@ -122,7 +123,7 @@ async def test_bad_evidence_never_publishes(fault, sources, runtime):
     result = await run_route("csv", sources)
     assert result["validation_status"] == "failed" and result["pptx_path"] is None
     assert result["critic_decision"] == "approved" and result["analysis_status"] == "incomplete"
-    runtime.formatter.assert_not_called()
+    runtime.presentation.assert_not_called()
 
 
 @pytest.mark.parametrize("stage", ["Analyst", "Self-validation", "Critic", "success"])
@@ -169,7 +170,7 @@ async def test_retry_isolation_and_exact_decision(stage, sources, runtime):
     if stage == "success":
         assert result["critic_score"] == .82 and result["narrative"].startswith("Critic-reviewed interpretation\n\nDraft B")
         assert result["validation_status"] == "scoped_checks_passed" and joins == 1
-        runtime.formatter.assert_awaited_once()
+        runtime.presentation.assert_awaited_once()
     else:
         assert result["analysis_status"] == "incomplete" and stage in result["reason"]
         assert result["critic_score"] is None and result["critic_decision"] == "unavailable"
@@ -178,7 +179,7 @@ async def test_retry_isolation_and_exact_decision(stage, sources, runtime):
         else:
             assert "Draft B" in result["narrative"]
         assert joins == 0
-        runtime.formatter.assert_not_called()
+        runtime.presentation.assert_not_called()
 
 
 @pytest.mark.parametrize("part", ["notes", "charts", "claim", "evidence"])
@@ -199,7 +200,7 @@ async def test_modified_report_or_evidence_invalidates_review(part, monkeypatch,
     monkeypatch.setattr(missions, "_shared_phase5_synthesis", tamper)
     result = await run_route("multi", sources)
     assert result["critic_score"] is None and result["validation_status"] == "failed"
-    runtime.formatter.assert_not_called()
+    runtime.presentation.assert_not_called()
     with sqlite3.connect(runtime.memory) as db:
         assert db.execute("SELECT COUNT(*) FROM join_records").fetchone() == (0,)
 
@@ -215,9 +216,9 @@ async def test_warning_persistence_distinguishes_draft_status(approved, runtime,
     assert severity == "warn" and ("Unvalidated draft" in reason) == (not approved)
 
 
-@pytest.mark.parametrize("formatter_change", ["none", "value", "omit", "renderer_loss"])
-async def test_measured_percentage_and_native_chart(formatter_change, sources, runtime, monkeypatch):
-    if formatter_change == "renderer_loss":
+@pytest.mark.parametrize("layout_change", ["none", "omit", "renderer_loss"])
+async def test_measured_percentage_and_native_chart(layout_change, sources, runtime, monkeypatch):
+    if layout_change == "renderer_loss":
         monkeypatch.setattr("pptx_renderer._add_native_chart", lambda *args, **kwargs: None)
 
     async def analyst(prompt, *, deps):
@@ -235,20 +236,15 @@ async def test_measured_percentage_and_native_chart(formatter_change, sources, r
                              data_points=[ChartDataPoint(label=claim.label, value=0)]))
         return SimpleNamespace(output=report)
 
-    async def formatter(prompt):
-        payload = json.loads(runtime.critic.await_args.args[0])
-        assert payload["evidence"][payload["report"]["claims"][0]["evidence_id"]]["status"] == "computed"
-        order = json.loads(prompt)["sections"]
-        if formatter_change == "value":
-            return SimpleNamespace(output=Mock(model_dump=lambda: {"section_order": order, "value": 50}))
-        if formatter_change == "omit":
-            order.remove("chart-1")
-        return SimpleNamespace(output=FormatterLayout(section_order=order))
-
-    runtime.analyst.side_effect, runtime.formatter.side_effect = analyst, formatter
+    runtime.analyst.side_effect = analyst
+    if layout_change == "omit":
+        from test_mission_reliability import break_layout
+        break_layout(monkeypatch, omit="chart-1")
     result = await run_route("csv", sources)
     assert result["validation_status"] == "scoped_checks_passed"
-    if formatter_change == "none":
+    payload = json.loads(runtime.critic.await_args.args[0])
+    assert payload["evidence"][payload["report"]["claims"][0]["evidence_id"]]["status"] == "computed"
+    if layout_change == "none":
         assert result["presentation_status"] == "generated"
         chart, = [s.chart for slide in Presentation(result["pptx_path"]).slides for s in slide.shapes if s.has_chart]
         assert list(chart.series[0].values) == [0]
@@ -267,7 +263,7 @@ async def test_failed_measurement_cannot_be_dropped_on_retry(sources, runtime):
     runtime.analyst.side_effect = analyst
     result = await run_route("multi", sources)
     assert result["validation_status"] == "failed" and "measurement" in result["reason"]
-    runtime.formatter.assert_not_called()
+    runtime.presentation.assert_not_called()
 
 
 async def test_unsupported_output_withholds_raw_values():
@@ -290,11 +286,11 @@ async def test_ui_reports_approved_but_unpublishable(runtime, sources, monkeypat
     for label in ("Analysis: incomplete", "Critic: approved", "Aggregate validation: failed", "Presentation: skipped"):
         assert label in output and label in messages[-1][0]
     assert messages[-1][2] is None
-    runtime.formatter.assert_not_called()
+    runtime.presentation.assert_not_called()
 
 
 @pytest.mark.parametrize("contradiction", ["block", "structural", "invalid_score"])
-async def test_invalid_decisions_never_reach_formatter(contradiction, runtime, sources):
+async def test_invalid_decisions_never_reach_presentation(contradiction, runtime, sources):
     decision = runtime.critic.return_value.output
     if contradiction == "block":
         finding = warning()
@@ -307,19 +303,20 @@ async def test_invalid_decisions_never_reach_formatter(contradiction, runtime, s
     result = await run_route("multi", sources)
     assert result["analysis_status"] == ("incomplete" if contradiction == "invalid_score" else "rejected")
     assert result["validation_status"] == "scoped_checks_passed" and result["presentation_status"] == "skipped"
-    runtime.formatter.assert_not_called()
+    runtime.presentation.assert_not_called()
     with sqlite3.connect(runtime.memory) as db:
         assert db.execute("SELECT COUNT(*) FROM join_records").fetchone() == (0,)
 
 
-async def test_report_changed_while_formatter_runs(monkeypatch, runtime, sources):
+async def test_report_changed_while_presentation_renders(monkeypatch, runtime, sources):
     synthesize = missions._shared_phase5_synthesis
     async def intercept(*args, **kwargs):
         attempt = await synthesize(*args, **kwargs)
-        async def formatter(prompt):
+        render = pptx_renderer.render_pptx
+        def mutating(spec, path):
             attempt.report.hypothesis_validation = "A different assessment."
-            return runtime.formatter.return_value
-        runtime.formatter.side_effect = formatter
+            return render(spec, path)
+        monkeypatch.setattr(pptx_renderer, "render_pptx", mutating)
         return attempt
     monkeypatch.setattr(missions, "_shared_phase5_synthesis", intercept)
     result = await run_route("csv", sources)
@@ -355,7 +352,7 @@ async def test_missing_requested_profile_cannot_be_ignored(runtime, sources):
     runtime.multi.return_value.output.per_sheet_plans.append(plan)
     result = await run_route("multi", sources)
     assert result["validation_status"] == "failed" and "profile" in result["reason"]
-    runtime.formatter.assert_not_called()
+    runtime.presentation.assert_not_called()
 
 
 async def test_profiler_percentage_uses_source_values_and_rounding(tmp_path, runtime, monkeypatch):
@@ -380,4 +377,4 @@ async def test_profiler_percentage_uses_source_values_and_rounding(tmp_path, run
     monkeypatch.setattr(missions, "_profile_sheet_async", wrong_profile)
     result = await missions.execute_analysis_mission(str(path))
     assert result["validation_status"] == "failed" and result["pptx_path"] is None
-    runtime.formatter.assert_awaited_once()
+    runtime.presentation.assert_awaited_once()

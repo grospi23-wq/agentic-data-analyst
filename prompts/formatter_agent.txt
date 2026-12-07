@@ -1,3 +1,0 @@
-Order the supplied presentation sections for an executive audience. Return only
-section_order, listing every supplied section ID exactly once. Keep the title
-first. Each section already has its reviewed content and presentation layout.

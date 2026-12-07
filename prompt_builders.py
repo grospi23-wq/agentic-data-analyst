@@ -87,7 +87,3 @@ def build_cdo_multisheet_prompt(
         f"{json.dumps(pruned_map, indent=2)}\n\n"
         f"{memory_context}"
     )
-
-def build_formatter_prompt(section_ids: list[str]) -> str:
-    """Send only the available section references to the layout agent."""
-    return json.dumps({"sections": section_ids})

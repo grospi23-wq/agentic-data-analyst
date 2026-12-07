@@ -183,7 +183,7 @@ async def test_runtime_schema_substitution_is_rejected(stage, tmp_path, runtime,
         runtime.single.assert_not_called()
     else:
         assert result["validation_status"] == "failed" and "reconciled source population" in result["reason"]
-    runtime.formatter.assert_not_called()
+    runtime.presentation.assert_not_called()
 
 
 @pytest.mark.parametrize("multi", [False, True])

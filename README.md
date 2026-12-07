@@ -44,12 +44,12 @@ The application resolves the section order into a `PresentationSpec` using revie
 To eliminate manual path configuration, the engine implements a dynamic resolver that scans both WSL and Windows host environments. It automatically locates datasets in common landing zones like `Downloads`, `Desktop`, and `Documents`, ensuring a "plug-and-play" experience for the user.
 
 ## 🤖 The Multi-Agent Pipeline
-The analysis is orchestrated via a 5-agent pipeline:
+The analysis is orchestrated by four model-backed agents (single-sheet CDO, multi-sheet CDO, Analyst, Critic), followed by deterministic presentation generation:
 * **Chief Data Officer (CDO):** Defines high-level strategy and join maps (single-sheet and multi-sheet variants).
 * **Senior Analyst:** Explores hypotheses with `execute_python_analysis` and cites independently recomputed `measure_table` results for quantitative findings, grouped comparisons and descriptive statistics.
 * **Self-Validation Pass:** A second Analyst call acting as an internal checklist for tautologies, noise correlations, and missing business impact — before the Critic sees the draft.
 * **Critic Auditor:** Ruthless evaluator blocking structural failures (math errors, ID misuse, hallucinations).
-* **Senior Presentation Architect:** Orders application-defined section references in a `FormatterLayout`.
+* **Deterministic Presentation (no model):** Application code orders the reviewed sections (title, hypothesis, report, aggregates, charts, limitations), then renders, re-validates and atomically publishes the PPTX.
 
 ## 🚀 Quick Start
 
@@ -401,7 +401,8 @@ the marker into the measured population, value and supporting counts. Unresolved
 unavailable required profiles, unreferenced numeric literals in report text, and mismatched chart points
 block publication. Each chart point must match a claim's canonical label and value. The Critic sees
 both the proposed chart and its publication version with an application-generated caption.
-The Formatter can only order required section IDs. The application inserts the reviewed narrative,
+Presentation order is deterministic and application-owned (no model call): title, hypothesis, report,
+aggregates, charts in original order, limitations. The application inserts the reviewed narrative,
 hypothesis, caveats and Critic warnings, with a separate section for recomputed aggregates. It reopens
 the staged presentation and compares slide text, notes and native charts before atomic publication.
 Only an eligible attempt can contribute a successful join to memory. Paired quality warnings from

@@ -281,14 +281,15 @@ async def test_join_gates_remain_fail_closed(fault, tmp_path, runtime, monkeypat
             return result
         runtime.analyst.side_effect = inflated
     elif fault == "omit_join_scope":
-        runtime.formatter.return_value.output.section_order.remove("aggregates")
+        from test_mission_reliability import break_layout
+        break_layout(monkeypatch, omit="aggregates")
     result = await run_analysis_pipeline(relational_fixture(tmp_path, "excel"))
     assert result["pptx_path"] is None
     if fault == "omit_join_scope":
         assert result["presentation_status"] == "failed"
     else:
         assert result["validation_status"] == "failed"
-        runtime.formatter.assert_not_called()
+        runtime.presentation.assert_not_called()
         with sqlite3.connect(runtime.memory) as db:
             assert db.execute("SELECT count(*) FROM join_records").fetchone() == (0,)
 

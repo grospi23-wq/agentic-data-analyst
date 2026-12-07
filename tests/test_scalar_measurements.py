@@ -263,12 +263,11 @@ async def test_mission_scalar_claim_publication(route, tamper, sources, runtime)
         return SimpleNamespace(output=report)
 
     runtime.analyst.side_effect = analyst
-    runtime.formatter.return_value.output.section_order.insert(-1, "chart-1")
     result = await run_route(route, sources)
     assert result["critic_decision"] == "approved"
     if tamper:
         assert result["validation_status"] == "failed" and result["pptx_path"] is None
-        runtime.formatter.assert_not_called()
+        runtime.presentation.assert_not_called()
     else:
         assert result["presentation_status"] == "generated", result["reason"]
         assert "7 source column units" in result["narrative"]
@@ -516,7 +515,7 @@ async def test_invalid_mandatory_rate_needs_a_matching_later_request(substitutio
     assert result["pptx_path"] is None and runtime.critic.await_count == 4
     payload = json.loads(runtime.critic.await_args.args[0])
     assert payload["invalid_measurement_requests"][invalid_id]["corrected_by"] is None
-    runtime.formatter.assert_not_called()
+    runtime.presentation.assert_not_called()
 
 
 @pytest.mark.parametrize("retry", ["fresh", "optional", "other_policy", "stale", "invented"])
@@ -561,7 +560,7 @@ async def test_repaired_contract_stays_mandatory_after_critic_retry(retry, sourc
         assert result["presentation_status"] == "generated" and runtime.critic.await_count == 2
     else:
         assert result["validation_status"] == "failed" and result["pptx_path"] is None
-        runtime.formatter.assert_not_called()
+        runtime.presentation.assert_not_called()
 
 
 @pytest.mark.parametrize("kind,value,status", [("boolean", "true", "undefined"), ("integer", "1", "failed")])
