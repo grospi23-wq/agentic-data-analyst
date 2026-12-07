@@ -303,17 +303,24 @@ async def measure_table(ctx: RunContext[AnalystDeps], table: str, missing_column
     """Measure trusted rows. Supply measurement for typed scalar statistics, correlations, ranked groups and comparisons.
     Without it, return the legacy row or missing count. Required checks must succeed on every retry.
     Use required=false only for optional exploratory questions. Cite the returned structured claim.
+    A computed response carries its spec and result only inside `claim`; copy `claim` unchanged.
+    Failed, invalid and undefined responses return spec, result and allowed_corrections at the top level.
     """
     if measurement is not None:
         record = await asyncio.to_thread(_measure_scalar, ctx.deps, table, missing_column, measurement, required)
         key = ctx.deps.record(record)
         spec = record.spec.model_dump(mode="json") if record.spec else None
         result = record.result.model_dump(mode="json") if record.result else None
-        return json.dumps({"evidence_id": key, "status": record.status, "reason": record.reason,
-                           "allowed_corrections": [s.model_dump(mode="json") for s in record.repair_options],
-                           "spec": spec, "result": result, "label": record.spec.label() if record.spec else None,
-                           "claim": {"spec": spec, "result": result, "evidence_id": key}
-                                    if record.status == "computed" else None})
+        response = {"evidence_id": key, "status": record.status, "reason": record.reason,
+                    "allowed_corrections": [s.model_dump(mode="json") for s in record.repair_options],
+                    "label": record.spec.label() if record.spec else None}
+        if record.status == "computed":
+            # The claim is the single authoritative container; copy it unchanged into the report.
+            response["claim"] = {"spec": spec, "result": result, "evidence_id": key}
+        else:
+            # Failed, invalid and undefined measurements keep full diagnostics at the top level.
+            response.update({"spec": spec, "result": result, "claim": None})
+        return json.dumps(response)
     source = ctx.deps.measurement_sources.get(table)
     population = "joined_rows" if source and source.audit else "analytical_rows"
     options = {"method": "row_count" if missing_column is None else "missing_count",

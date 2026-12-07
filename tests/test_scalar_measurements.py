@@ -23,7 +23,12 @@ def context(frame, name="Records"):
 
 async def measure(ctx, method, table="Records", required=True, **fields):
     data = await agents.measure_table(ctx, table, measurement={"method": method, **fields}, required=required)
-    return json.loads(data)
+    row = json.loads(data)
+    if row["status"] == "computed":
+        # Contract: spec and result live only inside the claim. Expose them for readable assertions.
+        assert "spec" not in row and "result" not in row and row["claim"]["evidence_id"] == row["evidence_id"]
+        row = {**row, "spec": row["claim"]["spec"], "result": row["claim"]["result"]}
+    return row
 
 
 async def test_exact_decimal_total_is_independent_of_exploration():
@@ -373,7 +378,8 @@ async def test_canonical_specification_can_be_replayed_and_conflicts_rejected():
     row = await measure(ctx,"sum",column="quote",filters=[pred("quote","gt","decimal","9007199254740993.00001000")])
     assert row["result"]["value"] == "9007199254740993.00002"
     replay = json.loads(await agents.measure_table(ctx, "Records", measurement=row["spec"]))
-    assert replay["result"] == row["result"] and replay["spec"] == row["spec"] and replay["evidence_id"] != row["evidence_id"]
+    assert replay["claim"]["result"] == row["result"] and replay["claim"]["spec"] == row["spec"]
+    assert replay["evidence_id"] != row["evidence_id"] and "spec" not in replay and "result" not in replay
     conflict = json.loads(await agents.measure_table(ctx, "Another", measurement=row["spec"]))
     assert conflict["status"] == "invalid" and conflict["claim"] is None
 

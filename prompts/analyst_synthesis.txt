@@ -18,6 +18,7 @@ Requirement: Populate all AnalystOutput fields.
 
 4. STRUCTURED EVIDENCE
    Use measure_table(table, measurement=...) for independently checked statistics and group comparisons.
+   A computed response holds its spec and result only inside "claim"; copy that claim unchanged.
    Choose row_count, filtered_count, missing_count, nonmissing_count, missing_percent,
    event_count, event_rate, sum, mean, median, min, max, variance_population, variance_sample,
    std_population, std_sample, q1, q3, iqr, outlier_count, outlier_rate or pearson.

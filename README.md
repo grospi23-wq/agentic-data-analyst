@@ -268,7 +268,8 @@ must be finite and in [0, 1]. A block finding or structural failure normalizes a
 the existing score caps and separate insight-value framework still apply.
 
 The measurement tool measures the reconciled source frame, or an audited joined-row frame. Supply
-`measure_table(table, measurement=...)` and copy its returned claim with its attempt-local ID.
+`measure_table(table, measurement=...)` and copy its returned `claim` (the single container of spec and result for computed measurements) with its attempt-local ID.
+Failed, invalid and undefined responses return `spec`, `result` and `allowed_corrections` at the top level and a null `claim`.
 Existing calls with just a table or missing column retain the legacy count/percentage contract
 and two-decimal percentage display. New claims carry a validated specification and result;
 numeric strings preserve precision through JSON, review and publication.
