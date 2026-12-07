@@ -1,14 +1,14 @@
-A Critic Auditor has reviewed your report and identified structural issues that require correction.
-You do NOT need to re-analyze the raw data — focus only on revising the narrative below.
+Revise the preceding attempt using its actual decision, scope-check failures and stage diagnostics.
+Previous evidence is historical context. Use current profiler evidence IDs or recalculate with
+measure_table in the current attempt. Repeat each mandatory specification as required, including
+its exact predicates, grain, groups, comparison operands, statistical method and denominator.
+For missing group-key or event-rate denominator policies, choose a complete matching specification
+from the allowed corrections in the request history. A single filter or group column may also
+need its list wrapper. Keep that choice on every subsequent attempt. Report other unresolved required checks.
+Correct arithmetic, narrative references and chart points together.
 
-=== REQUIRED REWRITES ===
-
+Previous decision and diagnostics:
 {revision_instructions}
 
-=== YOUR PREVIOUS REPORT (revise this) ===
-
+Previous attempt:
 {previous_narrative}
-
-Return a complete, corrected AnalystOutput. Apply every rewrite instruction precisely.
-Do not introduce new claims that were not supported by your original analysis.
-Do not remove insights that were not flagged — preserve all approved findings unchanged.

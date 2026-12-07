@@ -175,5 +175,6 @@ class TestRunAnalysisPipelineRouting:
         mock_stat.st_mode = 33188  # S_IFREG: Standard regular file mode
     
         with patch.object(Path, "stat", return_value=mock_stat):
-            with pytest.raises(ValueError, match="File too large"):
-               await run_analysis_pipeline(str(csv_file))
+            result = await run_analysis_pipeline(str(csv_file))
+            assert result["analysis_status"] == "incomplete"
+            assert "File too large" in result["reason"]

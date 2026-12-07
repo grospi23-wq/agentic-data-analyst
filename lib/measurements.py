@@ -1,0 +1,532 @@
+"""Bounded scalar measurement specifications and deterministic, read-only evaluation."""
+
+from datetime import date
+from decimal import Context, Decimal, ROUND_HALF_EVEN, localcontext
+from fractions import Fraction
+import json
+import math
+from numbers import Integral
+import operator
+import re
+from typing import Annotated, Literal
+
+import numpy as np
+import pandas as pd
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from lib.joins import JoinAudit
+from lib.descriptive_statistics import pearson, univariate
+
+
+NumberText = Annotated[str, Field(min_length=1, max_length=1100, pattern=r"^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$")]
+Method = Literal["row_count", "missing_count", "nonmissing_count", "missing_percent", "filtered_count",
+                 "event_count", "event_rate", "sum", "mean", "median", "min", "max",
+                 "variance_population", "variance_sample", "std_population", "std_sample", "q1", "q3",
+                 "iqr", "outlier_count", "outlier_rate", "pearson"]
+NUMERIC = {"sum", "mean", "median", "min", "max"}
+STATS = {"variance_population", "variance_sample", "std_population", "std_sample", "q1", "q3",
+         "iqr", "outlier_count", "outlier_rate", "pearson"}
+ORDERED = {"lt": operator.lt, "le": operator.le, "gt": operator.gt, "ge": operator.ge}
+DIGIT_LIMIT = 512
+
+
+class MeasurementError(ValueError):
+    """Safe diagnostic about the requested contract, without source values."""
+
+
+class Frozen(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
+
+
+def bounded_decimal(value):
+    digits = value.as_tuple().digits
+    if (not value.is_finite() or len(digits) > DIGIT_LIMIT or abs(value.as_tuple().exponent) > DIGIT_LIMIT
+            or value.adjusted() >= DIGIT_LIMIT):
+        raise MeasurementError("A decimal value exceeds the supported finite precision range.")
+    return value
+
+
+def plain(value):
+    if not value:
+        return "0"
+    text = format(value, "f")
+    return text.rstrip("0").rstrip(".") if "." in text else text
+
+
+class Operand(Frozen):
+    kind: Literal["text", "integer", "decimal", "float", "boolean"]
+    value: str = Field(max_length=1024)
+
+    @field_validator("value")
+    @classmethod
+    def canonical(cls, value, info):
+        kind = info.data.get("kind")
+        if kind == "integer":
+            if not re.fullmatch(r"-?(?:0|[1-9][0-9]{0,511})", value):
+                raise ValueError("Use a bounded integer literal.")
+            return str(int(value))
+        if kind in {"decimal", "float"}:
+            if not re.fullmatch(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]{1,4})?", value):
+                raise ValueError("Use a finite numeric literal.")
+            dec = bounded_decimal(Decimal(value))
+            if kind == "decimal":
+                return plain(dec)
+            number = float(dec)
+            if not math.isfinite(number) or Decimal(str(number)) != dec:
+                raise ValueError("Float operands must round-trip through their binary64 display.")
+            return repr(number) if number else "0.0"
+        if kind == "boolean" and value not in {"false", "true"}:
+            raise ValueError("Boolean literals are true or false.")
+        return value
+
+    def native(self):
+        if self.kind == "boolean":
+            return self.value == "true"
+        return {"text": str, "integer": int, "decimal": Decimal, "float": float}[self.kind](self.value)
+
+
+class Predicate(Frozen):
+    column: str
+    op: Literal["eq", "ne", "lt", "le", "gt", "ge", "in", "is_missing", "not_missing"]
+    operands: tuple[Operand, ...] = Field(default=(), max_length=16)
+
+    @field_validator("operands")
+    @classmethod
+    def canonical_set(cls, values, info):
+        if info.data.get("op") != "in":
+            return values
+        return tuple(sorted(set(values), key=lambda x: (x.kind, x.value)))
+
+    @model_validator(mode="after")
+    def valid_predicate(self):
+        n = len(self.operands)
+        if self.op in {"is_missing", "not_missing"}:
+            if n:
+                raise ValueError("Missingness checks take no operands.")
+        elif not n or (self.op != "in" and n != 1) or len({x.kind for x in self.operands}) != 1:
+            raise ValueError("Use one typed operand, or a nonempty homogeneous membership set.")
+        elif self.op in ORDERED and self.operands[0].kind not in {"integer", "decimal", "float"}:
+            raise ValueError("Ordered predicates require numeric operands.")
+        return self
+
+    def describe(self):
+        if not self.operands:
+            return f"{self.column} {self.op}"
+        values = ", ".join(json.dumps(x.value, ensure_ascii=False) for x in self.operands)
+        return f"{self.column} {self.op} {self.operands[0].kind}({values})"
+
+
+class CalendarKey(Frozen):
+    kind: Literal["date", "datetime"]
+    value: str = Field(max_length=64)
+
+    @field_validator("value")
+    @classmethod
+    def canonical(cls, value, info):
+        if info.data.get("kind") == "date":
+            return date.fromisoformat(value).isoformat()
+        if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
+                            r"(?:\.[0-9]{1,9})?(?:Z|[+-][0-9]{2}:[0-9]{2})?", value):
+            raise ValueError("Use an ISO calendar timestamp.")
+        instant = pd.Timestamp(value)
+        if instant.tz is not None:
+            instant = instant.tz_convert("UTC")
+        return instant.isoformat()
+
+    def native(self):
+        return date.fromisoformat(self.value) if self.kind == "date" else pd.Timestamp(self.value)
+
+
+GroupKey = Annotated[tuple[Operand | CalendarKey | None, ...], Field(min_length=1, max_length=3)]
+
+
+class GroupComparison(Frozen):
+    operation: Literal["difference", "absolute_difference", "relative_change", "percentage_points"]
+    baseline: GroupKey
+    target: GroupKey
+
+
+class Grouping(Frozen):
+    columns: tuple[str, ...] = Field(min_length=1, max_length=3)
+    missing: Literal["include", "exclude"]
+    view: Literal["rank", "contribution", "pareto"] = "rank"
+    limit: int = Field(default=7, ge=1, le=20, strict=True)
+    comparison: GroupComparison | None = None
+
+    @model_validator(mode="after")
+    def valid_keys(self):
+        if len(set(self.columns)) != len(self.columns):
+            raise ValueError("Grouping columns must be distinct.")
+        if self.comparison:
+            keys = (self.comparison.baseline, self.comparison.target)
+            if keys[0] == keys[1] or any(len(k) != len(self.columns) for k in keys):
+                raise ValueError("Compare two distinct keys at the declared grain.")
+        return self
+
+
+class MeasurementOptions(Frozen):
+    method: Method
+    population: Literal["analytical_rows", "joined_rows"] = "analytical_rows"
+    filters: tuple[Predicate, ...] = Field(default=(), max_length=8)
+    column: str | None = None
+    event: Predicate | None = None
+    denominator_policy: Literal["known", "all_eligible"] | None = None
+
+    second_column: str | None = None
+    grouping: Grouping | None = None
+
+    @field_validator("filters")
+    @classmethod
+    def canonical_conjunction(cls, filters):
+        return tuple(sorted(set(filters), key=lambda p: p.model_dump_json()))
+
+    @model_validator(mode="after")
+    def validate_method(self):
+        needs_column = self.method in STATS | NUMERIC | {"missing_count", "nonmissing_count", "missing_percent"}
+        if needs_column != (self.column is not None):
+            raise ValueError("The target column does not match the method.")
+        if (self.method in {"event_count", "event_rate"}) != (self.event is not None):
+            raise ValueError("Only event methods require an event predicate.")
+        if (self.method == "event_rate") != (self.denominator_policy is not None):
+            raise ValueError("Only event rates require an explicit denominator policy.")
+        if self.method == "filtered_count" and not self.filters:
+            raise ValueError("A filtered count requires a population predicate.")
+        if (self.method == "pearson") != (self.second_column is not None):
+            raise ValueError("Pearson correlation requires a second column.")
+        if self.grouping:
+            if self.method in STATS:
+                raise ValueError("Request statistical summaries for a single filtered population.")
+            if self.grouping.view != "rank" and self.method not in {
+                "row_count", "filtered_count", "event_count", "missing_count", "nonmissing_count", "sum"
+            }:
+                raise ValueError("Shares require a nonnegative additive measure.")
+            comparison = self.grouping.comparison
+            if comparison and comparison.operation == "percentage_points" and self.method not in {
+                "event_rate", "missing_percent", "outlier_rate"
+            }:
+                raise ValueError("Percentage points require rates.")
+        return self
+
+
+class MeasurementSpec(MeasurementOptions):
+    table: str
+
+    def label(self):
+        grain = "joined rows" if self.population == "joined_rows" else "analytical rows"
+        label = f"{self.table} [{grain}]: {self.method.replace('_', ' ')}"
+        if self.column is not None:
+            label += f"({self.column}, {self.second_column})" if self.second_column is not None else f"({self.column})"
+        if self.filters:
+            label += " where " + " AND ".join(p.describe() for p in self.filters)
+        if self.event:
+            label += " event " + self.event.describe()
+        if self.denominator_policy:
+            label += " / known event outcomes" if self.denominator_policy == "known" else " / all eligible rows"
+        if self.grouping:
+            label += f" grouped by {', '.join(self.grouping.columns)} ({self.grouping.missing} missing keys)"
+        return label
+
+
+Count = Annotated[int, Field(ge=0, strict=True)]
+
+
+class MeasurementResult(Frozen):
+    source_rows: Count
+    eligible: Count
+    filter_unknown: Count
+    valid: Count
+    unknown: Count
+    numerator: Count | None
+    denominator: Count | None
+    value: NumberText | None
+    unit: Literal["rows", "percent", "source column units", "squared source column units", "correlation coefficient"]
+    precision: Literal["exact", "rounded (34 significant digits)", "binary floating input (17 significant digits)", "undefined"]
+    limitation: str | None = None
+
+
+    @property
+    def defined(self):
+        return self.value is not None
+
+
+class PublishedNumber(Frozen):
+    value: NumberText
+    precision: str
+
+
+class GroupRow(Frozen):
+    key: GroupKey
+    rank: Count
+    measure: MeasurementResult
+    share: PublishedNumber | None = None
+    cumulative: PublishedNumber | None = None
+
+
+class GroupedResult(Frozen):
+    source_rows: Count
+    eligible: Count
+    filter_unknown: Count
+    missing_key_rows: Count
+    valid: Count
+    unknown: Count
+    group_count: Count
+    omitted_groups: Count
+    groups: tuple[GroupRow, ...] = Field(max_length=20)
+    total: PublishedNumber | None = None
+    comparison: PublishedNumber | None = None
+    comparison_groups: tuple[GroupRow, ...] = Field(default=(), max_length=2)
+    comparison_unit: str | None = None
+    limitation: str | None = None
+
+    @property
+    def defined(self):
+        return self.limitation is None
+
+
+def count_and_population(result: MeasurementResult | GroupedResult | None) -> tuple[int, int] | None:
+    """Extract the legacy count only from an exact, defined row-count result."""
+    if (not isinstance(result, MeasurementResult) or result.unit != "rows" or result.precision != "exact"
+            or result.value is None or not result.value.isascii() or not result.value.isdecimal()):
+        return None
+    count = int(result.value)
+    return (count, result.eligible) if count <= result.eligible else None
+
+
+class ScalarClaim(Frozen):
+    spec: MeasurementSpec
+    result: MeasurementResult | GroupedResult
+    evidence_id: str
+
+    @model_validator(mode="after")
+    def match_result_kind(self):
+        if (self.spec.grouping is not None) != isinstance(self.result, GroupedResult):
+            raise ValueError("The result must have the requested measurement grain.")
+        if isinstance(self.result, GroupedResult) and self.result.comparison is not None:
+            if self.spec.grouping is None or self.spec.grouping.comparison is None or len(self.result.comparison_groups) != 2:
+                raise ValueError("A group comparison needs a comparison contract and both operands.")
+        return self
+
+    @property
+    def label(self):
+        return self.spec.label()
+
+
+def native(value):
+    """Return a type family and comparable native scalar. Preserve identifier and numeric types."""
+    if isinstance(value, Decimal):
+        if value.is_qnan():
+            return None, None
+        return "decimal", bounded_decimal(value)
+    if value is None or value is pd.NA or value is pd.NaT:
+        return None, None
+    if isinstance(value, (bool, np.bool_)):
+        return "boolean", bool(value)
+    if isinstance(value, Integral):
+        number = int(value)
+        if number.bit_length() > 1701 or len(str(abs(number))) > DIGIT_LIMIT:
+            raise MeasurementError("An integer exceeds the supported precision range.")
+        return "integer", number
+    if isinstance(value, (float, np.floating)):
+        if isinstance(value, np.floating) and value.dtype.itemsize > 8:
+            raise MeasurementError("Extended floating types are unsupported.")
+        number = float(value)
+        if math.isnan(number):
+            return None, None
+        if not math.isfinite(number):
+            raise MeasurementError("Non-finite numeric observations are unsupported.")
+        return "float", number
+    if isinstance(value, str):
+        return "text", value
+    raise MeasurementError("Unsupported observation type.")
+
+
+def outcomes(frame, predicate):
+    series = frame[predicate.column]
+    if predicate.op in {"is_missing", "not_missing"}:
+        missing = series.isna()
+        return (missing if predicate.op == "is_missing" else ~missing).tolist()
+    values = {v.native() for v in predicate.operands}
+    operand = next(iter(values))
+    kind = predicate.operands[0].kind
+    dtype = series.dtype
+    declared = None
+    if pd.api.types.is_bool_dtype(dtype):
+        declared = "boolean"
+    elif pd.api.types.is_integer_dtype(dtype):
+        declared = "integer"
+    elif pd.api.types.is_float_dtype(dtype):
+        declared = "float"
+    elif isinstance(dtype, pd.StringDtype):
+        declared = "text"
+    if declared is not None and declared != kind:
+        raise MeasurementError("Predicate operands must match the declared column type.")
+    answers = []
+    for raw in series:
+        observed, value = native(raw)
+        if observed is None:
+            answer = None
+        elif observed != kind:
+            raise MeasurementError("Predicate operands must match the observed column type.")
+        elif predicate.op in ORDERED:
+            answer = ORDERED[predicate.op](value, operand)
+        elif predicate.op == "ne":
+            answer = value != operand
+        else:
+            answer = value in values
+        answers.append(answer)
+    return answers
+
+
+def numeric_text(q, floating):
+    """Serialize rational results without ambient Decimal rounding or binary64 conversion."""
+    if not floating:
+        denominator = q.denominator
+        twos = (denominator & -denominator).bit_length() - 1
+        denominator >>= twos
+        fives = 0
+        while denominator % 5 == 0:
+            denominator //= 5
+            fives += 1
+        if denominator == 1:
+            scale = max(twos, fives)
+            coefficient = abs(q.numerator) * 2**(scale-twos) * 5**(scale-fives)
+            digits = str(coefficient).zfill(scale + 1)
+            text = digits if not scale else digits[:-scale] + "." + digits[-scale:]
+            value = ("-" if q < 0 else "") + text
+            if len(value) > 1100:
+                raise MeasurementError("Exact result exceeds the reporting bound.")
+            return value, "exact"
+    with localcontext(Context(prec=17 if floating else 34, rounding=ROUND_HALF_EVEN)):
+        value = plain(Decimal(q.numerator) / Decimal(q.denominator))
+    if len(value) > 1100:
+        raise MeasurementError("Result exceeds the reporting bound.")
+    return value, "binary floating input (17 significant digits)" if floating else "rounded (34 significant digits)"
+
+
+def calculate(spec: MeasurementSpec, frame: pd.DataFrame, audit: JoinAudit | None = None) -> MeasurementResult | GroupedResult:
+    if spec.population != ("joined_rows" if audit else "analytical_rows"):
+        raise MeasurementError("Measurement grain differs from the named table.")
+    columns = {p.column for p in spec.filters}
+    if spec.event is not None:
+        columns.add(spec.event.column)
+    if spec.column is not None:
+        columns.add(spec.column)
+    if spec.second_column is not None:
+        columns.add(spec.second_column)
+    if spec.grouping:
+        columns.update(spec.grouping.columns)
+    if any(c not in frame or not isinstance(frame.columns.get_loc(c), Integral) for c in columns):
+        raise MeasurementError("A measurement column is absent or ambiguous.")
+    if audit and spec.method in STATS | {"sum", "mean", "median"}:
+        if any(root.repeated_rows and any(c.output_column in (spec.column, spec.second_column) for c in root.columns) for root in audit.lineage):
+            raise MeasurementError("Repeated source measures require a calculation on the original table.")
+
+    selected = frame
+    selection = None
+    filter_unknown = 0
+    if spec.filters:
+        # Pandas nullable booleans implement three-valued AND (False dominates unknown).
+        for pred in spec.filters:
+            matches = pd.array(outcomes(frame, pred), dtype="boolean")
+            selection = matches if selection is None else selection & matches
+        filter_unknown = int(selection.isna().sum())
+        selection = selection.fillna(False)
+        selected = frame.loc[selection]
+    if spec.event is not None:
+        outcomes(frame, spec.event)  # Validate predicate types even outside the selected cohort.
+    if spec.grouping:
+        from lib.grouped_measurements import grouped_result
+        return grouped_result(spec, selected, len(frame), filter_unknown)
+    return _scalar_result(spec, selected, len(frame), filter_unknown)[0]
+
+
+def numeric_observation(raw):
+    """Narrow each canonical numeric value together with its source family."""
+    kind, value = native(raw)
+    if kind is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (Decimal, int, float)):
+        raise MeasurementError("Numeric statistics require one homogeneous numeric type.")
+    return kind, value
+
+
+def _numeric_column(series):
+    values = []
+    kind = None
+    for raw in series:
+        observation = numeric_observation(raw)
+        if observation is None:
+            values.append(None)
+            continue
+        observed, value = observation
+        if kind is not None and observed != kind:
+            raise MeasurementError("Numeric statistics require one homogeneous numeric type.")
+        kind = observed
+        values.append(Fraction(value))
+    return values, kind
+
+
+def _scalar_result(spec, selected, source_rows, filter_unknown):
+    """Return the published result and its unrounded rational for group comparisons."""
+    eligible = len(selected)
+    valid = eligible
+    unknown = 0
+    num = den = reason = None
+    unit = "rows"
+    floating = False
+    q = None
+    rounded_root = False
+    if spec.method in {"missing_count", "nonmissing_count", "missing_percent"}:
+        series = selected[spec.column]
+        unknown = int(series.isna().sum())
+        valid = eligible - unknown
+    if spec.method in {"row_count", "filtered_count", "missing_count", "nonmissing_count"}:
+        count = {"missing_count": unknown, "nonmissing_count": valid}.get(spec.method, eligible)
+        q = Fraction(count)
+    elif spec.method == "missing_percent":
+        unit, num, den = "percent", unknown, eligible
+    elif spec.event is not None:
+        matches = pd.array(outcomes(selected, spec.event), dtype="boolean")
+        unknown = int(matches.isna().sum())
+        valid = eligible - unknown
+        num = int(matches.sum())
+        if spec.method == "event_count":
+            q = Fraction(num)
+        else:
+            unit = "percent"
+            den = valid if spec.denominator_policy == "known" else eligible
+            if unknown and spec.denominator_policy == "all_eligible":
+                reason = "Unknown event outcomes prevent an all-eligible rate."
+    else:
+        unit = "source column units"
+        numbers, kind = _numeric_column(selected[spec.column])
+        floating = kind == "float"
+        if spec.method == "pearson":
+            ys, other_kind = _numeric_column(selected[spec.second_column])
+            floating |= other_kind == "float"
+            pairs = [(x, y) for x, y in zip(numbers, ys) if x is not None and y is not None]
+            valid, unknown = len(pairs), eligible - len(pairs)
+            unit = "correlation coefficient"
+            q, rounded_root, reason = pearson([x for x, _ in pairs], [y for _, y in pairs], 17 if floating else 34)
+        else:
+            observations = [v for v in numbers if v is not None]
+            valid, unknown = len(observations), eligible - len(observations)
+            q, rounded_root, reason = univariate(spec.method, observations, 17 if floating else 34)
+            if spec.method.startswith("variance_"):
+                unit = "squared source column units"
+            elif spec.method in {"outlier_count", "outlier_rate"}:
+                unit = "rows" if spec.method == "outlier_count" else "percent"
+                num = int(q) if q is not None else None
+                den = valid if spec.method == "outlier_rate" else None
+                floating = False
+    if den is not None and not reason:
+        if den:
+            q = Fraction(100 * num, den)
+        else:
+            reason = "The denominator is zero."
+    value, precision = (None, "undefined") if q is None else numeric_text(q, floating)
+    if rounded_root and not floating:
+        precision = "rounded (34 significant digits)"
+    return MeasurementResult(source_rows=source_rows, eligible=eligible, filter_unknown=filter_unknown,
+                             valid=valid, unknown=unknown, numerator=num, denominator=den, value=value,
+                             precision=precision, unit=unit, limitation=reason), q

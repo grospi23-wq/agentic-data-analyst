@@ -168,7 +168,8 @@ class MemoryManager:
                         schema_hash=row["schema_hash"],
                         left_sheet=row["left_sheet"],
                         right_sheet=row["right_sheet"],
-                        on_column=row["on_column"],
+                        **({"key_pairs": json.loads(row["on_column"])} if isinstance(row["on_column"], bytes)
+                           else {"on_column": row["on_column"]}),
                         join_type=row["join_type"],
                         result_name=row["result_name"],
                         row_count_after_join=row["row_count_after_join"],
@@ -235,7 +236,11 @@ class MemoryManager:
         now = _now_iso()
 
         # --- upsert join_records ---
+        if not critic_approved:
+            new_joins = []
         for j in new_joins:
+            if not j.eligible_for_storage(store.schema_hash):
+                continue
             await conn.execute(
                 """
                 INSERT INTO join_records
@@ -245,6 +250,7 @@ class MemoryManager:
                 VALUES (?,?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(schema_hash, left_sheet, right_sheet, on_column, join_type)
                 DO UPDATE SET
+                    result_name          = excluded.result_name,
                     row_count_after_join = excluded.row_count_after_join,
                     critic_score         = excluded.critic_score,
                     last_seen_at         = excluded.last_seen_at
@@ -253,7 +259,7 @@ class MemoryManager:
                     store.schema_hash,
                     j.left_sheet,
                     j.right_sheet,
-                    j.on_column,
+                    j.storage_key(),
                     j.join_type,
                     j.result_name,
                     j.row_count_after_join,

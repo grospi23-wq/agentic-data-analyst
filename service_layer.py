@@ -7,7 +7,9 @@ Scans Project, WSL, and Windows (Desktop/Documents/Downloads) dynamically.
 
 
 import pandas as pd
-import logfire
+from lib.population import PopulationOverrides
+from lib.ui_bridge import UIBridge
+from schema import MissionResult, MissionRoute, mission_result
 from pathlib import Path
 from missions import (
     execute_analysis_mission, 
@@ -18,11 +20,15 @@ from missions import (
 # --- CONFIGURATION ---
 MAX_FILE_SIZE_MB = 50.0
 
+class FileSizeError(ValueError):
+    """The source exceeds the configured file size limit."""
+
+
 def _enforce_size_guard(path: Path) -> None:
     """Prevents OOM by blocking files larger than the threshold."""
     size_mb = path.stat().st_size / (1024 * 1024)
     if size_mb > MAX_FILE_SIZE_MB:
-        raise ValueError(f"File too large ({size_mb:.1f}MB). Threshold is {MAX_FILE_SIZE_MB}MB.")
+        raise FileSizeError(f"File too large ({size_mb:.1f}MB). Threshold is {MAX_FILE_SIZE_MB}MB.")
 
 def _resolve_source_path(source: str) -> Path:
     """
@@ -30,6 +36,12 @@ def _resolve_source_path(source: str) -> Path:
     Covers: Project Root, Data folders, WSL/Windows Desktop, Documents, and Downloads.
     """
     
+    requested = Path(source)
+    if requested.is_file():
+        return requested
+    if requested.is_absolute():
+        raise FileNotFoundError("Source file unavailable.")
+
     # 1. Base Project Paths
     search_dirs = [
         Path("."), 
@@ -78,40 +90,37 @@ def _resolve_source_path(source: str) -> Path:
 
     raise FileNotFoundError(f"Could not find '{source}' in Project, Desktop, Documents, or Downloads (WSL/Windows).")
 
-async def run_analysis_pipeline(source: str, target_sheet: str | None = None, is_sql: bool = False) -> dict | None:
-    """
-    Routes the analysis mission based on the resolved source.
-    """
-    # SQL ROUTE
+async def run_analysis_pipeline(
+    source: str, target_sheet: str | None = None, is_sql: bool = False, bridge: UIBridge | None = None,
+    *, population_overrides: PopulationOverrides | None = None, header_overrides: dict[str, int] | None = None
+) -> MissionResult:
     if is_sql:
-        logfire.info("Routing to SQL mission: {url}", url=source)
-        return await execute_sql_mission(source)
+        if population_overrides or header_overrides:
+            return mission_result("sql", "Population overrides apply to Excel worksheets only.")
+        return await execute_sql_mission(source, bridge=bridge)
 
-    # FILE ROUTE
+    route: MissionRoute = "single-sheet" if target_sheet or Path(source).suffix.lower() == ".csv" else "undetermined"
     try:
-        path = _resolve_source_path(source)
-        path = path.resolve()
+        path = _resolve_source_path(source).resolve()
         _enforce_size_guard(path)
-        
-        print(f"📂 Resolved: {path}")
-        logfire.info("File resolved", path=str(path))
-    except FileNotFoundError as e:
-        print(f"❌ {e}")
-        return None
+        if path.suffix.lower() == ".csv":
+            target_sheet = path.stem
+        elif path.suffix.lower() != ".xlsx":
+            return mission_result(route, "A CSV or XLSX source file is required.")
+        elif not target_sheet:
+            with pd.ExcelFile(path) as workbook:
+                if len(workbook.sheet_names) == 1:
+                    target_sheet = workbook.sheet_names[0]
+    except FileNotFoundError:
+        return mission_result(route, "Source file unavailable.")
+    except FileSizeError as exc:
+        return mission_result(route, str(exc))
+    except Exception:
+        return mission_result(route, "The source file could not be opened.")
 
-    # Processing Logic
-    is_csv = path.suffix.lower() == ".csv"
-    if is_csv:
-        return await execute_analysis_mission(str(path), target_sheet=path.stem)
-    
+    options = {"population_overrides": population_overrides} if population_overrides is not None else {}
+    if header_overrides is not None:
+        options["header_overrides"] = header_overrides
     if target_sheet:
-        return await execute_analysis_mission(str(path), target_sheet=target_sheet)
-
-    # Excel Logic
-    excel_file = pd.ExcelFile(path)
-    sheet_names = excel_file.sheet_names
-    
-    if len(sheet_names) == 1:
-        return await execute_analysis_mission(str(path), target_sheet=sheet_names[0])
-    else:
-        return await execute_multi_sheet_mission(str(path))
+        return await execute_analysis_mission(str(path), target_sheet=target_sheet, bridge=bridge, **options)
+    return await execute_multi_sheet_mission(str(path), bridge=bridge, **options)

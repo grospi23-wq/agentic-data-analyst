@@ -1,0 +1,409 @@
+"""Attempt-local aggregate evidence and the shared publication decision."""
+
+from collections import Counter
+from collections.abc import Mapping
+from dataclasses import dataclass, field, replace
+import hashlib
+import json
+import math
+import re
+from typing import Literal
+from uuid import uuid4
+
+import pandas as pd
+
+from lib.evidence_charts import publication_chart
+from lib.joins import JoinAudit
+from lib.measurements import GroupedResult, MeasurementError, MeasurementResult, MeasurementSpec, ScalarClaim, calculate, count_and_population
+from lib.population import Population, ROW_SCOPE, frame_digest
+from generated_modules.data_profiler import ProfilerReport
+from schema import AggregateClaim, AnalystOutput, ChartSpec, CriticReport
+
+Metric = str
+REFERENCE = re.compile(r"\[\[([1-9][0-9]{0,5})\]\]")
+
+
+@dataclass(frozen=True)
+class Evidence:
+    source: Literal["profiler", "measurement", "python"]
+    status: Literal["computed", "failed", "unusable", "undefined", "invalid"]
+    table: str | None = None
+    missing_column: str | None = None
+    numerator: int | None = None
+    denominator: int | None = None
+    scalar: float | None = None
+    spec: MeasurementSpec | None = None
+    result: MeasurementResult | GroupedResult | None = None
+    fingerprint: str | None = None
+    required: bool = True
+    invalid_key: str | None = None
+    reason: str | None = None
+    attempt_id: str | None = None
+    repair_options: tuple[MeasurementSpec, ...] = ()
+
+    def metric(self) -> Metric:
+        if self.spec is not None:
+            return self.spec.model_dump_json()
+        if self.invalid_key is not None:
+            return self.invalid_key
+        raise ValueError("A measurement requires a canonical specification or an invalid-request identity.")
+
+    def key_prefix(self) -> str:
+        # Bind the cited ID to its issued request, independently of the scalar recomputation.
+        request = self.spec.model_dump_json() if self.spec else self.invalid_key
+        identity = json.dumps([self.attempt_id, self.source, request, self.fingerprint, self.required])
+        digest = hashlib.sha256(identity.encode()).hexdigest()
+        return f"{self.attempt_id}/{digest}/"
+
+
+@dataclass(frozen=True)
+class InvalidRequest:
+    original: Evidence
+    corrected_by: str | None = None
+    corrected_spec: MeasurementSpec | None = None
+
+    def review_payload(self) -> dict:
+        return {
+            "request_key": self.original.invalid_key, "table": self.original.table,
+            "required": self.original.required, "reason": self.original.reason,
+            "allowed_corrections": [s.model_dump(mode="json") for s in self.original.repair_options],
+            "corrected_by": self.corrected_by,
+            "corrected_spec": self.corrected_spec.model_dump(mode="json") if self.corrected_spec else None,
+        }
+
+
+@dataclass
+class EvidenceLedger:
+    attempt_id: str = field(default_factory=lambda: uuid4().hex)
+    source_fingerprints: dict[str, str] = field(default_factory=dict)
+    join_audits: dict[str, JoinAudit] = field(default_factory=dict)
+    populations: dict[str, Population] = field(default_factory=dict)
+    records: Mapping[str, Evidence] = field(default_factory=dict)
+    numeric_limitations: list[str] = field(default_factory=list)
+    invalid_requests: dict[str, InvalidRequest] = field(default_factory=dict)
+
+    def join_limitations(self) -> list[str]:
+        return [line for audit in self.join_audits.values() for line in audit.limitations()]
+
+    def population_limitations(self) -> list[str]:
+        if not self.populations:
+            return []
+        limits = [ROW_SCOPE]
+        for name, pop in self.populations.items():
+            if pop.limitation:
+                limits.append(f"{name}: {pop.limitation}")
+            if pop.header_row and pop.header_row > 1:
+                limits.append(f"{name}: {pop.header_method} header at row {pop.header_row}; "
+                              f"{pop.header_row - 1} preamble rows.")
+            if pop.exclusions:
+                limits.append(f"{name}: {pop.loaded_count} loaded, {pop.included_count} included, "
+                              f"{pop.excluded_count} excluded.")
+                reasons = Counter()
+                for item in pop.exclusions:
+                    reasons[item.reason] += item.rows[1] - item.rows[0] + 1
+                limits.extend(f"{reason}: {count}" for reason, count in reasons.items())
+        return limits
+
+    def add(self, record: Evidence) -> str:
+        if not isinstance(self.records, dict):
+            raise RuntimeError("Only the attempt's evidence writer can issue records.")
+        record = replace(record, attempt_id=self.attempt_id,
+                         fingerprint=record.fingerprint or self.source_fingerprints.get(record.table))
+        key = f"{record.key_prefix()}{len(self.records) + 1}"
+        self.records[key] = record
+        if record.source == "measurement":
+            if record.status == "invalid":
+                self.invalid_requests[key] = InvalidRequest(record)
+            elif record.spec is not None:
+                for original_id, request in self.invalid_requests.items():
+                    if (request.corrected_by is None and (record.required or not request.original.required)
+                            and record.spec in request.original.repair_options):
+                        self.invalid_requests[original_id] = replace(request, corrected_by=key, corrected_spec=record.spec)
+        return key
+
+    def requested_measurements(self) -> set[Metric]:
+        contracts = {r.metric() for r in self.records.values()
+                     if r.source == "measurement" and r.required and r.spec is not None}
+        contracts.update(request.corrected_spec.model_dump_json() for request in self.invalid_requests.values()
+                         if request.original.required and request.corrected_spec is not None)
+        return contracts
+
+    def catalog(self) -> dict:
+        catalog = {}
+        for key, item in self.records.items():
+            public = vars(item).copy()
+            del public["fingerprint"]
+            del public["repair_options"]  # Reviewed separately with the original request and its correction.
+            for name in ("spec", "result"):
+                model = getattr(item, name)
+                public[name] = model.model_dump(mode="json") if model else None
+            catalog[key] = public
+        return catalog
+
+    def add_profiles(self, profiles: dict[str, ProfilerReport], frames: dict[str, pd.DataFrame]) -> None:
+        for name, profile in profiles.items():
+            if name not in frames:
+                continue
+            rows = len(frames[name])
+            self.numeric_limitations.extend(f"{name}.{note}" for note in profile.numeric_limitations)
+            counts = [(None, rows)]
+            for column, stats in profile.missing_data.column_stats.items():
+                count = stats.get("count")
+                if count is not None and math.isfinite(count) and int(count) == count and 0 <= count <= rows:
+                    counts.append((column, int(count)))
+            for column, count in counts:
+                missing = count if column is not None else 0
+                spec = MeasurementSpec(table=name, method="missing_count" if column is not None else "row_count",
+                                       column=column, population="joined_rows" if name in self.join_audits else "analytical_rows")
+                # Retain what the profiler reported. Verification reads the trusted frame independently.
+                result = MeasurementResult(source_rows=rows, eligible=rows, filter_unknown=0, valid=rows-missing,
+                                           unknown=missing, numerator=None, denominator=None, value=str(count),
+                                           unit="rows", precision="exact")
+                self.add(Evidence("profiler", "computed", name, column, count, rows, spec=spec, result=result))
+
+
+VALIDATION_SCOPE = (
+    "Cited aggregates, group comparisons, dispersion, quartiles, outliers and Pearson association are recomputed on the stated population. "
+    "Prose, including quantities in words, receives Critic review."
+)
+
+
+def describe_claim(claim: AggregateClaim | ScalarClaim) -> str:
+    if isinstance(claim, ScalarClaim):
+        r = claim.result
+        if isinstance(r, GroupedResult):
+            grouping = claim.spec.grouping
+            if grouping is None:
+                raise ValueError("Grouped results require a grouping contract.")
+            def key_text(row):
+                return ", ".join(f"{column} = {key.kind} {json.dumps(key.value, ensure_ascii=False)}"
+                                 if key else f"{column} = missing"
+                                 for column, key in zip(grouping.columns, row.key))
+            lines = [f"{claim.label}: {r.eligible} eligible of {r.source_rows} rows; "
+                     f"{r.valid} valid and {r.unknown} unknown across included groups; {r.filter_unknown} unknown filter outcomes; {r.missing_key_rows} rows with missing keys; "
+                     f"{r.omitted_groups} of {r.group_count} groups omitted."]
+            for row in r.groups:
+                m = row.measure
+                line = (f"Rank {row.rank}, {key_text(row)}: {m.value} {m.unit} ({m.precision}; "
+                        f"{m.eligible} eligible, {m.valid} valid, {m.unknown} unknown)")
+                if m.denominator is not None:
+                    line += f" ({m.numerator}/{m.denominator})"
+                if row.share:
+                    line += f", share {row.share.value}% ({row.share.precision})"
+                if row.cumulative:
+                    line += f", cumulative {row.cumulative.value}% ({row.cumulative.precision})"
+                lines.append(line)
+            if r.total:
+                lines.append(f"Total across all included groups: {r.total.value} ({r.total.precision}).")
+            if r.comparison:
+                if grouping.comparison is None:
+                    raise ValueError("Missing group comparison contract.")
+                left, right = r.comparison_groups
+                lines.append(f"{grouping.comparison.operation} from {key_text(left)} "
+                             f"({left.measure.value}) to {key_text(right)} ({right.measure.value}): "
+                             f"{r.comparison.value} {r.comparison_unit} ({r.comparison.precision}).")
+            return "\n".join(lines)
+        details = [f"{r.eligible} eligible of {r.source_rows} rows", f"{r.valid} valid", f"{r.unknown} unknown"]
+        if r.filter_unknown:
+            details.append(f"{r.filter_unknown} rows excluded with unknown filter status")
+        if r.denominator is not None:
+            details.append(f"{r.numerator}/{r.denominator}")
+        if claim.spec.method == "event_count":
+            details.append("observed positive outcomes")
+        if claim.spec.method == "pearson":
+            details.append(f"{r.valid} paired observations; descriptive association")
+        if claim.spec.method.startswith(("variance_", "std_")):
+            details.append("sample divisor n-1" if claim.spec.method.endswith("_sample") else "population divisor n")
+        if claim.spec.method in {"q1", "q3", "iqr", "outlier_count", "outlier_rate"}:
+            details.append("linear quartiles at (n-1)p")
+        if claim.spec.method in {"outlier_count", "outlier_rate"}:
+            details.append("strictly outside the 1.5 IQR fences")
+        details.append(r.precision)
+        return f"{claim.label}: {r.value} {r.unit} ({', '.join(details)})"
+    value = str(claim.numerator) if claim.unit == "count" else f"{claim.value:.2f}%"
+    return f"{claim.label}: {value} ({claim.numerator}/{claim.denominator})"
+
+
+def render_claims(text: str, report: AnalystOutput) -> str:
+    def replace(match: re.Match) -> str:
+        index = int(match[1]) - 1
+        if index >= len(report.claims):
+            return "[unresolved claim]"
+        return describe_claim(report.claims[index])
+
+    return REFERENCE.sub(replace, text)
+
+
+def check_claims(report: AnalystOutput, ledger: EvidenceLedger, frames: dict[str, pd.DataFrame],
+                 required_measurements: set[Metric]) -> list[str]:
+    """Recompute against the source frames, never against the analyst's mutable namespace."""
+    issues = []
+    if set(ledger.source_fingerprints) != ledger.populations.keys() | ledger.join_audits.keys():
+        issues.append("A source population or join audit is missing from the reconciled frame set.")
+    for name, pop in ledger.populations.items():
+        frame = frames.get(name)
+        if (frame is None or len(frame) != pop.included_count
+                or frame_digest(frame) != ledger.source_fingerprints.get(name)):
+            issues.append("The analytical rows differ from the reconciled source population.")
+            break
+    for name, audit in ledger.join_audits.items():
+        frame = frames.get(name)
+        if (frame is None or len(frame) != audit.actual_rows or audit.expected_rows != audit.actual_rows
+                or frame_digest(frame) != ledger.source_fingerprints.get(name)):
+            issues.append("The derived table differs from its audited join output.")
+            break
+    if not report.claims or report.unsupported_claims:
+        issues.append("Required claims or checks are unsupported.")
+    if not report.final_report_markdown.strip() or not report.hypothesis_validation.strip():
+        issues.append("Report narrative or hypothesis assessment is missing.")
+    narrative_refs = {int(i) for i in REFERENCE.findall(report.final_report_markdown)}
+    if narrative_refs != set(range(1, len(report.claims) + 1)):
+        issues.append("Narrative references must cover exactly the reported claims.")
+    for text in (report.final_report_markdown, report.hypothesis_validation, *report.material_limitations):
+        remainder = REFERENCE.sub("", text)
+        if re.search(r"\d|\[\[|\]\]", remainder) or any(int(i) > len(report.claims) for i in REFERENCE.findall(text)):
+            issues.append("Numeric literals and markers in report text must use valid claim references.")
+            break
+
+    measured = {r.metric(): r for key, r in ledger.records.items()
+                if r.source == "measurement" and r.required and r.spec is not None
+                and r.attempt_id == ledger.attempt_id and key.startswith(r.key_prefix())}
+    recomputed = {}
+
+    def verify_scalar(record):
+        spec = record.spec
+        if (spec is None or record.table != spec.table or spec.table not in frames
+                or record.fingerprint is None or record.fingerprint != ledger.source_fingerprints.get(spec.table)):
+            return False
+        if spec not in recomputed:
+            try:
+                checked = MeasurementSpec.model_validate(spec.model_dump())
+                recomputed[spec] = calculate(checked, frames[spec.table], ledger.join_audits.get(spec.table))
+            except (MeasurementError, ArithmeticError, TypeError, ValueError):
+                recomputed[spec] = None
+        result = recomputed[spec]
+        if result is None or not result.defined or record.result != result:
+            return False
+        if record.numerator is not None or record.denominator is not None:
+            return (spec.grouping is None and spec.method in {"row_count", "missing_count"}
+                    and count_and_population(result) == (record.numerator, record.denominator))
+        return True
+
+    for metric in required_measurements | ledger.requested_measurements():
+        item = measured.get(metric)
+        if item is None or item.status != "computed":
+            issues.append("A required measurement did not complete successfully.")
+            break
+        if not verify_scalar(item):
+            issues.append("A required scalar measurement differs from its specification or source.")
+
+    if any(request.original.required and request.corrected_by is None for request in ledger.invalid_requests.values()):
+        issues.append("A required measurement request is invalid and has no matching correction.")
+
+    for i, claim in enumerate(report.claims, 1):
+        record = ledger.records.get(claim.evidence_id)
+        if (record is None or record.attempt_id != ledger.attempt_id
+                or not claim.evidence_id.startswith(record.key_prefix()) or record.status != "computed"
+                or record.source not in {"measurement", "profiler"}):
+            issues.append(f"Claim {i} lacks matching current aggregate evidence.")
+            continue
+        if isinstance(claim, ScalarClaim):
+            if record.spec != claim.spec or record.result != claim.result or not verify_scalar(record):
+                issues.append(f"Claim {i} differs from the current verified scalar measurement.")
+            continue
+        expected_population = "joined_rows" if claim.table in ledger.join_audits else "analytical_rows"
+        if claim.population != expected_population:
+            issues.append(f"Claim {i} uses an unsupported business or entity population.")
+            continue
+        col = claim.missing_column
+        if (record.spec is None or record.spec.grouping is not None
+                or record.spec.method != ("missing_count" if col is not None else "row_count")
+                or record.spec.population != claim.population or record.spec.filters or record.spec.column != col
+                or record.table != claim.table or not verify_scalar(record)):
+            issues.append(f"Claim {i} lacks matching current aggregate evidence.")
+            continue
+        counts = count_and_population(record.result)
+        if counts is None:
+            issues.append(f"Claim {i} lacks a defined scalar count.")
+            continue
+        count, rows = counts
+        if (count, rows) != (claim.numerator, claim.denominator):
+            issues.append(f"Claim {i} has an incorrect numerator or denominator.")
+            continue
+        if claim.unit == "percent" and rows == 0:
+            issues.append(f"Claim {i} has an undefined percentage.")
+            continue
+        expected = count if claim.unit == "count" else round(100 * count / rows, 2)
+        if claim.value != expected:
+            issues.append(f"Claim {i} has incorrect arithmetic.")
+    for chart in report.charts:
+        try:
+            publication_chart(chart, report.claims)
+        except ValueError as exc:
+            issues.append(str(exc))
+    return issues
+
+
+@dataclass(frozen=True)
+class Review:
+    digest: str
+    decision_json: str
+
+
+@dataclass
+class Attempt:
+    evidence: EvidenceLedger = field(default_factory=EvidenceLedger)
+    report: AnalystOutput | None = None
+    review: Review | None = None
+    issues: tuple[str, ...] | None = None
+    error: str | None = None
+
+    def review_payload(self) -> dict:
+        charts = []
+        if self.report:
+            for chart in self.report.charts:
+                try:
+                    charts.append(publication_chart(chart, self.report.claims).model_dump())
+                except ValueError:
+                    continue  # The rejected proposal and deterministic failure are both included below.
+        return {
+            "attempt": self.evidence.attempt_id,
+            "report": self.report.model_dump(mode="json") if self.report else None,
+            "evidence": self.evidence.catalog(),
+            "invalid_measurement_requests": {key: request.review_payload()
+                                             for key, request in self.evidence.invalid_requests.items()},
+            "join_audits": {name: a.model_dump() for name, a in self.evidence.join_audits.items()},
+            "populations": {name: pop.model_dump() for name, pop in self.evidence.populations.items()},
+            "validation_scope": VALIDATION_SCOPE,
+            "publication_charts": charts,
+            "check_failures": self.issues,
+        }
+
+    def digest(self) -> str:
+        bindings = {key: r.fingerprint for key, r in self.evidence.records.items() if r.fingerprint}
+        data = json.dumps([self.review_payload(), self.evidence.source_fingerprints, bindings], sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(data.encode()).hexdigest()
+
+    def paired_decision(self) -> CriticReport | None:
+        if self.report is None or self.review is None or self.review.digest != self.digest():
+            return None
+        return CriticReport.model_validate_json(self.review.decision_json)
+
+    def publication_blocker(self) -> str | None:
+        if self.error:
+            return self.error
+        critic = self.paired_decision()
+        if critic is None:
+            return "No Critic decision is bound to the current report and evidence."
+        if (not critic.approved or critic.structural_failures or any(f.severity == "block" for f in critic.findings)
+                or not 0 <= critic.score <= 1):
+            return "The Critic decision does not authorize publication."
+        if self.report.join_limitations != self.evidence.join_limitations():
+            return "Mandatory join limitations differ from the reviewed audits."
+        if self.report.numeric_limitations != self.evidence.numeric_limitations:
+            return "Mandatory numeric limitations differ from the profile."
+        if self.report.population_limitations != self.evidence.population_limitations():
+            return "Mandatory population limitations differ from the current source population."
+        if self.issues is None:
+            return "Required aggregate checks were not performed."
+        return self.issues[0] if self.issues else None

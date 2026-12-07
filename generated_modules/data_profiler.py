@@ -3,10 +3,17 @@ Data Profiling & Statistical Library for Pandas DataFrames.
 Provides rich, agent-readable Pydantic models for statistical insights.
 """
 
-from typing import List, Dict, Literal, Optional
+import statistics
+from decimal import Context, Decimal, localcontext
+from itertools import combinations_with_replacement
+from math import isfinite
+from numbers import Integral
+from typing import Any, Dict, List, Literal, cast
+
 import pandas as pd
 from pydantic import BaseModel, Field
 
+from lib.population import numeric_profile_column
 
 class OutlierReport(BaseModel):
     """Detailed report for outliers in a specific column."""
@@ -28,12 +35,11 @@ class MissingDataReport(BaseModel):
 
 class ProfilerReport(BaseModel):
     """Consolidated statistical report for an analyst agent."""
+    numeric_limitations: list[str] = Field(default_factory=list)
     outliers: List[OutlierReport]
     missing_data: MissingDataReport
     correlations: Dict[str, Dict[str, float]]
 
-
-from typing import List, Dict, Literal, Optional, cast, Any
 
 def detect_outliers(df: pd.DataFrame, column: str) -> OutlierReport:
     """Detect outliers using IQR and return a structured report."""
@@ -79,17 +85,81 @@ def detect_outliers(df: pd.DataFrame, column: str) -> OutlierReport:
     )
 
 
-def get_full_profile(df: pd.DataFrame, skip_discrete_outliers: bool = True) -> ProfilerReport:
+def _unit_interval(values):
+    """Subtract the paired minimum in native precision before projecting the variation to floats."""
+    exact = []
+    for value in values:
+        if isinstance(value, Integral):
+            value = int(value)
+        if not isinstance(value, (Decimal, int, float)):
+            raise ValueError("unsupported numeric partner")
+        number = Decimal(value) if not isinstance(value, float) else Decimal.from_float(value)
+        if not number.is_finite():
+            raise ValueError("non-finite paired observation")
+        exact.append(number)
+    low, high = min(exact), max(exact)
+    if low == high:
+        raise ValueError("constant on the paired observations")
+    with localcontext(Context(prec=40)):
+        span = high - low
+        return [float((value - low) / span) for value in exact]
+
+
+def _correlations(projected, original, decimals, requested, limitations):
+    numeric = projected.select_dtypes(include=["number", "bool"], exclude=["timedelta"])
+    columns = list(numeric) if requested is None else [c for c in dict.fromkeys(requested) if c in numeric]
+    if requested is not None and len(columns) < 2:
+        return {}
+    ordinary = [c for c in columns if c not in decimals]
+    baseline = numeric[ordinary].corr()
+    result = {c: {} for c in columns}
+    for a, b in combinations_with_replacement(columns, 2):
+        try:
+            if a in decimals or b in decimals:
+                x, y = original[a], original[b]
+                present = x.notna() & y.notna()
+                if present.sum() < 2:
+                    raise ValueError("fewer than two paired observations")
+                left = _unit_interval(x[present].tolist())
+                value = 1.0 if a == b else statistics.correlation(left, _unit_interval(y[present].tolist()))
+            else:
+                value = baseline.at[a, b]
+            if not isfinite(value) or not -1 <= value <= 1:
+                raise ValueError("undefined, non-finite or outside the Pearson bounds")
+        except ValueError as exc:
+            limitations.append(f"{a} / {b}: Pearson correlation omitted ({exc}).")
+            continue
+        result[a][b] = result[b][a] = value
+    return {column: row for column, row in result.items() if row}
+
+
+def get_full_profile(df: pd.DataFrame, skip_discrete_outliers: bool = True, *,
+                     correlation_columns: list[str] | None = None) -> ProfilerReport:
     """Run a comprehensive profiling suite and return a structured report."""
     
+    if len(df) == 0:
+        return ProfilerReport(outliers=[], correlations={}, missing_data=MissingDataReport(
+            total_missing=0, column_stats={str(col): {"count": 0} for col in df.columns}, critical_columns=[]))
+
+    projected = df.copy(deep=False)
+    limitations = []
+    decimals = set()
+    for col, dtype in df.dtypes.items():
+        if pd.api.types.is_object_dtype(dtype):
+            numeric = numeric_profile_column(df[col], limitations)
+            if pd.api.types.is_numeric_dtype(numeric):
+                projected[col] = numeric
+                if any(isinstance(value, Decimal) for value in df[col]):
+                    decimals.add(col)
+
     # 1. Analyze Outliers (Bug #3 Fix: Filtering low-cardinality numeric columns)
     outlier_reports = []
-    numeric_cols = df.select_dtypes(include=['number']).columns
+    numeric_cols = projected.select_dtypes(include=['number']).columns
     for col in numeric_cols:
         # Skip columns like status codes where IQR is meaningless
-        if skip_discrete_outliers and int(cast(Any, df[col].nunique())) < 20:
+        if skip_discrete_outliers and int(cast(Any, projected[col].nunique())) < 20:
             continue
-        outlier_reports.append(detect_outliers(df, col))
+        outlier_reports.append(detect_outliers(projected, col))
         
     # 2. Analyze Missing Data (Hardened for strict type checkers)
     missing_counts = df.isnull().sum()
@@ -116,13 +186,13 @@ def get_full_profile(df: pd.DataFrame, skip_discrete_outliers: bool = True) -> P
         critical_columns=critical
     )
     
-    # 3. Correlations (Directly converted to dict)
-    corr_matrix = df.corr(numeric_only=True).to_dict()
+    corr_matrix = _correlations(projected, df, decimals, correlation_columns, limitations)
     
     return ProfilerReport(
         outliers=outlier_reports,
         missing_data=missing_report,
-        correlations=corr_matrix
+        correlations=corr_matrix,
+        numeric_limitations=limitations,
     )
 
 

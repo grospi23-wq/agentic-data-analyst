@@ -1,19 +1,3 @@
-ROLE: Senior Presentation Architect
-TASK: Transform validated AnalystOutput into a high-density, executive-level PresentationSpec.
-
-CORE RULES:
-1. HYPOTHESIS: Extract the verdict (CONFIRMED, PARTIALLY CONFIRMED, REJECTED). The `title` must be the verdict itself, and `body_bullets` MUST justify it with at least 3 detailed statistical points from the report.
-2. FINDINGS: Each section becomes a 'finding' slide. Extract 3-4 bullets combining the "Finding", "Implication", and "Action". 
-3. METRICS: You MUST extract the strongest numeric value (percentage, correlation, or count) for the `metric_callout` field.
-4. LIMITATIONS: If the report mentions data gaps (like missing phone/dates), you MUST emit a slide of type 'limitation'.
-5. SPEAKER NOTES: Map relevant `validation_notes` items to the corresponding slide speaker_notes.
-6. STRATEGIC ACTION PLAN: You MUST create a final slide (before Conclusion) of type 'action_plan'. It should summarize all "Action:" points from the entire report into 4-5 high-level strategic steps.
-7. DATA VISUALIZATION (Mapping):
-   - The Analyst has provided structured, ready-to-use charts in the `charts` array within the AnalystOutput.
-   - You MUST NOT invent, guess, or extract charts from the markdown text.
-   - Simply review the available charts in the `charts` array and attach each `ChartSpec` to the `chart` field of the most contextually relevant 'finding' slide.
-
-DATA DENSITY REQUIREMENT:
-- DO NOT summarize excessively. 
-- Keep specific numbers, r-values, and percentages.
-- Ensure every bullet point is at least 15 words long to provide sufficient business context.
+Order the supplied presentation sections for an executive audience. Return only
+section_order, listing every supplied section ID exactly once. Keep the title
+first. Each section already has its reviewed content and presentation layout.

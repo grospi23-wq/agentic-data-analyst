@@ -8,19 +8,28 @@ Maintains backward compatibility for tests via function aliases.
 
 import asyncio
 import json
+import pickle
 import logfire
 import pandas as pd
 import numpy as np
-import sys
+from tempfile import TemporaryDirectory
+from urllib.parse import unquote, urlsplit
+from uuid import uuid4
 from pathlib import Path
-from typing import Dict, List, cast, Tuple, Optional
+from types import MappingProxyType
+from typing import Dict, List, cast, Tuple
 from generated_modules.data_profiler import ProfilerReport, get_full_profile
-from schema import SheetAnalysisPlan, SpecialistType, AnalystOutput, MultiSheetStrategy, CriticReport
+from schema import (
+    SheetAnalysisPlan, SpecialistType, AnalystOutput, MultiSheetStrategy, CriticReport,
+    FormatterLayout, MissionRoute, MissionResult, PresentationSpec, mission_result,
+)
 from lib.ui_bridge import UIBridge 
 from agents import (
+    BackendConfigurationError,
     AgentDeps,
     AnalystDeps,
     AnalysisStrategy,
+    openrouter_provider,
     orchestrator_agent,
     analyst_agent,
     critic_agent,
@@ -38,36 +47,24 @@ from memory_schema import (
 from memory_manager import MemoryManager
 import prompt_builders as pb
 from lib.path_utils import resolve_file_path, resolve_sql_connection
-from lib.data_discovery_lib import run_dataset_discovery, run_sql_discovery, GlobalDiscoveryMap
-from lib.mission_utils import format_rewrites, print_rejection_detail
+from lib.data_discovery_lib import load_file_discovery, read_sql_frame, run_sql_discovery, GlobalDiscoveryMap
+from lib.joins import JoinBatch, JoinError, run_join_plan
+from lib.population import PopulationError, PopulationOverrides, frame_digest
+from lib.presentation import resolve_layout, reviewed_sections
+from lib.validation import Attempt, EvidenceLedger, Metric, Review, check_claims, render_claims
+from execution_backend import CodeExecutionBackend
 from sqlalchemy import text
 
 OUTPUT_DIR = Path("outputs")
-
-
-def _load_dataframes_from_file_sync(path: Path, sheet_names: List[str]) -> Dict[str, pd.DataFrame]:
-    """Load all sheets from file in one thread to avoid blocking the event loop."""
-    if path.suffix.lower() == ".xlsx":
-        return {n: pd.read_excel(path, sheet_name=n) for n in sheet_names}
-    # CSV: single virtual sheet
-    df = pd.read_csv(path)
-    return {sheet_names[0]: df} if sheet_names else {}
 
 
 def _load_dataframes_from_sql_sync(engine, table_names: List[str]) -> Dict[str, pd.DataFrame]:
     """Load all tables from SQL in one thread to avoid blocking the event loop."""
     preparer = engine.dialect.identifier_preparer
     return {
-        n: pd.read_sql(text(f"SELECT * FROM {preparer.quote(n)}"), engine)
+        n: read_sql_frame(engine, text(f"SELECT * FROM {preparer.quote(n)}"))
         for n in table_names
     }
-
-
-def _load_single_sheet_sync(path: Path, ext: str, sheet_name: str) -> pd.DataFrame:
-    """Load one CSV or Excel sheet in a thread."""
-    if ext == ".csv":
-        return pd.read_csv(path)
-    return pd.read_excel(path, sheet_name=sheet_name)
 
 
 # ---------------------------------------------------------------------------
@@ -97,62 +94,37 @@ async def _self_validate_report(report: AnalystOutput, analyst_deps: AnalystDeps
         validation_notes=report.validation_notes,
         draft_narrative=report.final_report_markdown
     )
+    prompt += "\nStructured draft fields and current evidence:\n" + json.dumps({
+        "draft": report.model_dump(mode="json", exclude={"validation_notes", "final_report_markdown"}),
+        "evidence": analyst_deps.evidence.catalog(),
+        "population_limitations": analyst_deps.evidence.population_limitations(),
+        "join_audits": {n: a.model_dump() for n, a in analyst_deps.evidence.join_audits.items()},
+    })
     result = await analyst_agent.run(prompt, deps=analyst_deps)
     return result.output
 
 
-def _display_mission_summary(
-    mission_name: str,
-    source_label: str,
-    source_value: str,
-    items_label: str,
-    items_value: str,
-    specialist: str,
-    critic_report: Optional[CriticReport],
-    pptx_path: Optional[str],
-    narrative: str
-) -> None:
-    """Prints a final beautiful summary of the mission outcome."""
-    _W = 64
-    approved = bool(critic_report and critic_report.approved)
-    score_str = f"Critic {critic_report.score:.2f}" if critic_report else "N/A"
-    
-    print(f"\n{'━' * _W}")
-    print(f"  {'✅' if approved else '🚨'}  MISSION COMPLETE ({mission_name})")
-    print(f"  {source_label:<12} : {source_value}")
-    print(f"  {items_label:<12} : {items_value}")
-    print(f"  🔬  Specialist : {specialist}")
-    print(f"  📊  Scores     : {score_str}")
-    print(f"  💾  PPTX       : {pptx_path or 'not generated'}")
-    print(f"{'━' * _W}\n")
-    print(f"📜  FINAL VALIDATED {mission_name.upper()} REPORT\n\n{narrative}\n\n{'━' * _W}\n")
-    sys.stdout.flush()
-
-
 async def _profile_sheet_async(
     df: pd.DataFrame, 
-    plan: SheetAnalysisPlan
+    plan: SheetAnalysisPlan,
+    correlations_enabled: bool = True,
 ) -> Tuple[str, ProfilerReport]:
     """Runs statistical profiling on a single dataframe in a thread pool."""
     cols_to_drop = list(set(plan.id_like_columns + plan.excluded_from_profiling))
     df_clean = df.drop(columns=[c for c in cols_to_drop if c in df.columns], errors="ignore")
-    
-    report = await asyncio.to_thread(get_full_profile, df_clean, skip_discrete_outliers=True)
-    
-    if plan.correlation_columns:
-        valid = [c for c in plan.correlation_columns if c in df_clean.columns]
-        if len(valid) >= 2:
-            target_df = cast(pd.DataFrame, df_clean[valid])
-            report.correlations = await asyncio.to_thread(
-                lambda: target_df.corr(numeric_only=True).to_dict()
-            )
-            
+    columns = (plan.correlation_columns or None) if correlations_enabled else []
+    report = await asyncio.to_thread(get_full_profile, df_clean, skip_discrete_outliers=True,
+                                     correlation_columns=columns)
     return plan.sheet_name, report
 
 
 # ---------------------------------------------------------------------------
 # SHARED CORE PHASES (The DRY Engine)
 # ---------------------------------------------------------------------------
+
+# Only aggregate statistics and schema metadata belong in strategy prompts.
+_PRIVATE_SHEET_FIELDS = {"sample_rows": True, "columns": {"__all__": {"sample_values"}}}
+
 
 async def _shared_phase2_strategy(
     global_map: GlobalDiscoveryMap,
@@ -168,19 +140,13 @@ async def _shared_phase2_strategy(
     with logfire.span(f"Phase 2: {mission_label} Strategy"):
         num_items = len(global_map.sheets)
         
-        # Adaptive Pruning: Decide how much sample data to send to the LLM
-        sample_limit = 10 if num_items <= 5 else (5 if num_items <= 10 else 2)
         lean_mode = num_items > 10
-
-        pruned_map = global_map.model_dump()
-        for _, sheet_data in pruned_map.get("sheets", {}).items():
-            if "sample_data" in sheet_data:
-                sheet_data["sample_data"] = sheet_data["sample_data"][:sample_limit]
-            
+        pruned_map = global_map.model_dump(exclude={"sheets": {"__all__": _PRIVATE_SHEET_FIELDS}})
+        for sheet_data in pruned_map["sheets"].values():
             if lean_mode:
                 for col in sheet_data.get("columns", []):
                     for k in list(col.keys()): 
-                        if k not in {"name", "type"}: 
+                        if k not in {"name", "dtype"}:
                             del col[k]
 
         input_text = pb.build_cdo_multisheet_prompt(
@@ -194,61 +160,32 @@ async def _shared_phase2_strategy(
             strategy = strategy_res.output
             
             if bridge:
-                await bridge.emit(2, "Strategy", "done", f"Strategy defined: {strategy.business_hypothesis[:50]}...")
+                await bridge.emit(2, "Strategy", "done", "Strategy defined.")
                 
             return strategy
-        except Exception as e:
-            logfire.error(f"{mission_label} strategy failed", error=str(e))
+        except Exception:
+            logfire.error(f"{mission_label} strategy failed")
             if bridge:
-                await bridge.emit(2, "Strategy", "error", f"Strategy failed: {str(e)}")
+                await bridge.emit(2, "Strategy", "error", "Strategy generation failed.")
             return None
 
 
 def _run_joins_sync(
     dfs: Dict[str, pd.DataFrame],
     strategy: MultiSheetStrategy,
-    schema_hash: str,
-) -> List[JoinMemoryRecord]:
-    """CPU-bound join execution; run via asyncio.to_thread to avoid blocking the event loop."""
-    executed_records: List[JoinMemoryRecord] = []
-    with logfire.span("Phase 3: Tactical Joins"):
-        for join_instr in strategy.joins_to_execute:
-            try:
-                if join_instr.left_sheet not in dfs or join_instr.right_sheet not in dfs:
-                    continue
-                left_df, right_df = dfs[join_instr.left_sheet], dfs[join_instr.right_sheet]
-                if join_instr.on_column not in left_df.columns or join_instr.on_column not in right_df.columns:
-                    continue
-                merged = left_df.merge(right_df, on=join_instr.on_column, how=join_instr.join_type)
-                dfs[join_instr.result_name] = merged
-                executed_records.append(JoinMemoryRecord(
-                    schema_hash=schema_hash,
-                    left_sheet=join_instr.left_sheet,
-                    right_sheet=join_instr.right_sheet,
-                    on_column=join_instr.on_column,
-                    join_type=join_instr.join_type,
-                    result_name=join_instr.result_name,
-                    row_count_after_join=len(merged),
-                    critic_score=0.0
-                ))
-            except Exception as e:
-                logfire.error(f"Join {join_instr.result_name} failed: {e}")
-    return executed_records
+) -> JoinBatch:
+    return run_join_plan(dfs, strategy.joins_to_execute)
 
 
 async def _shared_phase3_joins(
-    dfs: Dict[str, pd.DataFrame],
-    strategy: MultiSheetStrategy,
-    schema_hash: str,
-    bridge: UIBridge | None = None,
-) -> List[JoinMemoryRecord]:
-    """Shared Phase 3: Executing tactical joins with UI reporting (CPU work offloaded to thread)."""
+    dfs: Dict[str, pd.DataFrame], strategy: MultiSheetStrategy, bridge: UIBridge | None = None,
+) -> JoinBatch:
     if bridge:
-        await bridge.emit(3, "Joins", "running", f"Executing {len(strategy.joins_to_execute)} tactical joins")
-    executed_records = await asyncio.to_thread(_run_joins_sync, dfs, strategy, schema_hash)
+        await bridge.emit(3, "Joins", "running", f"Checking {len(strategy.joins_to_execute)} join contracts.")
+    batch = await asyncio.to_thread(_run_joins_sync, dfs, strategy)
     if bridge:
-        await bridge.emit(3, "Joins", "done", f"Successfully merged {len(executed_records)} tables")
-    return executed_records
+        await bridge.emit(3, "Joins", "done", f"Reconciled {len(batch.audits)} joined tables.")
+    return batch
 
 
 async def _shared_phase4_profiling(
@@ -283,325 +220,416 @@ async def _shared_phase4_profiling(
 
 
 async def _shared_phase5_synthesis(
-    dfs: Dict[str, pd.DataFrame], 
+    deps: AnalystDeps,
     combined_reports: Dict[str, ProfilerReport],
     strategy: MultiSheetStrategy, 
     mission_label: str = "Mission",
     bridge: UIBridge | None = None
-) -> Tuple[AnalystOutput | None, CriticReport | None]:
-    """Shared Phase 5: The iterative Analyst-Critic loop with UI reporting."""
-    with logfire.span(f"Phase 5: Synthesis & Validation ({mission_label})"):
-        final_report_obj, critic_report = None, None
-        
-        specialist_template = _load_specialist_prompt(strategy.specialist_type)
-        schema_context = "\n".join([f"• '{n}': {list(d.columns)}" for n, d in dfs.items()])
-        profiler_data = {k: v.model_dump() for k, v in combined_reports.items()}
-        profiler_json_str = json.dumps(profiler_data)
-
-        for attempt in range(1, 5):
-            if bridge:
-                await bridge.emit(5, "Synthesis", "running", f"Attempt {attempt}/4: Analyzing patterns...")
-            
-            analyst_deps = AnalystDeps(
-                dfs=dfs,
-                executor=get_execution_backend(),
-                namespace={"dfs": dfs, "pd": pd, "np": np}
+) -> Attempt:
+    """Keep the report, evidence and decision together throughout each attempt."""
+    template = _load_specialist_prompt(strategy.specialist_type)
+    schema_context = "\n".join(f"{name!r}: {list(df.columns)}" for name, df in deps.dfs.items())
+    profiles = {k: v.model_dump(exclude={"outliers": {"__all__": {"sample_values"}}})
+                for k, v in combined_reports.items()}
+    initial = pb.build_analyst_mission_prompt(
+        template, strategy.business_hypothesis, strategy.primary_questions,
+        json.dumps(profiles), schema_context, strategy.analysis_mode, strategy.cross_sheet_hypothesis,
+    )
+    # Only round-trip process-owned, freshly loaded frames. Pandas deep copies share object cells.
+    snapshot = pickle.dumps(deps.dfs, protocol=pickle.HIGHEST_PROTOCOL)
+    required_measurements: set[Metric] = set()
+    previous = None
+    for number in range(1, 5):
+        attempt = Attempt()
+        if previous is not None:
+            attempt.evidence.invalid_requests = previous.evidence.invalid_requests.copy()
+        attempt.evidence.join_audits = deps.evidence.join_audits.copy()
+        attempt.evidence.populations = deps.evidence.populations.copy()
+        attempt.evidence.source_fingerprints = deps.evidence.source_fingerprints.copy()
+        current = _execution_context(pickle.loads(snapshot), deps.executor)
+        current.bind_measurements(deps.dfs, attempt.evidence)
+        # Tools contribute measurements; the application owns the audit and fingerprint snapshot.
+        current.evidence_writer = attempt.evidence.add
+        current.evidence = EvidenceLedger(attempt_id=attempt.evidence.attempt_id, records=MappingProxyType(attempt.evidence.records),
+                                          populations=attempt.evidence.populations.copy(),
+                                          source_fingerprints=attempt.evidence.source_fingerprints.copy(),
+                                          join_audits=attempt.evidence.join_audits.copy())
+        attempt.evidence.add_profiles(combined_reports, deps.dfs)
+        prompt = initial + "\nSource row populations: " + json.dumps(attempt.review_payload()["populations"])
+        if attempt.evidence.join_audits:
+            prompt += ("\nUse population=joined_rows for aggregates over join outputs. "
+                       "Compute source-grain measures on the original table. Purpose is a planning assertion. "
+                       "Current join audits: " + json.dumps(attempt.review_payload()["join_audits"]))
+        if previous is not None:
+            decision = previous.paired_decision()
+            prompt += "\n" + pb.build_retry_prompt(
+                _ANALYST_RETRY_TEMPLATE,
+                json.dumps({"failure": previous.error, "decision": decision.model_dump() if decision else None}),
+                json.dumps(previous.review_payload()),
             )
-            if attempt == 1:
-                prompt = pb.build_analyst_mission_prompt(
-                    template=specialist_template, 
-                    hypothesis=strategy.business_hypothesis, 
-                    questions=strategy.primary_questions, 
-                    data_json=profiler_json_str, 
-                    schema_context=schema_context, 
-                    analysis_mode=strategy.analysis_mode, 
-                    cross_sheet_hypothesis=strategy.cross_sheet_hypothesis
-                )
-            else:
-                prompt = pb.build_retry_prompt(
-                    template=_ANALYST_RETRY_TEMPLATE, 
-                    revision_instructions=format_rewrites(critic_report), 
-                    previous_narrative=final_report_obj.final_report_markdown if final_report_obj else ""
-                )
-
-            try:
-                # Analyst Phase
-                report_res = await analyst_agent.run(prompt, deps=analyst_deps)
-                final_report_obj = report_res.output
-                
-                # Self-Reflection pass
-                final_report_obj = await _self_validate_report(final_report_obj, analyst_deps, schema_context)
-                
-                # Critic Audit
-                critic_res = await critic_agent.run(
-                    f"PROFILER_DATA:\n{profiler_json_str}\n\nANALYST_NARRATIVE:\n{final_report_obj.final_report_markdown}"
-                )
-                critic_report = critic_res.output
-                
-                if critic_report.approved: 
-                    if bridge:
-                        await bridge.emit(5, "Synthesis", "done", f"Analysis approved (Score: {critic_report.score})")
-                    break
-                
-                if bridge:
-                    await bridge.emit(5, "Synthesis", "running", f"Attempt {attempt} rejected: {len(critic_report.findings)} issues found.")
-                    
-            except Exception as e:
-                logfire.error(f"Attempt {attempt} failed", error=str(e))
-                if bridge:
-                    await bridge.emit(5, "Synthesis", "error", f"Critical error in Attempt {attempt}")
-                
-        return final_report_obj, critic_report
+        repeat = [json.loads(key) for key in sorted(required_measurements)]
+        prompt += "\nMeasurements to repeat in this attempt: " + json.dumps(repeat)
+        prompt += "\nCurrent evidence:\n" + json.dumps(attempt.evidence.catalog())
+        if bridge:
+            await bridge.emit(5, "Synthesis", "running", f"Analysis attempt {number}/4.")
+        stage = "Analyst"
+        try:
+            draft = (await analyst_agent.run(prompt, deps=current)).output
+            attempt.report = AnalystOutput.model_validate(draft.model_dump())
+            stage = "Self-validation"
+            revised = await _self_validate_report(attempt.report, current, schema_context)
+            attempt.report = AnalystOutput.model_validate(revised.model_dump())
+            attempt.report.join_limitations = attempt.evidence.join_limitations()
+            attempt.report.population_limitations = attempt.evidence.population_limitations()
+            attempt.report.numeric_limitations = list(attempt.evidence.numeric_limitations)
+            stage = "Aggregate validation"
+            issues = check_claims(attempt.report, attempt.evidence, deps.dfs, required_measurements)
+            if any(plan.should_profile and plan.sheet_name not in profiles for plan in strategy.per_sheet_plans):
+                issues.append("A requested table profile is unavailable.")
+            attempt.issues = tuple(issues)
+            stage = "Critic"
+            digest = attempt.digest()
+            review = json.dumps({"profiler": profiles, **attempt.review_payload()})
+            decision = (await critic_agent.run(review)).output
+            valid_decision = CriticReport.model_validate(decision.model_dump())
+            attempt.review = Review(digest, valid_decision.model_dump_json())
+        except Exception:
+            attempt.error = f"{stage} failed on attempt {number}."
+            if attempt.issues is None and any(r.source == "measurement" and r.required and r.status != "computed"
+                                              for r in attempt.evidence.records.values()):
+                attempt.issues = ("A required measurement did not complete successfully.",)
+            logfire.error("Analysis attempt failed", stage=stage, attempt=number)
+        blocker = attempt.publication_blocker()
+        if bridge:
+            await bridge.emit(5, "Synthesis", "error" if blocker else "done",
+                              blocker or "Critic approved and scoped aggregate checks passed.")
+        if not blocker:
+            return attempt
+        required_measurements.update(attempt.evidence.requested_measurements())
+        previous = attempt
+    return attempt
 
 
 async def _shared_phase5_5_persist_memory(
     schema_hash: str,
-    records: List[JoinMemoryRecord],
-    critic_report: CriticReport | None,
-    final_report_obj: AnalystOutput | None,
+    attempt: Attempt,
     manager: MemoryManager,
     store: AnalystMemoryStore,
     label: str
 ) -> None:
     """Shared Phase 5.5: Memory Persistence and Warning aggregation."""
-    if not (critic_report and final_report_obj): 
+    critic_report = attempt.paired_decision()
+    if critic_report is None:
         return
         
     try:
-        for jr in records: 
-            jr.critic_score = critic_report.score
-            
+        eligible = attempt.publication_blocker() is None
+        records = [JoinMemoryRecord.from_audit(schema_hash, audit, critic_report.score)
+                   for audit in attempt.evidence.join_audits.values() if eligible and audit.matched_pairs]
+
         warnings = [
             QualityWarning(
                 schema_hash=schema_hash, 
                 finding_type=f.finding_type, 
-                affected_column_or_insight=f.affected_insight, 
-                reason=f.reason, 
+                affected_column_or_insight=f.affected_insight if eligible else f"Unvalidated draft: {f.affected_insight}",
+                reason=f.reason if eligible else f"Unvalidated draft warning: {f.reason}",
                 severity=f.severity
             ) 
-            for f in critic_report.findings
+            for f in critic_report.findings if f.severity == "warn"
         ]
         
+        if not eligible and not warnings:
+            return
         await manager.persist(
             store=store, 
             new_joins=records, 
             new_warnings=warnings, 
-            critic_approved=critic_report.approved
+            critic_approved=eligible
         )
-    except Exception as e:
-        logfire.error(f"Memory persistence failed for {label}: {e}")
+    except Exception:
+        logfire.error(f"Memory persistence failed for {label}")
 
 
 async def _shared_phase6_formatting(
     title: str, 
     filename: str, 
     strategy: MultiSheetStrategy, 
-    report: AnalystOutput | None, 
-    critic: CriticReport | None
+    attempt: Attempt
 ) -> str | None:
     """Shared Phase 6: PPTX generation architecture."""
-    if not (critic and critic.approved and report): 
+    review = attempt.review
+    report, critic = attempt.report, attempt.paired_decision()
+    if attempt.publication_blocker() or report is None or critic is None:
         return None
         
     try:
-        prompt = pb.build_formatter_prompt(
-            report_json=report.model_dump_json(), 
-            deck_title=title, 
-            critic_score=critic.score, 
-            analysis_mode=strategy.analysis_mode
-        )
-        res = await formatter_agent.run(prompt)
-        
+        sections = reviewed_sections(report, critic)
+        response = await formatter_agent.run(pb.build_formatter_prompt(list(sections)))
+        layout = FormatterLayout.model_validate(response.output.model_dump())
+        if attempt.review != review or attempt.publication_blocker():
+            return None
+        spec = PresentationSpec(deck_title=title, subtitle="Critic-reviewed report",
+                                slides=resolve_layout(layout, sections), critic_score=critic.score,
+                                analysis_mode=strategy.analysis_mode)
+        from pptx_renderer import render_pptx, validate_rendered_pptx
+
         OUTPUT_DIR.mkdir(exist_ok=True)
-        out_path = str(OUTPUT_DIR / filename)
-        
-        from pptx_renderer import render_pptx
-        return str(render_pptx(res.output, out_path))
-    except Exception as e:
-        logfire.error(f"Formatting failed for {title}: {e}")
+        with TemporaryDirectory(dir=OUTPUT_DIR) as staging:
+            candidate = Path(staging) / "presentation.pptx"
+            rendered = render_pptx(spec.model_copy(deep=True), str(candidate))
+            if Path(rendered).resolve() != candidate.resolve() or not candidate.is_file():
+                return None
+            validate_rendered_pptx(candidate, spec)
+            if attempt.review != review or attempt.publication_blocker():
+                return None
+            destination = OUTPUT_DIR / f"{Path(filename).stem}_{uuid4().hex}.pptx"
+            candidate.replace(destination)
+            return str(destination)
+    except Exception:
+        logfire.error("Presentation generation failed")
         return None
 
 
-# ---------------------------------------------------------------------------
-# MISSION ENTRY POINTS
-# ---------------------------------------------------------------------------
+class DataAvailabilityError(ValueError):
+    """A safe, operator-facing explanation of a data availability failure."""
 
-async def execute_analysis_mission(file_path: str, target_sheet: str = "order_items", bridge: UIBridge | None = None) -> dict | None:
-    """Entry point for single-sheet file analysis with UI bridge support."""
-    path = resolve_file_path(file_path)
-    if not path.exists(): 
-        return None
-    
-    ext = path.suffix.lower()
-    
+
+def _execution_context(dfs: dict[str, pd.DataFrame], backend: CodeExecutionBackend | None) -> AnalystDeps:
+    return AnalystDeps(dfs=dfs, executor=backend, namespace={"dfs": dfs, "pd": pd, "np": np})
+
+
+async def _check_data_access(deps: AnalystDeps, expected: dict[str, int], digests: dict[str, str] | None = None) -> None:
+    """Exercise the same namespace and output channel used by the analyst."""
+    if not expected:
+        raise DataAvailabilityError("No tables are available in the source.")
+    if deps.executor is None:
+        raise DataAvailabilityError("No execution backend is available.")
+    # repr quotes table names as Python literals. Only booleans and a synthetic sum are printed.
+    probe = (
+        "from lib.frame_integrity import frame_digest as _frame_digest\n"
+        f"expected_counts = {expected!r}\n"
+        f"expected_digests = {digests or {}!r}\n"
+        "print(set(dfs) == set(expected_counts) and all("
+        "isinstance(dfs[name], pd.DataFrame) and len(dfs[name]) == count "
+        "for name, count in expected_counts.items()) and all("
+        "_frame_digest(dfs[n]) == d "
+        "for n, d in expected_digests.items()), int(np.sum([2, 5])))\n"
+        "del expected_counts, expected_digests, _frame_digest"
+    )
+    try:
+        output = await deps.executor.run(probe, deps.namespace)
+    except Exception:
+        raise DataAvailabilityError("The execution backend could not access the expected tables.") from None
+    if output != "True 7":
+        raise DataAvailabilityError("Backend tables, row membership, counts or calculation output did not match.")
+
+
+def _load_sql_source(source: str) -> tuple[GlobalDiscoveryMap, dict[str, pd.DataFrame]]:
+    engine, _ = resolve_sql_connection(source)
+    try:
+        database = engine.url.database
+        if engine.dialect.name == "sqlite" and database and database != ":memory:":
+            in_memory = False
+            if engine.url.query.get("uri") in {"1", "true", "True"} and database.startswith("file:"):
+                database = unquote(urlsplit(database).path)
+                in_memory = database == ":memory:" or engine.url.query.get("mode") == "memory"
+            if not in_memory and not Path(database).is_file():
+                raise DataAvailabilityError("The SQLite source file is unavailable.")
+        discovery = run_sql_discovery(engine, "SQL database")
+        dfs = _load_dataframes_from_sql_sync(engine, list(discovery.sheets))
+        for name, frame in dfs.items():
+            discovery.sheets[name]._frame_digest = frame_digest(frame)
+        return discovery, dfs
+    finally:
+        engine.dispose()
+
+
+def _single_strategy(sheet: str, strategy: AnalysisStrategy) -> MultiSheetStrategy:
+    plan = SheetAnalysisPlan(
+        sheet_name=sheet, should_profile=True, primary_focus=strategy.business_hypothesis,
+        id_like_columns=strategy.id_like_columns,
+        excluded_from_profiling=strategy.excluded_from_profiling,
+        correlation_columns=strategy.correlation_columns if strategy.run_correlation_matrix else [],
+    )
+    return MultiSheetStrategy(
+        analysis_mode="separate", business_hypothesis=strategy.business_hypothesis,
+        primary_questions=strategy.primary_questions, reasoning=strategy.reasoning,
+        specialist_type=strategy.specialist_type, per_sheet_plans=[plan],
+        joins_to_execute=[], cross_sheet_hypothesis="",
+    )
+
+
+async def _single_analysis(
+    discovery: GlobalDiscoveryMap, deps: AnalystDeps, result: MissionResult, bridge: UIBridge | None,
+) -> Attempt:
+    meta = next(iter(discovery.sheets.values()))
+    metadata = meta.model_dump_json(exclude=_PRIVATE_SHEET_FIELDS)
+    response = await orchestrator_agent.run(f"Define strategy for {meta.name}: {metadata}")
+    original = response.output
+    strategy = _single_strategy(meta.name, original)
+    result["strategy"] = strategy
     if bridge:
-        await bridge.emit(1, "Discovery", "running", f"Analyzing single sheet '{target_sheet}' in {path.name}")
-    
-    with logfire.span(f"Single-Sheet Mission: {path.name}"):
-        discovery = await asyncio.to_thread(run_dataset_discovery, path)
-        meta = discovery.sheets.get(target_sheet) if ext != ".csv" else next(iter(discovery.sheets.values()), None)
-        
-        if not meta: 
+        await bridge.emit(2, "Strategy", "done", "Strategy defined.")
+    _, profile = await _profile_sheet_async(deps.dfs[meta.name], strategy.per_sheet_plans[0],
+                                            original.run_correlation_matrix)
+    if original.run_outlier_detection:
+        profile.outliers = [item for item in profile.outliers if item.column in original.target_columns_for_outliers]
+    else:
+        profile.outliers = []
+    profiles = {meta.name: profile}
+    result["profile_results"] = profiles
+    return await _shared_phase5_synthesis(deps, profiles, strategy, result["route"], bridge)
+
+
+async def _relational_analysis(
+    discovery: GlobalDiscoveryMap, deps: AnalystDeps, expected: dict[str, int],
+    result: MissionResult, bridge: UIBridge | None,
+) -> Attempt:
+    label = result["route"]
+    schema_hash = generate_schema_hash(discovery.model_dump())
+    async with MemoryManager().session() as manager:
+        store = await manager.load(schema_hash)
+        strategy = await _shared_phase2_strategy(
+            discovery, store, AgentDeps(memory_store=store, schema_hash=schema_hash), label, bridge
+        )
+        result["strategy"] = strategy
+        if strategy is None:
+            result["reason"] = "Strategy generation failed."
+            return Attempt(error=result["reason"])
+        if (strategy.analysis_mode in {"joined", "both"}) != bool(strategy.joins_to_execute):
+            raise JoinError("The analysis mode and requested join contracts disagree.")
+        batch = await _shared_phase3_joins(deps.dfs, strategy, bridge)
+        if batch.audits:
+            deps.evidence.join_audits = batch.audits
+            deps.evidence.source_fingerprints.update(batch.fingerprints)
+            derived = {name: a.actual_rows for name, a in batch.audits.items()}
+            await _check_data_access(deps, expected | derived, deps.evidence.source_fingerprints)
+            result["join_audits"] = batch.audits.copy()
+        profiles = await _shared_phase4_profiling(deps.dfs, strategy, label, bridge)
+        result["profile_results"] = profiles
+        attempt = await _shared_phase5_synthesis(deps, profiles, strategy, label, bridge)
+        await _shared_phase5_5_persist_memory(schema_hash, attempt, manager, store, label)
+    return attempt
+
+
+async def _mission(route: MissionRoute, source: str, target_sheet: str | None, bridge: UIBridge | None,
+                   population_overrides: PopulationOverrides | None = None,
+                   header_overrides: dict[str, int] | None = None) -> MissionResult:
+    result = mission_result(route)
+    try:
+        backend = get_execution_backend()
+        result["backend"] = type(backend).__name__
+        detail = f"Route: {route} | Backend: {result['backend']}"
+        print(detail)
+        if bridge:
+            await bridge.emit(1, "Preflight", "running", detail)
+        result["preflight"] = "failed"
+        if route == "sql":
+            discovery, dfs = await asyncio.to_thread(_load_sql_source, source)
+            title, filename = "Database analysis", "output_sql.pptx"
+        else:
+            path = resolve_file_path(source)
+            if not path.is_file() or path.suffix.lower() not in {".csv", ".xlsx"}:
+                raise DataAvailabilityError("A readable CSV or XLSX source file is required.")
+            discovery, dfs = await asyncio.to_thread(
+                load_file_discovery, path, target_sheet, single_sheet=route == "single-sheet",
+                population_overrides=population_overrides, header_overrides=header_overrides
+            )
+            title, filename = f"{path.stem} Analysis", f"output_{path.stem}_multi.pptx"
+            if route == "single-sheet":
+                sheet = next(iter(discovery.sheets))
+                title, filename = f"{sheet} Analysis", f"output_{path.stem}_{sheet}.pptx"
+        expected = {name: meta.row_count for name, meta in discovery.sheets.items()}
+        deps = _execution_context(dfs, backend)
+        for name, meta in discovery.sheets.items():
+            if meta.population is None or meta.population.included_count != meta.row_count or meta._frame_digest is None:
+                raise DataAvailabilityError("Source population provenance is missing or inconsistent.")
+            result["populations"][name] = meta.population
+            deps.evidence.source_fingerprints[name] = meta._frame_digest
+        deps.evidence.populations = result["populations"].copy()
+        await _check_data_access(deps, expected, deps.evidence.source_fingerprints)
+        result["preflight"] = "passed"
+        detail = f"Data access preflight passed for {len(expected)} table(s)."
+        print(detail)
+        if bridge:
+            await bridge.emit(1, "Preflight", "done", detail)
+        if not any(expected.values()):
+            result["reason"] = ("The analytical population contains zero rows after selection."
+                                if any(pop.loaded_count for pop in result["populations"].values())
+                                else "The source is accessible but contains zero rows.")
             if bridge:
-                await bridge.emit(1, "Discovery", "error", f"Sheet '{target_sheet}' not found")
-            return None
-            
-        strat_res = await orchestrator_agent.run(f"Define strategy for {meta.name}: {meta.model_dump_json()}")
-        strategy = strat_res.output
-        
-        if bridge:
-            await bridge.emit(2, "Strategy", "done", f"Strategy defined for {meta.name}")
+                await bridge.emit(1, "Analysis", "error", result["reason"])
+            return result
 
-        df = await asyncio.to_thread(_load_single_sheet_sync, path, ext, meta.name)
-        _, raw = await _profile_sheet_async(df, SheetAnalysisPlan(sheet_name=meta.name, **strategy.model_dump()))
-        
-        shared_strat = MultiSheetStrategy(
-            **strategy.model_dump(), 
-            per_sheet_plans=[], 
-            joins_to_execute=[], 
-            cross_sheet_hypothesis=""
+        if openrouter_provider is None:
+            result["reason"] = "Model configuration requires OPENROUTER_API_KEY."
+            return result
+        if route == "single-sheet":
+            attempt = await _single_analysis(discovery, deps, result, bridge)
+        else:
+            attempt = await _relational_analysis(discovery, deps, expected, result, bridge)
+
+        artifact = None
+        if attempt.publication_blocker() is None:
+            strategy = result["strategy"]
+            assert strategy is not None
+            result["presentation_status"] = "failed"
+            artifact = await _shared_phase6_formatting(title, filename, strategy, attempt)
+        report, critic = attempt.report, attempt.paired_decision()
+        blocker = attempt.publication_blocker()
+        if attempt.issues is not None:
+            result["validation_status"] = ("failed" if attempt.issues or
+                                           (attempt.review is not None and critic is None) else "scoped_checks_passed")
+        if critic is not None:
+            result["critic_score"] = critic.score
+            result["critic_decision"] = "approved" if critic.approved else "rejected"
+        if report is not None:
+            result["narrative"] = render_claims(report.final_report_markdown, report)
+        if blocker:
+            if report is not None:
+                result["narrative"] = "Unpublished draft\n\n" + result["narrative"]
+            result["reason"] = blocker
+            if critic is not None and not critic.approved:
+                result["analysis_status"] = "rejected"
+        else:
+            result["narrative"] = "Critic-reviewed interpretation\n\n" + result["narrative"]
+            result["analysis_status"] = "completed"
+            if artifact:
+                result.update(pptx_path=artifact, presentation_status="generated")
+                if bridge:
+                    await bridge.emit(6, "Rendering", "done", "Presentation generated.")
+            else:
+                result["reason"] = "Presentation generation failed or produced no current artifact."
+    except JoinError as exc:
+        result["reason"] = str(exc)
+        result["join_failure"] = exc.rejection
+        result["validation_status"] = "failed"
+    except BackendConfigurationError as exc:
+        result["reason"] = str(exc)
+    except (DataAvailabilityError, PopulationError) as exc:
+        result["preflight"] = "failed"
+        result["reason"] = str(exc)
+    except Exception:
+        result["reason"] = (
+            "The data source or selected sheet could not be read."
+            if result["preflight"] == "failed" else "Mission planning or analysis did not finish."
         )
-        
-        # Pass bridge to synthesis
-        report, critic = await _shared_phase5_synthesis(
-            {meta.name: df}, 
-            {meta.name: raw}, 
-            shared_strat, 
-            "Single-Sheet",
-            bridge=bridge
-        )
-        
-        pptx = await _shared_phase6_formatting(
-            f"{meta.name} Analysis", 
-            f"output_{path.stem}_{meta.name}.pptx", 
-            shared_strat, 
-            report, 
-            critic
-        )
-        
-        if bridge and pptx:
-            await bridge.emit(6, "Rendering", "done", f"Final PPTX: {pptx}")
-        
-        return {
-            "narrative": report.final_report_markdown if report else "", 
-            "critic_score": critic.score if critic else 0.0, 
-            "pptx_path": pptx
-        }
+    if bridge and result["reason"]:
+        await bridge.emit(6, "Mission", "error", result["reason"])
+    return result
 
 
-async def execute_multi_sheet_mission(file_path: str, bridge: UIBridge | None = None) -> dict | None:
-    """Entry point for multi-sheet analysis with UI bridge support."""
-    path = resolve_file_path(file_path)
-    if not path.exists(): 
-        return None
-        
-    if bridge:
-        await bridge.emit(1, "Discovery", "running", f"Initializing discovery for {path.name}")
-
-    with logfire.span(f"Multi-Sheet Mission: {path.name}"):
-        discovery = await asyncio.to_thread(run_dataset_discovery, path)
-        schema_hash = generate_schema_hash(discovery.model_dump())
-        
-        manager = MemoryManager()
-        await manager.init()
-        store = await manager.load(schema_hash)
-        
-        if bridge:
-            await bridge.emit(1, "Discovery", "done", f"Metadata ready. Hash: {schema_hash}")
-
-        strategy = await _shared_phase2_strategy(
-            discovery, 
-            store, 
-            AgentDeps(memory_store=store, schema_hash=schema_hash), 
-            "Multi-Sheet",
-            bridge=bridge
-        )
-        
-        if not strategy: 
-            await manager.close()
-            return None
-            
-        try:
-            sheet_names = list(discovery.sheets)
-            dfs = await asyncio.to_thread(_load_dataframes_from_file_sync, path, sheet_names)
-            # Execute tactical joins with UI reporting (CPU-bound work in thread)
-            joins = await _shared_phase3_joins(dfs, strategy, schema_hash, bridge=bridge)            
-            # Execute parallel profiling with UI reporting
-            profiles = await _shared_phase4_profiling(dfs, strategy, "Multi-Sheet", bridge=bridge)            
-            report, critic = await _shared_phase5_synthesis(dfs, profiles, strategy, "Multi-Sheet", bridge=bridge)
-            await _shared_phase5_5_persist_memory(schema_hash, joins, critic, report, manager, store, "Multi-Sheet")
-        finally: 
-            await manager.close()
-            
-        pptx = await _shared_phase6_formatting(f"{path.stem} Analysis", f"output_{path.stem}_multi.pptx", strategy, report, critic)
-        
-        if bridge and pptx:
-            await bridge.emit(6, "Rendering", "done", f"PowerPoint generated: {pptx}")
-            
-        return {
-            "strategy": strategy, 
-            "profile_results": profiles, 
-            "narrative": report.final_report_markdown if report else "", 
-            "pptx_path": pptx
-        }
+async def execute_analysis_mission(file_path: str, target_sheet: str | None = None, bridge: UIBridge | None = None, *,
+                                   population_overrides: PopulationOverrides | None = None,
+                                   header_overrides: dict[str, int] | None = None) -> MissionResult:
+    return await _mission("single-sheet", file_path, target_sheet, bridge, population_overrides, header_overrides)
 
 
-async def execute_sql_mission(connection_input: str, bridge: UIBridge | None = None) -> dict | None:
-    """Entry point for SQL database analysis with UI bridge support."""
-    engine, display_path = resolve_sql_connection(connection_input)
-    
-    if bridge:
-        await bridge.emit(1, "Discovery", "running", f"Connecting to database: {display_path}")
-    
-    with logfire.span(f"SQL Mission: {display_path}"):
-        discovery = await asyncio.to_thread(run_sql_discovery, engine, display_path)
-        schema_hash = generate_schema_hash(discovery.model_dump())
-        
-        manager = MemoryManager()
-        await manager.init()
-        store = await manager.load(schema_hash)
-        
-        if bridge:
-            await bridge.emit(1, "Discovery", "done", f"SQL Discovery complete. Found {len(discovery.sheets)} tables.")
-        
-        strategy = await _shared_phase2_strategy(
-            discovery, 
-            store, 
-            AgentDeps(memory_store=store, schema_hash=schema_hash), 
-            "SQL",
-            bridge=bridge
-        )
-        
-        if not strategy: 
-            engine.dispose()
-            await manager.close()
-            return None
-            
-        try:
-            table_names = list(discovery.sheets)
-            dfs = await asyncio.to_thread(_load_dataframes_from_sql_sync, engine, table_names)
-            engine.dispose()
+async def execute_multi_sheet_mission(file_path: str, bridge: UIBridge | None = None, *,
+                                      population_overrides: PopulationOverrides | None = None,
+                                      header_overrides: dict[str, int] | None = None) -> MissionResult:
+    return await _mission("multi-sheet", file_path, None, bridge, population_overrides, header_overrides)
 
-            # Execute SQL joins with UI reporting (CPU-bound work in thread)
-            joins = await _shared_phase3_joins(dfs, strategy, schema_hash, bridge=bridge)
-            
-            # Execute SQL profiling with UI reporting
-            profiles = await _shared_phase4_profiling(dfs, strategy, "SQL", bridge=bridge)
-            
-            # Pass bridge to synthesis
-            report, critic = await _shared_phase5_synthesis(dfs, profiles, strategy, "SQL", bridge=bridge)
-            await _shared_phase5_5_persist_memory(schema_hash, joins, critic, report, manager, store, "SQL")
-        finally: 
-            await manager.close()
-            
-        pptx = await _shared_phase6_formatting(f"{display_path.split('/')[-1]} DB", "output_sql.pptx", strategy, report, critic)
-        
-        if bridge and pptx:
-            await bridge.emit(6, "Rendering", "done", "SQL Analysis complete and PPTX generated")
-            
-        return {
-            "strategy": strategy, 
-            "profile_results": profiles, 
-            "narrative": report.final_report_markdown if report else "", 
-            "pptx_path": pptx
-        }
+
+async def execute_sql_mission(connection_input: str, bridge: UIBridge | None = None) -> MissionResult:
+    return await _mission("sql", connection_input, None, bridge)

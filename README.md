@@ -24,21 +24,21 @@ Standard LLM-based analysis often fails on real-world relational data because it
 ## 🏗️ Core Architectural Innovations
 
 ### 1. Deterministic Discovery & Join Planning
-The `data_discovery_lib` serves as a non-LLM preprocessing layer. It calculates value overlap and cardinality via statistical sampling to generate high-confidence join hints (e.g., `one_to_many`, `left join`). The LLM only receives this lightweight `GlobalDiscoveryMap`, ensuring structural integrity.
+The `data_discovery_lib` serves as a non-LLM preprocessing layer. It calculates value overlap and cardinality via statistical sampling to generate high-confidence join hints (e.g., `one_to_many`, `left join`). Strategy prompts receive schema, population and relationship metadata. Sample cells and sample rows stay local.
 
 ### 2. Persistent Memory & Schema Fingerprinting
 Utilizing `aiosqlite` and `memory_manager.py`, the system generates a stable SHA-256 hash of the dataset's structure. This allows the engine to:
-* **Recall validated joins:** Reuse successful configurations from prior runs.
+* **Recall historical joins:** Treat stored configurations as suggestions and audit every new execution.
 * **Calibrate via Critic warnings:** Inject historical data-quality warnings directly into the prompt to prevent the re-escalation of known patterns.
 
 ### 3. "Trust but Verify" Python Execution
-The Analyst agent is equipped with a custom `execute_python_analysis` tool. Before claiming an insight, it writes and runs isolated Pandas code against the live data to verify mathematical claims, Pareto concentrations, or correlation signs.
+The Analyst can explore tables with `execute_python_analysis`. Publication requires independently checked aggregate claims backed by the local profiler or the fixed `measure_table` tool.
 
 ### 4. Dynamic Domain Specialist Routing
 The system automatically classifies the dataset into domains such as RETAIL, FINANCE, SPORTS, or HEALTHCARE. This drives a "Specialist Agency" model where the Analyst adopts domain-specific frameworks (e.g., Pareto 80/20, Bimodal Distribution Detection, Paradox Flagging).
 
 ### 5. Native PowerPoint Rendering via DTOs
-Following strict DTO (Data Transfer Object) patterns, the LLM outputs a `PresentationSpec`. A deterministic rendering engine then converts this into native, editable PowerPoint objects using `python-pptx`.
+The application resolves the section order into a `PresentationSpec` using reviewed content. It renders native, editable PowerPoint objects with `python-pptx` and checks the saved file before publication.
 
 ### 6. Universal Path Resolver (WSL/Windows Bridge)
 To eliminate manual path configuration, the engine implements a dynamic resolver that scans both WSL and Windows host environments. It automatically locates datasets in common landing zones like `Downloads`, `Desktop`, and `Documents`, ensuring a "plug-and-play" experience for the user.
@@ -46,10 +46,10 @@ To eliminate manual path configuration, the engine implements a dynamic resolver
 ## 🤖 The Multi-Agent Pipeline
 The analysis is orchestrated via a 5-agent pipeline:
 * **Chief Data Officer (CDO):** Defines high-level strategy and join maps (single-sheet and multi-sheet variants).
-* **Senior Analyst:** Conducts deep synthesis and code-verified reasoning via the `execute_python_analysis` tool.
+* **Senior Analyst:** Explores hypotheses with `execute_python_analysis` and cites independently recomputed `measure_table` results for quantitative findings, grouped comparisons and descriptive statistics.
 * **Self-Validation Pass:** A second Analyst call acting as an internal checklist for tautologies, noise correlations, and missing business impact — before the Critic sees the draft.
 * **Critic Auditor:** Ruthless evaluator blocking structural failures (math errors, ID misuse, hallucinations).
-* **Senior Presentation Architect:** Transforms the validated findings into a structured `PresentationSpec` for deterministic rendering.
+* **Senior Presentation Architect:** Orders application-defined section references in a `FormatterLayout`.
 
 ## 🚀 Quick Start
 
@@ -68,6 +68,7 @@ uv sync
 Create a `.env` file in the root directory:
 ```env
 OPENROUTER_API_KEY=your_key_here
+EXECUTION_BACKEND=local
 # Optional: enable tracing with Logfire.
 LOGFIRE_TOKEN=your_logfire_token_here
 ```
@@ -87,7 +88,9 @@ python main.py data/churn.csv
 
 ## Scope and Limitations
 
-This is a personal learning and portfolio project, not a production service. By default, the analyst can execute model-generated Python against local DataFrames. Only use trusted data and environments. Set `E2B_API_KEY` to use the optional isolated E2B backend instead of the local execution backend.
+For trusted local development, explicitly set `EXECUTION_BACKEND=local` in the process environment or in `.env`. The process environment takes precedence. LocalExecBackend runs model-generated Python with the permissions of the host process. It is not a security sandbox. The agents still use the configured model provider. Missing or invalid backend selection stops the mission. The experimental `e2b` selection is unavailable pending data-transfer, output and session fixes. Existing E2B credentials can remain configured. A key never enables cloud execution and a failed selection never falls back to local execution.
+
+Before calling the planner, each route checks table availability, row counts and a known calculation through the execution backend. The check establishes data access only. Completion reports distinguish execution, Critic decision and score, and creation of a new presentation. CLI exit codes are 0 for completed analysis with a presentation, 1 for incomplete execution, 2 for Critic rejection, and 3 for presentation failure.
 
 ## 🛠️ Tech Stack
 * **Orchestration:** Pydantic-AI
@@ -126,3 +129,286 @@ To evolve this engine into a scalable SaaS product, the following architectural 
 * **CI/CD Evaluation Harness:** Implementing an automated testing suite that runs the agents against "Golden Datasets." This harness will track **Critic Consistency Scores** over time, ensuring that prompt engineering updates do not degrade analytical accuracy.
 * **Cloud-Native Data Connectors:** Expanding beyond local files to direct API integrations with **Google Sheets, Notion, and BigQuery**, allowing for real-time analysis of live business data.
 * **Human-in-the-Loop (HITL) Checkpoints:** Adding an optional step where users can approve the "Join Map" generated during the Discovery Phase before the Analyst agent begins expensive computation.
+
+### Analytical row populations
+
+Discovery resolves worksheet membership before strategy, profiling, joins or measurements. A flat
+worksheet normally supplies headers in row 1. For a lower header, automatic resolution requires
+one agreed, full-width Excel table or AutoFilter starting in column A. Each preceding row must
+be blank or contain a single full-width merged text title. A header must be complete, unmerged
+and uniquely labelled. Multiple declared tables and conflicting header positions stop analysis.
+Conflicting end rows with an ordinary first-row header retain the rows and disclose uncertainty.
+
+The manifest records the physical header row, selection method and preamble range. Loaded rows
+are counted from immediately below the header through the last physically populated row, including
+internal blanks and formulas without a cached result. Formatting alone does not
+extend the population. CSV uses the ordinary parser's loaded rows. SQL uses all rows in the loaded
+result. Their one-based ordinals are local to that load, not persistent entity identifiers.
+
+An automatic footer exclusion requires a full-width, header-aligned table or AutoFilter range,
+agreement among declarations, a fully blank separator immediately after the range, and a distinct
+footer layout. Each occupied suffix row must contain text in a full-width horizontal merge, or
+use the same explicit footer-only style as a merged anchor in the same column. Any ordinary
+continuation preserves the entire suffix. Missing identifiers, sparse records and duplicates are
+retained. A repeated header or possible totals row is not removed by its content alone. Every
+automatic footer exclusion remains uncertain: a merged text row could describe a real record.
+The reviewed limitations include the included, excluded and originally loaded counts and the
+number excluded for each structural reason.
+
+For an explicit selection use the service API, for example
+`await run_analysis_pipeline(path, population_overrides={"Sales": [(2, 46), (50, 51)]})`.
+Ranges are inclusive physical Excel row numbers. An empty list selects zero rows for that sheet.
+For an ambiguous preamble, supply `header_overrides={"Sales": 3}` to the same API. A user-selected
+header must be a supported header and agree with declared header positions. Selected data ranges
+must lie strictly below it. Overlapping, out-of-bounds and unknown-sheet selections fail. Other
+sheets use automatic resolution.
+
+The mission result's `populations` maps each source to its loaded, included and excluded counts,
+included ranges, exclusions with reasons, resolution method and boundary uncertainty. A separate
+check reads physical row positions back with the imported values. Backend preflight checks ordered
+frame fingerprints as well as counts. Discovery, local backend preflight and deterministic
+validation use one runtime digest over frame shape, typed ordered axes, column dtypes and values.
+It uses length-prefixed encoding and SHA-256. Fingerprints stay local and are separate from
+persistent memory keys. The reviewed report and presentation carry application-owned
+population caveats. Physical membership alone establishes neither business meaning nor uniqueness.
+Excel memory keys include the versioned population policy and manifest, isolating earlier
+schema-only history and different row selections.
+
+### Relational joins and measurement grain
+
+Each Excel or SQL join requires ordered key columns, direction, join type, expected cardinality,
+analytical purpose, output grain and preservation requirement. Discovery overlap and historical
+configurations are suggestions. Before merging, the application counts non-null keys in both
+complete analytical inputs and requires an exact match to the declared directional cardinality.
+Uniqueness is an observation about this snapshot, including when an input is empty. It does
+not establish a database constraint or a business relationship.
+
+Use `"on_column": "id"` for a single shared name. Alternatively, supply one or more ordered
+pairs, for example `"key_pairs": [{"left":"term","right":"period"},{"left":"slot","right":"hour"}]`.
+Each column may appear once on its own side. Components are compared in order, in their
+native type families. Uniqueness, matches and predicted multiplicity refer to complete tuples.
+A missing component makes the whole key unmatched. Empty strings, zero and leading zeros keep their source meaning.
+Differently named keys are retained on both sides. A same-name paired key shares one output
+column, including on right-only rows. Other overlapping labels receive the existing `_x` and
+`_y` suffixes. A suffix collision rejects the plan. Every retained label has a source-role mapping.
+For each common key the expected number of pairs is the product of the two key frequencies.
+An inner join emits these pairs. A left join also emits one row per unmatched left row, including
+nulls. An outer join additionally emits one row per unmatched right row. No records are
+deduplicated. Input order and identifiers are retained within each source, with right-only rows
+last. Incompatible and mixed key types are rejected. A profiling copy can treat mixed native
+integers and floats as numeric measures when the integers are exactly representable. The join
+continues to use the original typed values.
+
+A left-row or right-row grain requires that no row on that side repeats and every output row
+has a member on that side. Select all-left, all-right or both to require complete preservation.
+A row-pair grain permits expansion. Many-to-many additionally requires an explicit rationale
+and plan-specific output ceiling, and the Critic reviews that rationale. Application ceilings
+are 2,000,000 combined input rows per step, 1,000,000 output rows per step, 64 original source
+roles per step and 10,000,000 estimated cells across the plan, including provenance columns.
+The input row count times the number of key components is also capped at 10,000,000 per step.
+These are allocation guards, not byte-level memory guarantees.
+
+Source-position pairs, their uniqueness and per-input multiplicities are reconciled against
+the prediction. The resulting columns are checked against their original values. Chained joins
+carry the original row positions and column origins forward under directional roles. Only
+aggregate provenance and schema labels leave the application. An unsuccessful step discards
+the entire plan's pending output. The result exposes completed audits in `join_audits` or the
+rejected proposal in `join_failure`, with a prediction when available, audits for discarded earlier
+steps and the names of later steps that were never executed.
+
+Derived tables have their own integrity fingerprints. A checked aggregate on a derived table
+must explicitly use `population="joined_rows"`. Source counts and source-level measures belong
+on the source table. No source sums, distinct-entity claims or semantic interpretations become
+verified through a merge. The report and presentation disclose joined grain, unmatched inputs
+and potential repetition of source measures. Only reconciled joins with at least one match and
+an eligible, Critic-approved report can be written to memory. The SQLite format is unchanged;
+every stored configuration, including legacy records, needs a new contract and audit on reuse.
+Legacy single-name memory keys remain SQLite TEXT. Other ordered pairs use JSON encoded as a
+SQLite BLOB. This keeps even a literal column named like the serialized JSON distinct. Discovery
+uses shared names and bounded identifier-name hints such as `Depots.id` and `Loads.depot_code`,
+then checks sampled overlap. It considers the first eight identifier-like names per table and
+up to 64 cross-name candidates overall. The strategy can declare composite keys from the
+schema and analytical purpose. Discovery does not enumerate combinations or establish business meaning.
+
+### Decimal numeric profiling
+
+SQL driver Decimal values remain intact in source frames, join keys, fingerprints and evidence.
+For correlations and outlier statistics only, a temporary binary64 projection accepts finite
+Decimals and ordinary missing cells. Each projected value must round-trip through its shortest
+decimal display. A value projected to an integer must also equal that binary64 integer exactly.
+For nonzero magnitudes the supported interval is from the fourth root of the smallest normal
+binary64 value to the fourth root of its largest value divided by four times the square root of
+the row count. This conservative range leaves room for products of sums of squared deviations.
+These checks limit precision loss. All resulting statistics are approximate, including when the
+inputs are exactly representable. A scalar round-trip alone does not preserve the relative
+spacing of near-constant values. For each requested Pearson pair involving a supported Decimal
+column, the profiler selects rows present on both sides. It subtracts each column's paired
+minimum and divides by its paired range using 40 significant decimal digits before converting
+the offsets to binary64. Pearson correlation is invariant under these positive changes of
+scale. The scaled inputs are used only for correlation. Quartiles and outlier samples retain
+their original units, and missing counts come from the input frame.
+
+Pairs with fewer than two shared observations, a constant paired input, or a non-finite paired
+value have no reported Decimal correlation. The profiler also omits non-finite coefficients and
+coefficients outside `[-1, 1]`. The reviewed limitations identify the pair and reason for each
+omission. Decimal/text and other mixed Decimal columns, out-of-range
+values and non-finite Decimals receive an explicit omission reason. Signaling Decimal NaN
+stops import because the frame library cannot consistently represent its missingness.
+The profile, Critic-reviewed report and published limitations carry the applicable precision
+notice. The scalar sum method below operates directly on original Decimal values and can
+establish an exact total. The meaning of the column and its currency require source context.
+
+### Validation and publication
+
+Each synthesis attempt starts with an isolated copy of the loaded tables. An application-generated
+attempt ID scopes evidence. The Critic receives the complete self-reviewed report, aggregate evidence,
+profiler context and deterministic check failures. The application binds its decision to a digest of
+the exact report, attempt, evidence and checks. Later drafts require a fresh review. Critic scores
+must be finite and in [0, 1]. A block finding or structural failure normalizes approval to rejection;
+the existing score caps and separate insight-value framework still apply.
+
+The measurement tool measures the reconciled source frame, or an audited joined-row frame. Supply
+`measure_table(table, measurement=...)` and copy its returned claim with its attempt-local ID.
+Existing calls with just a table or missing column retain the legacy count/percentage contract
+and two-decimal percentage display. New claims carry a validated specification and result;
+numeric strings preserve precision through JSON, review and publication.
+
+* Basic methods are row_count, filtered_count, missing_count, nonmissing_count, missing_percent,
+  event_count, event_rate, sum, mean, median, min and max. Filters are an AND of up to eight
+  predicates. Comparisons use typed text, boolean, integer, decimal or float operands, with
+  no cross-family conversion. Membership accepts up to sixteen homogeneous literals.
+  Ordered comparisons require numbers. Only explicit missingness predicates match missing
+  values. An unknown conjunction excludes the row and is counted separately; false dominates unknown.
+* The result records source and eligible rows, valid and missing/unknown observations, and
+  a numerator and denominator when relevant. Missing percent uses all eligible rows. Event
+  counts count observed positives. Known-outcome rates divide positives by known outcomes;
+  all-eligible rates require every eligible outcome to be known. Rates are percentages.
+  Empty counts are zero. Zero denominators and numeric summaries without valid values are undefined.
+* Numeric summaries use one homogeneous numeric family among eligible nonmissing observations.
+  Integer and Decimal input use exact rational arithmetic. Even medians average the middle two.
+  Terminating results retain all digits; nonterminating results use 34 significant decimal
+  digits, round-half-even. Float results use the exact binary input values internally and
+  report 17 significant decimal digits, round-half-even, marked as floating-input measurements.
+  NaN is missing. Numeric summaries and typed comparisons reject infinite inputs.
+  Signaling Decimal NaNs are unsupported.
+  Integer/Decimal inputs support up to 512 digits with bounded decimal exponents; result
+  strings have at most 1,100 characters. Unit labels distinguish rows, percent and unspecified
+  source-column units. Source-level sums, means and medians on fanned-out columns must use
+  the original source. No entity deduplication is inferred.
+  These guarantees apply to the values supplied by the reader or database driver. A float
+  column cannot recover original decimal digits or lexical identifiers already lost during import.
+* The application binds the canonical method, filters, event predicate and denominator to the
+  attempt and frame fingerprint, and independently recomputes the entire result for review.
+  When an otherwise valid request lacks a denominator policy or group missing-key policy, the
+  tool returns the explicit allowed completions. It also recognizes a single group column
+  or a single filter supplied without its list wrapper. A matching subsequent call binds
+  the original request ID to the chosen contract, including across retries. A mandatory
+  call requires a mandatory correction. Every established mandatory contract must compute
+  successfully in the publishing attempt. Guessed methods, operands or renamed columns
+  cannot discharge unresolved obligations. Mark optional exploration before the request.
+
+#### Group measurements and comparisons
+
+For a frequency distribution, measure `row_count` with a grouping. For example, use
+`{"method":"row_count","grouping":{"columns":["route"],"missing":"include","limit":5}}`.
+The same grouping supports counts, event rates and basic numeric summaries. Specify one
+to three ordered grouping columns. Keys preserve type and missingness. Calendar dates and
+timestamps retain their grain; aware timestamps normalize to UTC. Null group keys form
+observed groups under `include`. Under `exclude`, any missing component excludes that row
+from every group and the share denominator. The report counts affected rows under both policies.
+Eligibility filters apply before partitioning. Group valid and unknown counts, event numerators
+and denominators refer to that group; aggregate counts cover all included groups.
+
+The default `view="rank"` orders all observed groups by unrounded measure descending.
+Competition ranks skip positions after exact ties. Canonical typed keys deterministically
+break display ties. `limit` selects 1–20 rows (default 7) and the result counts omitted groups.
+An absent population or an undefined group prevents a verified ranking. Distinct business
+entities are never inferred. Use original tables for fan-out-sensitive source measures.
+
+For `contribution` and `pareto`, shares divide each group by the sum across **all included
+groups**, including omitted ranks. These views accept additive counts or sums of nonnegative
+observations, with a strictly positive total. Pareto additionally reports the running share
+in rank order. Means, medians and rates have no additive shares. Missing amounts contribute
+no observed value; a group without valid amounts has an undefined sum.
+
+A `grouping.comparison` names a baseline and target as arrays of typed keys, plus one
+operation. Both operands are reproduced with the same frame, grain, target, method, event
+definition, filters and denominator policy. Both group results are returned, even outside
+the display limit. `difference` is target minus baseline, `absolute_difference` its magnitude,
+`relative_change` is 100 times the signed difference divided by a strictly positive baseline.
+Differences of rates use percentage points; `percentage_points` explicitly requires rates.
+Absent groups and undefined comparisons block mandatory checks. Cross-table comparisons of
+arbitrary statistics and currency conversions require independent semantic justification and
+are outside the verified comparison contract.
+
+#### Descriptive statistics
+
+| Method | Definition and scope |
+| --- | --- |
+| `variance_population`, `variance_sample` | Sum of squared deviations from the exact mean divided by n or n−1. Units are squared source units. Sample statistics need at least two valid observations. |
+| `std_population`, `std_sample` | Positive square root of the corresponding variance in the original units. A constant supported population has zero dispersion. |
+| `q1`, `median`, `q3`, `iqr` | Inclusive linear interpolation at zero-based position (n−1)p for p = 0.25, 0.5 or 0.75. IQR is Q3−Q1. A singleton has equal quartiles. |
+| `outlier_count`, `outlier_rate` | Count observations strictly below Q1−1.5 IQR or above Q3+1.5 IQR. The rate is a percentage of valid observations. Equality with a fence is in range. Empty input has no fences. |
+| `pearson` | Supply `column` and `second_column`. Use paired complete observations, exact centered cross products and the square root of the product of centered sums of squares. Constant columns and fewer than two pairs are undefined. The result includes paired n. |
+
+These methods describe the selected observations. Sampling representativeness, statistical
+significance and causation require additional evidence. The verified methods do not estimate
+p-values. Raw units and their business meaning require source context. Missing observations
+are counted, and each numeric input column must have a supported homogeneous family.
+All centering, interpolation, fence comparisons and group ordering use rational arithmetic.
+Rational square roots use integer square tests. Irrational roots are rounded by comparing
+squared candidate midpoints with the exact rational, once, half-even at 34 significant digits
+(17 for binary floating inputs). This bounds the error by half a unit in the last reported
+place. Stored results and recomputed results must match exactly, including counts and precision.
+The exploratory profiler retains its separate projection and limitation policy.
+
+#### Structured exploration and charts
+
+Use `execute_python_analysis(code, structured=true)` in the local mission backend. End with
+the expression to inspect. Return an aggregated DataFrame, dictionary, list, numeric scalar
+or short summary. A DataFrame includes its shape, up to 8 rows and 6 columns in positional
+order. Use `reset_index()` when the index carries category labels. Lists and dictionaries
+show up to 12 entries; traversal stops past depth 4 or after visiting 96 nodes. Strings
+are limited to 160 characters. Integer and finite Decimal values use tagged strings to
+preserve precision. Unsupported objects and nonfinite values are marked. The serialized
+summary has a 7,168-byte ceiling; oversize output requests a narrower summary. Truncation
+is explicit. The evidence catalog stores status, without copying structured payloads.
+Local Python runs with the host process permissions and is suitable for trusted code.
+Use synthetic or authorized data and return only the aggregate needed for the question.
+Exploration can investigate methods beyond the deterministic catalog. Publication requires
+a supported claim from the trusted, independently recomputed measurement path.
+
+For a chart supply one-based `claim_refs` and omit `data_points`. For one grouped claim
+choose `group_series` of `measure`, `share` or `cumulative`. The application builds all
+points from the reviewed evidence. To chart top-N, set the measurement limit to at most
+seven. The renderer checks both the native cache and the editable workbook. Bars support
+rankings, pies require every part of a verified nonnegative additive whole, and cumulative
+Pareto lines retain the full denominator. Category lines require complete, regularly spaced
+numeric or calendar categories; cumulative lines use rank order. A lone scalar uses a bar.
+Legacy proposals with explicit points retain their exact evidence-matching checks.
+
+Graphical values use the spreadsheet's 15 significant decimal digits, rounded half-even,
+then finite normal binary64 (or zero). Integer values must survive exactly. The relative
+conversion error cap of 5.1×10⁻¹⁵ accounts for decimal rounding and binary representation.
+Every pairwise gap must also survive within one thousandth of its verified size, below
+one pixel over a thousand-pixel span. This rejects collapsed categories and distorted
+contrasts even when each individual value is close. Full verified text keeps its canonical
+precision, and chart slides disclose the graphical precision. Unrepresentable values
+remain suitable for text. Pie and line proposals with incompatible semantics fail validation.
+
+The report references each claim with a one-based marker such as `[[1]]`. The application expands
+the marker into the measured population, value and supporting counts. Unresolved material claims,
+unavailable required profiles, unreferenced numeric literals in report text, and mismatched chart points
+block publication. Each chart point must match a claim's canonical label and value. The Critic sees
+both the proposed chart and its publication version with an application-generated caption.
+The Formatter can only order required section IDs. The application inserts the reviewed narrative,
+hypothesis, caveats and Critic warnings, with a separate section for recomputed aggregates. It reopens
+the staged presentation and compares slide text, notes and native charts before atomic publication.
+Only an eligible attempt can contribute a successful join to memory. Paired quality warnings from
+an ineligible draft retain a warning designation.
+
+`scoped_checks_passed` describes these aggregate checks only. Qualitative meaning, claim completeness,
+population selection, causal inference and the rest of the prose depend on source semantics and
+review. Quantities written in words are free text. Critic approval does not independently verify
+these statements or certify join quality. Unresolved material claims belong in `unsupported_claims`
+and prevent publication.

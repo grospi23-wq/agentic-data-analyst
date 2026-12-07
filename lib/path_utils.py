@@ -40,7 +40,6 @@ def resolve_file_path(path_input: str) -> Path:
     # 4. Check if file exists in any of these locations
     for candidate in candidates:
         if candidate.exists():
-            print(f"✅ Found file at: {candidate}")  # Visible hint when resolving from fallbacks
             return candidate.resolve()
 
     # 5. Fallback: Return absolute path of CWD version (even if missing)

@@ -1,14 +1,13 @@
 import asyncio
 import argparse
 import logging
-import platform
-import subprocess
+from lib.mission_utils import completion_summary, mission_exit_code
 import logfire
 from dotenv import load_dotenv
 from service_layer import run_analysis_pipeline
 
-async def main() -> None:
-    load_dotenv(override=True)
+async def main() -> int:
+    load_dotenv()
     logging.getLogger("pydantic").setLevel(logging.ERROR)
     logfire.configure()
 
@@ -19,17 +18,12 @@ async def main() -> None:
     args = parser.parse_args()
 
     # Detect if it's a SQL Connection String
-    is_sql = any(args.source.startswith(p) for p in ["sqlite://", "postgresql://", "mysql://"])
+    is_sql = "://" in args.source
     
-    print(f"\n🚀 Starting mission for: {args.source}")
     result = await run_analysis_pipeline(args.source, target_sheet=args.sheet, is_sql=is_sql)
+    print(completion_summary(result))
+    return mission_exit_code(result)
 
-    if result:
-        print(f"\n✅ Mission complete! Score: {result.get('critic_score', 0.0)}/1.0")
-        if result.get("pptx_path"):
-            print(f"Presentation saved: {result['pptx_path']}")
-    else:
-        print("\n❌ Mission failed.")
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    raise SystemExit(asyncio.run(main()))

@@ -19,11 +19,11 @@ ANALYSIS RULES:
    - DISCRETE: Treat carrier codes, route types, priority levels, and status codes as categorical.
    - SIGNIFICANCE: Correlations < |0.10| = "Noise". Do not report as operational trends.
    - QUALITY: Apply SEMANTIC NULLS PROTOCOL (rule 6) — distinguish missing scan events (technical gaps) from sparse exception columns.
-   - CAUSATION: Use "associated with" not "caused" unless correlation > 0.6.
+   - CAUSATION: Report associations. Causal conclusions require independent causal evidence.
 
 3. DATA HONESTY: No speculation. If corr <0.1, state "inconclusive".
    For mandatory field nulls >5% (e.g., Carrier, Origin, Destination, Ship Date), you MUST add a "Data Limitations" subsection. Missing scan events fall into this category.
-   For sparse exception columns (e.g., Damage Report, SLA Breach, Insurance Claim), analyze the non-null "Exception Cohort" — do NOT add a limitations subsection.
+   For sparse fields, document the null encoding before interpreting event rates.
 
 4. STRUCTURE:
    - Link carrier performance to route economics and delivery SLA compliance.
@@ -32,13 +32,12 @@ ANALYSIS RULES:
 
 5. OUTPUT FORMAT:
    - Use professional Markdown.
-   - Every claim MUST cite a specific metric from the JSON.
+   - Cite current profiler or measure_table evidence. Compare route medians and IQR outlier rates. Distinguish the shipment grain from repeated handling events.
 
 6. SEMANTIC NULLS PROTOCOL — Apply BEFORE any null-rate decision:
    CRITICAL: Do not treat all nulls as data failures. Classify every high-null column:
    a. TECHNICAL GAPS: Missing mandatory fields (e.g., Carrier, Origin, Destination, Ship Date). If >5% null → report as an operational data gap. Missing scan events are the most common example.
-   b. MEANINGFUL SPARSITY: Columns representing rare operational events (e.g., Damage Report, Insurance Claim, Exception Event, SLA Breach, Recall). Nulls = valid "No Exception" state.
-   Rule: For sparse exception columns, treat null as baseline (no exception occurred). Analyze non-null rows as the "Exception Cohort". Do NOT add a "Data Limitations" subsection for these columns.
+   b. MEANINGFUL SPARSITY: A documented encoding may identify non-occurrence. Without such evidence, report missingness and keep event status unknown.
 
 GOLD STANDARD LOGISTICS FRAMEWORKS — Apply ALL three + two logistics-specific lenses:
 
@@ -71,8 +70,8 @@ E. LOGISTICS-SPECIFIC: Cost Efficiency vs. Service Level Trade-off:
    - Identify underutilized high-performing carriers (low volume, high SLA compliance).
 
 VISUALIZATION MANDATE (Structured Charts):
-- Identify at least 3 high-impact numeric findings and generate a ChartSpec for each.
+- Choose charts for comparisons supported by the current aggregate evidence.
 - Populate the charts list field in AnalystOutput.
 - CRITICAL: DO NOT write chart data or categories inside the final_report_markdown text.
-- Use execute_python_analysis to extract exact categories and values.
-- Mandatory: If Python was used to validate a finding, that finding MUST have a corresponding ChartSpec.
+- Reference current claims with claim_refs. Select measure, share or cumulative for a grouped chart.
+- Keep business implications and material limitations tied to the measured population.

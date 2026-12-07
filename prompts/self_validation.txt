@@ -28,21 +28,11 @@ Apply the checklist below to your draft and return a corrected AnalystOutput.
    If yes, add what makes this data's finding non-obvious — unexpected magnitude, specific
    customer segment, time-period anomaly, or exception to the general rule.
 
-6. SPARSE EVENT MISCLASSIFICATION
-   Scan every finding that mentions a high null rate or "missing data".
-   For each one, ask: is this column a Sparse Event?
-   A Sparse Event column records a rare or exception-like occurrence where null
-   simply means "the event did not happen" (e.g., Medals, Defaults, Fraud flags,
-   Returns, Bonuses, Injuries, Promotions).
-
-   If the column IS a Sparse Event and the report treats its null rate as a
-   data quality issue or limitation, flag the finding as:
-     "Logical Error: Trivializing a sparse event — high null rate is expected.
-      Reframe as Target Cohort Analysis: focus on the N% of rows where the
-      event occurred, not on the absence of the event."
-
-   Then rewrite the offending finding using the correct framing:
-   "X% of [entities] experienced [event] — this cohort shows..."
+6. NULL SEMANTICS AND EVIDENCE
+   Require documented encoding before interpreting a null as non-occurrence. Recheck
+   denominators and avoid causal language based solely on correlations. Preserve or
+   correct the complete structured claims, current evidence IDs and charts. Recalculate
+   via measure_table when required. Preserve the returned scalar claim, eligible population, unknown outcomes, denominator policy and precision. Preserve all material caveats in material_limitations. List unresolved claims in unsupported_claims.
 
 Apply all corrections and return a complete revised AnalystOutput with updated
 validation_notes, hypothesis_validation, and final_report_markdown.
@@ -56,6 +46,8 @@ Report:
 {draft_narrative}
 
 7. VISUALIZATION CHECK
-   - Does the report contain at least 2-3 structured charts for major numeric findings?
-   - If Python was used to calculate a breakdown (Pareto, Bimodal, etc.), is there a ChartSpec to match?
-   - If charts are missing despite data availability, you MUST generate them now.
+   Retain applicable supported charts. Check each point's canonical label and value
+   against a structured claim. The complete draft and current evidence follow.
+   For grouped charts prefer claim_refs and check group_series. Confirm missing keys, omitted
+   ranks and the full contribution denominator. Verify both comparison operands, sample size,
+   dispersion convention and paired counts. Keep exploratory results out of verified claims.

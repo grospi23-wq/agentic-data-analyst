@@ -88,20 +88,6 @@ def build_cdo_multisheet_prompt(
         f"{memory_context}"
     )
 
-def build_formatter_prompt(
-    report_json: str,
-    deck_title: str,
-    critic_score: float,
-    analysis_mode: str
-) -> str:
-    """
-    Constructs the prompt for the Formatter agent to generate the PresentationSpec.
-    """
-    return (
-        f"AnalystOutput (JSON):\n{report_json}\n\n"
-        f"INSTRUCTION: Carefully map the 'charts' list from the AnalystOutput into the corresponding 'chart' field of the slides in PresentationSpec. "
-        f"If a chart in AnalystOutput relates to a finding, it MUST be included in that slide.\n\n"
-        f"deck_title: {deck_title}\n"
-        f"critic_score: {critic_score}\n"
-        f"analysis_mode: {analysis_mode}\n"
-    )
+def build_formatter_prompt(section_ids: list[str]) -> str:
+    """Send only the available section references to the layout agent."""
+    return json.dumps({"sections": section_ids})

@@ -10,9 +10,16 @@ This module produces a lightweight, structured metadata map over one dataset sou
 Downstream layers (Strategy and Mission) consume the resulting `GlobalDiscoveryMap`.
 """
 from typing import Dict, List, Literal, cast
+from io import BytesIO
+
 import pandas as pd
+from openpyxl import load_workbook
+from lib.population import (
+    Population, PopulationError, PopulationOverrides, frame_digest, numeric_profile_column,
+    parse_excel_population, resolve_excel, source_column,
+)
 from pathlib import Path
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr
 import numpy as np
 from sqlalchemy import inspect, text
 
@@ -38,6 +45,8 @@ class SheetMetadata(BaseModel):
     name: str
     columns: List[ColumnMetadata]
     row_count: int
+    population: Population | None = None
+    _frame_digest: str | None = PrivateAttr(default=None)
     sample_rows: str = Field(default="", description="Markdown representation of a data sample")
 
 
@@ -49,7 +58,7 @@ class ColumnRelationship(BaseModel):
     column_b: str
     confidence: float = Field(..., ge=0, le=1)  # Probability-like score in [0.0, 1.0]
     detection_method: Literal["name_match", "value_overlap", "combined"]
-    cardinality: Literal["one_to_many", "many_to_many", "one_to_one", "unknown"] = "unknown"
+    cardinality: Literal["one_to_many", "many_to_one", "many_to_many", "one_to_one", "unknown"] = "unknown"
     join_type_hint: Literal["inner", "left", "unknown"] = "unknown"
 
 class GlobalDiscoveryMap(BaseModel):
@@ -87,7 +96,7 @@ def _classify_column(series: pd.Series) -> ColumnCategory:
         return "id_like"
         
     # 3. Numeric handling (including Check 2 for implicit high-cardinality IDs)
-    if pd.api.types.is_numeric_dtype(series):
+    if pd.api.types.is_numeric_dtype(numeric_profile_column(series)):
         cardinality_ratio = unique_count / total_count if total_count > 0 else 0
         
         # High cardinality threshold for unlabeled IDs
@@ -128,12 +137,33 @@ def _create_sheet_metadata(df: pd.DataFrame, sheet_name: str) -> SheetMetadata:
         row_count=len(df),
         sample_rows=get_semantic_sample(df, n_rows=5)
     )
+def _identifier_stem(name: str, table: str) -> str | None:
+    """Use naming conventions only to shortlist candidates; keep the actual labels intact."""
+    name = name.casefold()
+    if name in {"id", "key", "code"}:
+        return table.casefold().removesuffix("s")
+    stem, _, suffix = name.rpartition("_")
+    if stem and suffix in {"id", "key", "code"}:
+        return stem.removesuffix("s")
+    return None
+
+
 def _detect_by_name(sheets_meta: Dict[str, SheetMetadata]) -> List[ColumnRelationship]:
     """
     Find relationship candidates by column-name matching (fast, low-cost heuristic).
     """
     relationships = []
     sheet_names = list(sheets_meta.keys())
+    remaining_cross_name = 64
+    identifiers = {}
+    for table, sheet in sheets_meta.items():
+        identifiers[table] = []
+        for col in sheet.columns:
+            stem = _identifier_stem(col.name, table)
+            if stem:
+                identifiers[table].append((col.name, stem))
+                if len(identifiers[table]) == 8:
+                    break
 
     # Nested loop to compare every sheet with every other sheet
     for i, name_a in enumerate(sheet_names):
@@ -145,7 +175,7 @@ def _detect_by_name(sheets_meta: Dict[str, SheetMetadata]) -> List[ColumnRelatio
             # Find shared column names (case-insensitive match)
             shared_names = set(cols_a.keys()) & set(cols_b.keys())
 
-            for col_name in shared_names:
+            for col_name in sorted(shared_names):
                 meta_a = cols_a[col_name]
                 meta_b = cols_b[col_name]
 
@@ -168,6 +198,16 @@ def _detect_by_name(sheets_meta: Dict[str, SheetMetadata]) -> List[ColumnRelatio
                     confidence=base_confidence,
                     detection_method="name_match"
                 ))
+
+            # Bound both the comparisons and suggestions for differently named columns.
+            if not remaining_cross_name:
+                continue
+            for a, stem_a in identifiers[name_a]:
+                for b, stem_b in identifiers[name_b]:
+                    if remaining_cross_name and stem_a == stem_b and a.casefold() != b.casefold():
+                        relationships.append(ColumnRelationship(sheet_a=name_a, column_a=a, sheet_b=name_b,
+                            column_b=b, confidence=0.65, detection_method="name_match"))
+                        remaining_cross_name -= 1
 
     return relationships
 
@@ -201,10 +241,12 @@ def _verify_by_value_overlap(
 
         if col_a.empty or col_b.empty:
             continue
+        if pd.api.types.infer_dtype(col_a) != pd.api.types.infer_dtype(col_b):
+            continue
 
         # 2. Compute Value Overlap using samples
-        sample_a = set(col_a.sample(min(sample_size, len(col_a)), random_state=42).astype(str))
-        sample_b = set(col_b.sample(min(sample_size, len(col_b)), random_state=42).astype(str))
+        sample_a = set(col_a.sample(min(sample_size, len(col_a)), random_state=42))
+        sample_b = set(col_b.sample(min(sample_size, len(col_b)), random_state=42))
         
         common_values = sample_a.intersection(sample_b)
         overlap_ratio = len(common_values) / min(len(sample_a), len(sample_b))
@@ -225,7 +267,7 @@ def _verify_by_value_overlap(
         elif is_unique_a and is_unique_b:
             cardinality = "one_to_one"
         else:
-            cardinality = "unknown"
+            cardinality = "many_to_one"
 
         # 4. Join Type Hinting (Inclusion Dependency)
         # If nearly all values in B are present in A, it's a Foreign Key relationship
@@ -253,26 +295,54 @@ def run_dataset_discovery(file_path: str | Path) -> GlobalDiscoveryMap:
         A `GlobalDiscoveryMap` containing per-sheet metadata and (when applicable)
         cross-sheet relationship hints for the Strategy layer.
     """
+    discovery, _ = load_file_discovery(file_path)
+    return discovery
+
+
+def load_file_discovery(
+    file_path: str | Path, target_sheet: str | None = None, *, single_sheet: bool = False,
+    population_overrides: PopulationOverrides | None = None, header_overrides: dict[str, int] | None = None
+) -> tuple[GlobalDiscoveryMap, dict[str, pd.DataFrame]]:
+    """Load the mission frames once and derive discovery from those same frames."""
     file_path = Path(file_path)
-    dfs: Dict[str, pd.DataFrame] = {}
-    sheets_meta: Dict[str, SheetMetadata] = {}
-    
-    # 1. Load data and extract per-sheet metadata.
+    populations = {}
     if file_path.suffix.lower() == ".xlsx":
-        xl = pd.ExcelFile(file_path)
-        for sheet_name in xl.sheet_names:
-            df = pd.read_excel(file_path, sheet_name=sheet_name)
-            dfs[sheet_name] = df
-            # Reuse the same per-sheet metadata extraction logic across formats.
-            sheets_meta[sheet_name] = _create_sheet_metadata(df, sheet_name)
+        # Both structural and cached-value views must describe the same file snapshot.
+        snapshot = file_path.read_bytes()
+        structure = load_workbook(BytesIO(snapshot), data_only=False)
+        try:
+            with pd.ExcelFile(BytesIO(snapshot), engine="openpyxl", engine_kwargs={"read_only": False}) as workbook:
+                names = workbook.sheet_names
+                if target_sheet is not None:
+                    names = [target_sheet]
+                elif single_sheet and len(names) > 1:
+                    names = ["order_items"]
+                overrides = population_overrides or {}
+                headers = header_overrides or {}
+                if (overrides.keys() | headers.keys()) - set(names):
+                    raise PopulationError("A population override names an unselected worksheet.")
+                dfs = {}
+                for name in names:
+                    if name in overrides and not isinstance(overrides[name], list):
+                        raise PopulationError("An override must be a list of inclusive row ranges.")
+                    if name in headers and type(headers[name]) is not int:
+                        raise PopulationError("A header override requires an integer worksheet row.")
+                    pop, width = resolve_excel(structure[name], overrides.get(name), headers.get(name))
+                    dfs[name] = parse_excel_population(workbook, name, pop, width)
+                    populations[name] = pop
+        finally:
+            structure.close()
         source_type = "excel"
     else:
-        # CSV handling (single sheet)
-        df = pd.read_csv(file_path)
-        sheet_name = file_path.stem
-        dfs[sheet_name] = df
-        sheets_meta[sheet_name] = _create_sheet_metadata(df, sheet_name)
+        if population_overrides or header_overrides:
+            raise PopulationError("Population overrides apply to Excel worksheets only.")
+        dfs = {file_path.stem: pd.read_csv(file_path)}
         source_type = "csv"
+        populations[file_path.stem] = Population.loaded("csv", len(dfs[file_path.stem]))
+    sheets_meta = {name: _create_sheet_metadata(df, name) for name, df in dfs.items()}
+    for name, meta in sheets_meta.items():
+        meta.population = populations[name]
+        meta._frame_digest = frame_digest(dfs[name])
 
     # 2. Relationship detection (Phase 3): fast candidate generation → slower verification.
     # First pass: name matching (fast).
@@ -283,7 +353,7 @@ def run_dataset_discovery(file_path: str | Path) -> GlobalDiscoveryMap:
 
     # 3. Build human-readable suggestions for the CDO prompt.
     join_suggestions = [
-        f"{r.sheet_a} {r.join_type_hint.upper()} JOIN {r.sheet_b} ON {r.column_a} (confidence: {r.confidence:.0%})"
+        f"{r.sheet_a} {r.join_type_hint.upper()} JOIN {r.sheet_b} ON {r.sheet_a}.{r.column_a} = {r.sheet_b}.{r.column_b} (confidence: {r.confidence:.0%})"
         for r in verified_relationships if r.confidence > 0.6
     ]
 
@@ -295,7 +365,7 @@ def run_dataset_discovery(file_path: str | Path) -> GlobalDiscoveryMap:
         total_rows=sum(m.row_count for m in sheets_meta.values()),
         relationships=verified_relationships,
         suggested_joins=join_suggestions
-    )
+    ), dfs
 
 def get_semantic_sample(df: pd.DataFrame, n_rows: int = 5) -> str:
     """
@@ -316,7 +386,17 @@ def get_semantic_sample(df: pd.DataFrame, n_rows: int = 5) -> str:
 
     # 3. Markdown formatting keeps the sample compact and LLM-friendly.
     # index=False avoids confusing index values with source data.
-    return sample_df.to_markdown(index=False) # type: ignore
+    return sample_df.astype(object).where(sample_df.notna(), None).to_markdown(index=False) # type: ignore
+
+def read_sql_frame(engine, query):
+    """Keep driver scalars intact until column inference; mixed identifiers stay distinguishable."""
+    with engine.connect() as connection:
+        result = connection.execute(query)
+        frame = pd.DataFrame(result.fetchall(), columns=list(result.keys()), dtype=object)
+    for i in range(len(frame.columns)):
+        frame.isetitem(i, source_column(frame.iloc[:, i]))
+    return frame
+
 
 def run_sql_discovery(engine, source_path: str) -> GlobalDiscoveryMap:
     """
@@ -336,7 +416,7 @@ def run_sql_discovery(engine, source_path: str) -> GlobalDiscoveryMap:
         
         # 1. Load a bounded sample for metadata and value overlap verification
         sample_query = text(f"SELECT * FROM {quoted_table} LIMIT 500")
-        sample_df = pd.read_sql(sample_query, engine)
+        sample_df = read_sql_frame(engine, sample_query)
         dfs[table] = sample_df
         
         # 2. Generate column metadata using existing logic
@@ -347,6 +427,7 @@ def run_sql_discovery(engine, source_path: str) -> GlobalDiscoveryMap:
         count_df = pd.read_sql(count_query, engine)
         meta.row_count = int(count_df.iloc[0, 0])
         
+        meta.population = Population.loaded("sql", meta.row_count)
         sheets_meta[table] = meta
         total_rows += meta.row_count
 
@@ -355,7 +436,7 @@ def run_sql_discovery(engine, source_path: str) -> GlobalDiscoveryMap:
     verified_relationships = _verify_by_value_overlap(dfs, candidates)
 
     join_suggestions = [
-        f"{r.sheet_a} {r.join_type_hint.upper()} JOIN {r.sheet_b} ON {r.column_a} (confidence: {r.confidence:.0%})"
+        f"{r.sheet_a} {r.join_type_hint.upper()} JOIN {r.sheet_b} ON {r.sheet_a}.{r.column_a} = {r.sheet_b}.{r.column_b} (confidence: {r.confidence:.0%})"
         for r in verified_relationships if r.confidence > 0.6
     ]
 

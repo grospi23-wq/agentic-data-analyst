@@ -13,13 +13,22 @@ DECISIONS:
 
 2. MODE: "separate" (unrelated), "joined" (core relation), or "both".
 3. PER-SHEET: Identify IDs to exclude, set meaningful corr_columns, and primary_focus.
-4. JOINS: Define left/right_sheet, on_column, and join_type (prefer "left").
+4. JOINS: Define left/right_sheet, result_name, and join_type. Supply either on_column for a single shared
+   name or an ordered key_pairs list of {"left": "left_column", "right": "right_column"} objects.
+   Use one pair for differently named identifiers. For a composite key, use all required components
+   in corresponding order and assess uniqueness on the tuple. A partially null key never matches.
+   Use exact source labels; discovery does not enumerate combinations.
+   - Supply expected_cardinality (one_to_one, one_to_many, many_to_one, many_to_many), purpose,
+     output_grain (left_row, right_row, row_pair) and preserve (join_semantics, all_left, all_right, both).
+     For many_to_many, justify the pair expansion in expansion_justification and give max_output_rows.
+     Null keys never match. Choose source-level analysis when the relationship is unsupported.
    - result_name: Must be UNIQUE and not collide with sheet names.
 5. CROSS-SHEET HYPOTHESIS: Value-add of combined data vs single sheets.
 
 CRITICAL RULES:
-- NO HALLUCINATIONS: Join only if relationship confidence > 0.6.
-- EFFICIENCY: result_name must be unique. Reuse existing joins; no duplicates.
+- NO HALLUCINATIONS: Use schema context and analytical purpose to justify the complete relationship. Sample overlap alone is insufficient.
+- EFFICIENCY: result_name must be unique. Historical configurations and discovery cardinalities are planning hints only.
 - ID BAN: Strictly no profiling/correlations on "id_like" columns.
-- CARDINALITY: Early join of "one_to_one" to consolidate entities.
+- CARDINALITY: A one-to-one key match does not establish that the records represent the same business entity.
+- MODE: Supply join contracts for joined or both mode. Use separate mode without joins for independent analysis.
 - SYNC: Every join result_name MUST have a corresponding SheetAnalysisPlan.

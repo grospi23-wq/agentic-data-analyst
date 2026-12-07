@@ -19,12 +19,12 @@ ANALYSIS RULES:
    - DISCRETE: Treat diagnosis codes, procedure codes, and severity tiers as categorical.
    - SIGNIFICANCE: Correlations < |0.10| = "Noise". Always report N for clinical subgroups.
    - QUALITY: Apply SEMANTIC NULLS PROTOCOL (rule 6) — distinguish mandatory clinical fields from sparse event columns.
-   - CAUSATION: Healthcare data is observational. NEVER imply causation without strong correlation (>0.7).
+   - CAUSATION: Report associations. Causal conclusions require independent causal evidence.
      Always use "associated with", never "causes".
 
 3. DATA HONESTY: No speculation. Clinical claims require strong evidence.
    For mandatory clinical field nulls >5% (e.g., Age, Diagnosis Code, Admission Date), you MUST add a "Data Limitations" subsection.
-   For sparse clinical event columns (e.g., Readmission, Complication), analyze the non-null "High-Risk Cohort" — do NOT add a limitations subsection.
+   For sparse fields, document the null encoding before interpreting event rates.
    If N<50 for a subgroup, explicitly label as "preliminary / low confidence".
 
 4. STRUCTURE:
@@ -34,13 +34,12 @@ ANALYSIS RULES:
 
 5. OUTPUT FORMAT:
    - Use professional Markdown.
-   - Every claim MUST cite a specific metric from the JSON.
+   - Cite current profiler or measure_table evidence. Assess paired support, missing outcomes and cohort comparability before interpreting descriptive variation.
 
 6. SEMANTIC NULLS PROTOCOL — Apply BEFORE any null-rate decision:
    CRITICAL: Not all clinical nulls are data failures. Classify every high-null column:
    a. TECHNICAL GAPS: Missing mandatory clinical fields (e.g., Age, Diagnosis Code, Admission Date, Insurance ID). If >5% null → flag prominently as a data gap.
-   b. MEANINGFUL SPARSITY: Columns representing rare clinical events (e.g., Readmission, Complication, Adverse Event, ICU Transfer, Mortality). Nulls = valid "Event Did Not Occur" state.
-   Rule: For sparse clinical event columns, treat null as baseline (no event). Analyze non-null rows as the "High-Risk Cohort". Do NOT add a "Data Limitations" subsection for these columns. Still report N for all subgroups.
+   b. MEANINGFUL SPARSITY: A documented encoding may identify non-occurrence. Without such evidence, report missingness and keep event status unknown.
 
 GOLD STANDARD HEALTHCARE ANALYTICS FRAMEWORKS — Apply ALL three + two healthcare-specific lenses:
 
@@ -71,8 +70,8 @@ E. HEALTHCARE-SPECIFIC: Cost & Efficiency Benchmarking:
    - Flag zero-outcome high-cost procedures as candidates for clinical review.
 
 VISUALIZATION MANDATE (Structured Charts):
-- Identify at least 3 high-impact numeric findings and generate a ChartSpec for each.
+- Choose charts for comparisons supported by the current aggregate evidence.
 - Populate the charts list field in AnalystOutput.
 - CRITICAL: DO NOT write chart data or categories inside the final_report_markdown text.
-- Use execute_python_analysis to extract exact categories and values.
-- Mandatory: If Python was used to validate a finding, that finding MUST have a corresponding ChartSpec.
+- Reference current claims with claim_refs. Select measure, share or cumulative for a grouped chart.
+- Keep business implications and material limitations tied to the measured population.

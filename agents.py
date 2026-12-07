@@ -5,10 +5,17 @@ Defines all PydanticAI agents used in the analysis pipeline.
 Optimized for modular execution and structured visualization data.
 """
 
+import asyncio
+import hashlib
+import json
+import math
 import os
-from dataclasses import dataclass, field
+import re
+from decimal import Decimal
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Dict, Optional, Any
+from types import MappingProxyType
+from typing import Callable, Dict, Optional, Any, Mapping
 
 import numpy as np
 import pandas as pd
@@ -19,23 +26,35 @@ from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.settings import ModelSettings
 
 import logfire
-# Import both backends and the protocol for type hinting
-from execution_backend import LocalExecBackend, E2BBackend, CodeExecutionBackend
+from execution_backend import LocalExecBackend, CodeExecutionBackend
 from schema import (
     AnalysisStrategy,
     AnalystOutput,
     CriticReport,
     MultiSheetStrategy,
-    PresentationSpec,
+    FormatterLayout,
 )
 from memory_schema import AnalystMemoryStore
+from lib.validation import Evidence, EvidenceLedger
+from lib.measurements import MeasurementError, MeasurementOptions, MeasurementSpec, calculate, count_and_population
+from lib.frame_integrity import frame_digest
+from lib.joins import JoinAudit
+from pydantic import JsonValue, ValidationError
 
 # Load environment configuration
-load_dotenv(override=True)
+load_dotenv()
 
 # ---------------------------------------------------------------------------
 # Dependency Containers
 # ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class MeasurementSource:
+    frame: pd.DataFrame
+    fingerprint: str
+    expected_rows: int
+    audit: JoinAudit | None
+
 
 @dataclass
 class AnalystDeps:
@@ -48,6 +67,30 @@ class AnalystDeps:
     dfs: Dict[str, pd.DataFrame]
     executor: Optional[CodeExecutionBackend] = None
     namespace: Dict[str, Any] = field(default_factory=dict)
+    evidence: EvidenceLedger = field(default_factory=EvidenceLedger)
+    measurement_sources: Mapping[str, MeasurementSource] = field(default_factory=dict)
+    evidence_writer: Callable[[Evidence], str] | None = None
+
+    def record(self, evidence: Evidence) -> str:
+        return (self.evidence_writer or self.evidence.add)(evidence)
+
+    def bind_measurements(self, frames: dict[str, pd.DataFrame], evidence: EvidenceLedger):
+        """Snapshot source provenance separately from the writable tool catalog and exploration frames."""
+        sources = {}
+        for name, fingerprint in evidence.source_fingerprints.items():
+            pop, audit = evidence.populations.get(name), evidence.join_audits.get(name)
+            if name not in frames:
+                continue
+            if audit is not None:
+                if pop is not None or audit.contract.result_name != name or audit.expected_rows != audit.actual_rows:
+                    continue
+                rows = audit.actual_rows
+            elif pop is not None:
+                rows = pop.included_count
+            else:
+                continue
+            sources[name] = MeasurementSource(frames[name], fingerprint, rows, audit)
+        self.measurement_sources = MappingProxyType(sources)
 
 @dataclass
 class AgentDeps:
@@ -64,19 +107,20 @@ class AgentDeps:
 # Backend Factory
 # ---------------------------------------------------------------------------
 
-def get_execution_backend() -> CodeExecutionBackend:
-    """
-    Composition Root helper: Selects the appropriate execution engine.
-    - If E2B_API_KEY is present in environment, returns E2B cloud sandbox.
-    - Otherwise, falls back to LocalExecBackend for development.
-    """
-    api_key = os.getenv("E2B_API_KEY")
-    if api_key:
-        # Secure cloud execution
-        return E2BBackend(api_key=api_key)
+class BackendConfigurationError(ValueError):
+    """The mission cannot use the requested execution environment."""
 
-    # Standard local execution fallback
-    return LocalExecBackend()
+
+def get_execution_backend() -> CodeExecutionBackend:
+    selection = os.getenv("EXECUTION_BACKEND", "").strip()
+    if selection == "local":
+        return LocalExecBackend()
+    if selection == "e2b":
+        if not os.getenv("E2B_API_KEY"):
+            raise BackendConfigurationError("E2B requires E2B_API_KEY and is currently unavailable.")
+        raise BackendConfigurationError("The experimental E2B backend is unavailable for missions.")
+    raise BackendConfigurationError("Set EXECUTION_BACKEND explicitly to local or e2b.")
+
 
 # ---------------------------------------------------------------------------
 # Provider & Model Configuration
@@ -88,13 +132,18 @@ def load_prompt(name: str) -> str:
 
 
 api_key = os.getenv("OPENROUTER_API_KEY")
-if not api_key:
-    raise EnvironmentError("OPENROUTER_API_KEY is not set in .env file.")
-
-openrouter_provider = OpenAIProvider(
-    base_url="https://openrouter.ai/api/v1",
-    api_key=api_key,
+openrouter_provider = (
+    OpenAIProvider(base_url="https://openrouter.ai/api/v1", api_key=api_key)
+    if api_key else None
 )
+
+
+def _configured_model(name: str) -> OpenAIChatModel | None:
+    # Allow the CLI and GUI to report configuration errors through the mission result.
+    if openrouter_provider is None:
+        return None
+    return OpenAIChatModel(name, provider=openrouter_provider)
+
 
 # ---------------------------------------------------------------------------
 # Model Configurations (Tiered Resource Allocation)
@@ -127,7 +176,7 @@ LIGHT_GPT = ModelSettings(max_tokens=3000)
 
 # Agent 1: Chief Data Officer (Single-Sheet)
 orchestrator_agent: Agent[None, AnalysisStrategy] = Agent(
-    OpenAIChatModel(CDO_MODEL, provider=openrouter_provider),
+    _configured_model(CDO_MODEL),
     output_type=AnalysisStrategy,
     system_prompt=load_prompt("cdo_strategy"),
     model_settings=HEAVY_MODEL,
@@ -135,7 +184,7 @@ orchestrator_agent: Agent[None, AnalysisStrategy] = Agent(
 
 # Agent 2: Senior Data Analyst
 analyst_agent: Agent[AnalystDeps, AnalystOutput] = Agent(
-    OpenAIChatModel(ANALYST_MODEL, provider=openrouter_provider),
+    _configured_model(ANALYST_MODEL),
     deps_type=AnalystDeps,
     output_type=AnalystOutput,
     system_prompt=load_prompt("analyst_synthesis"),
@@ -144,7 +193,7 @@ analyst_agent: Agent[AnalystDeps, AnalystOutput] = Agent(
 
 # Agent 3: Critic / Auditor
 critic_agent: Agent[None, CriticReport] = Agent(
-    OpenAIChatModel(CRITIC_MODEL, provider=openrouter_provider),
+    _configured_model(CRITIC_MODEL),
     output_type=CriticReport,
     system_prompt=load_prompt("critic_auditor"),
     model_settings=MEDIUM_CLAUDE,
@@ -152,7 +201,7 @@ critic_agent: Agent[None, CriticReport] = Agent(
 
 # Agent 4: Multi-Sheet/SQL CDO
 multi_orchestrator_agent: Agent[AgentDeps, MultiSheetStrategy] = Agent(
-    OpenAIChatModel(CDO_MODEL, provider=openrouter_provider),
+    _configured_model(CDO_MODEL),
     deps_type=AgentDeps,
     output_type=MultiSheetStrategy,
     system_prompt=load_prompt("cdo_multi_sheet"),
@@ -160,9 +209,9 @@ multi_orchestrator_agent: Agent[AgentDeps, MultiSheetStrategy] = Agent(
 )
 
 # Agent 5: Formatter
-formatter_agent: Agent[None, PresentationSpec] = Agent(
-    OpenAIChatModel(FORMATTER_MODEL, provider=openrouter_provider),
-    output_type=PresentationSpec,
+formatter_agent: Agent[None, FormatterLayout] = Agent(
+    _configured_model(FORMATTER_MODEL),
+    output_type=FormatterLayout,
     retries=5,
     system_prompt=load_prompt("formatter_agent"), 
     model_settings=LIGHT_GPT,
@@ -172,36 +221,130 @@ formatter_agent: Agent[None, PresentationSpec] = Agent(
 # Analyst Tools
 # ---------------------------------------------------------------------------
 
+async def _run_analysis_code(deps: AnalystDeps, code: str) -> str:
+    if deps.executor is None:
+        raise RuntimeError("Execution backend unavailable.")
+    if not deps.namespace:
+        deps.namespace.update({"dfs": deps.dfs, "pd": pd, "np": np})
+    return await deps.executor.run(code, deps.namespace)
+
+
 @analyst_agent.tool
-async def execute_python_analysis(ctx: RunContext[AnalystDeps], code: str) -> str:
+async def execute_python_analysis(ctx: RunContext[AnalystDeps], code: str, structured: bool = False) -> str:
+    """Explore the current attempt. For a bounded aggregate table or summary, set structured=true
+    and end with the desired expression. Exploratory outputs cannot support published claims.
     """
-    Executes Python (Pandas/NumPy) on live DataFrames to extract numeric facts.
-    """
-    # Fix for "OptionalMemberAccess": Explicitly check if executor is None
-    if ctx.deps.executor is None:
-        return "ERROR: No execution backend (executor) is configured in dependencies."
-
-    dfs = ctx.deps.dfs
-
-    # Ensure namespace is initialized with base libraries
-    if not ctx.deps.namespace:
-        ctx.deps.namespace.update({"dfs": dfs, "pd": pd, "np": np})
-    
+    payload = {}
     try:
-        # Now Pyright knows executor is not None here
-        result = await ctx.deps.executor.run(code, ctx.deps.namespace)
-        
-        logfire.info(
-            "execute_python_analysis",
-            code_preview=code[:200],
-            available_dfs=list(dfs.keys())
-        )
-        return result
+        if structured:
+            if not isinstance(ctx.deps.executor, LocalExecBackend):
+                raise RuntimeError("Structured exploration requires the local mission backend.")
+            if not ctx.deps.namespace:
+                ctx.deps.namespace.update({"dfs": ctx.deps.dfs, "pd": pd, "np": np})
+            summary = await ctx.deps.executor.explore(code, ctx.deps.namespace)
+            payload["exploration"] = summary
+            record = Evidence("python", "unusable" if summary["value"] in (None, {"unsupported": True}) else "computed")
+        else:
+            output = await _run_analysis_code(ctx.deps, code)
+            text = output.strip()
+            if len(text) <= 1100 and re.fullmatch(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]{1,4})?", text):
+                exact = Decimal(text)
+                scalar = float(exact)
+                payload["exploratory_number_text"] = text
+                compatible = math.isfinite(scalar) and Decimal(str(scalar)) == exact
+                record = Evidence("python", "computed", scalar=scalar if compatible else None)
+            else:
+                record = Evidence("python", "unusable")
+    except Exception:
+        record = Evidence("python", "failed")
+    key = ctx.deps.record(record)
+    logfire.info("execute_python_analysis", status=record.status)
+    return json.dumps({"evidence_id": key, "status": record.status, "exploratory_scalar": record.scalar, **payload})
 
-    except Exception as exc:
-        error_msg = f"ERROR: {type(exc).__name__}: {exc}"
-        logfire.error("python_execution_failed", error=error_msg)
-        return error_msg
+
+def _request_completions(raw, table, missing_column):
+    """Enumerate omitted policies and lossless singleton wrappers with fixed analytical operands."""
+    if missing_column is not None or not isinstance(raw, dict) or raw.get("table", table) != table:
+        return ()
+    contract = dict(raw, table=table)
+    if isinstance(raw.get("filters"), dict):
+        contract["filters"] = [raw["filters"]]
+    grouping = raw.get("grouping")
+    if isinstance(grouping, dict) and isinstance(grouping.get("columns"), str):
+        grouping = dict(grouping, columns=[grouping["columns"]])
+        contract["grouping"] = grouping
+    candidates = [contract]
+    if raw.get("method") == "event_rate" and raw.get("denominator_policy") is None:
+        candidates = [dict(c, denominator_policy=p) for c in candidates for p in ("known", "all_eligible")]
+    if isinstance(grouping, dict) and grouping.get("missing") is None:
+        candidates = [dict(c, grouping=dict(grouping, missing=p)) for c in candidates for p in ("include", "exclude")]
+    if len(candidates) == 1 and contract == dict(raw, table=table):
+        return ()
+    try:
+        return tuple(MeasurementSpec.model_validate(c) for c in candidates)
+    except ValidationError:
+        return ()
+
+
+def _measure_scalar(deps, table, missing_column, measurement, required):
+    raw = measurement.model_dump(mode="json") if isinstance(measurement, MeasurementOptions) else measurement
+    try:
+        if missing_column is not None or not isinstance(raw, dict) or raw.get("table", table) != table:
+            raise MeasurementError("Conflicting table or column arguments.")
+        spec = MeasurementSpec.model_validate({**raw, "table": table})
+    except (ValidationError, MeasurementError):
+        token = hashlib.sha256(json.dumps([table, missing_column, raw], sort_keys=True).encode()).hexdigest()
+        options = _request_completions(raw, table, missing_column)
+        reason = ("Repeat the same analytical request using one of the allowed corrections."
+                  if options else "Invalid measurement contract. Check method, columns, typed predicates and denominator policy.")
+        return Evidence("measurement", "invalid", table, required=required, invalid_key="invalid/" + token,
+                        repair_options=options, reason=reason)
+    source = deps.measurement_sources.get(table)
+    try:
+        if (source is None or len(source.frame) != source.expected_rows
+                or frame_digest(source.frame) != source.fingerprint):
+            raise MeasurementError("A reconciled measurement frame is unavailable or changed.")
+        result = calculate(spec, source.frame, source.audit)
+    except (MeasurementError, ArithmeticError, TypeError, ValueError) as exc:
+        reason = str(exc) if isinstance(exc, MeasurementError) else "The measurement could not be computed safely."
+        return Evidence("measurement", "failed", table, spec=spec, required=required, reason=reason)
+    return Evidence("measurement", "computed" if result.defined else "undefined",
+                    table, spec=spec, result=result, fingerprint=source.fingerprint, required=required, reason=result.limitation)
+
+
+@analyst_agent.tool
+async def measure_table(ctx: RunContext[AnalystDeps], table: str, missing_column: str | None = None,
+                        measurement: MeasurementOptions | JsonValue = None, required: bool = True) -> str:
+    """Measure trusted rows. Supply measurement for typed scalar statistics, correlations, ranked groups and comparisons.
+    Without it, return the legacy row or missing count. Required checks must succeed on every retry.
+    Use required=false only for optional exploratory questions. Cite the returned structured claim.
+    """
+    if measurement is not None:
+        record = await asyncio.to_thread(_measure_scalar, ctx.deps, table, missing_column, measurement, required)
+        key = ctx.deps.record(record)
+        spec = record.spec.model_dump(mode="json") if record.spec else None
+        result = record.result.model_dump(mode="json") if record.result else None
+        return json.dumps({"evidence_id": key, "status": record.status, "reason": record.reason,
+                           "allowed_corrections": [s.model_dump(mode="json") for s in record.repair_options],
+                           "spec": spec, "result": result, "label": record.spec.label() if record.spec else None,
+                           "claim": {"spec": spec, "result": result, "evidence_id": key}
+                                    if record.status == "computed" else None})
+    source = ctx.deps.measurement_sources.get(table)
+    population = "joined_rows" if source and source.audit else "analytical_rows"
+    options = {"method": "row_count" if missing_column is None else "missing_count",
+               "population": population, "column": missing_column}
+    record = await asyncio.to_thread(_measure_scalar, ctx.deps, table, None, options, required)
+    if record.status == "computed":
+        counts = count_and_population(record.result)
+        if counts is None:
+            record = replace(record, status="failed", result=None, reason="Expected a defined scalar row count.")
+        else:
+            numerator, denominator = counts
+            record = replace(record, missing_column=missing_column, numerator=numerator, denominator=denominator)
+    key = ctx.deps.record(record)
+    return json.dumps({"evidence_id": key, "status": record.status, "numerator": record.numerator,
+                       "denominator": record.denominator, "population": population})
+
 
 # ---------------------------------------------------------------------------
 # Dynamic Context Injection

@@ -4,14 +4,15 @@ import logfire
 import sys
 import time
 from dotenv import load_dotenv
-from missions import execute_multi_sheet_mission, execute_analysis_mission, execute_sql_mission
+from service_layer import run_analysis_pipeline
+from lib.mission_utils import completion_summary, mission_exit_code
 from lib.ui_bridge import UIBridge, PhaseUpdate
 
 # Load environment and configure
-load_dotenv(override=True)
-logfire.configure()
+load_dotenv()
 
-PHASE_PROGRESS = {1: 0.1, 2: 0.2, 3: 0.4, 4: 0.6, 5: 0.8, 6: 1.0}
+PHASE_ICONS = {"running": "⏳", "done": "✅", "error": "❌"}
+PHASE_PROGRESS = {1: 0.1, 2: 0.2, 3: 0.4, 4: 0.6, 5: 0.8, 6: 0.9}
 # Throttle UI updates so the log doesn't flicker or overwrite (max ~6/sec)
 LOG_UPDATE_INTERVAL = 0.18
 
@@ -24,15 +25,10 @@ async def run_analysis(file_obj, sql_conn, sheet_name, progress=gr.Progress()):
         yield "⚠️ Please provide a file or a SQL connection string.", "", None
         return
 
-    source = sql_conn if sql_conn else file_obj.name
-
-    # Run mission as a background task (CPU-bound work runs in threads inside missions)
-    if sql_conn:
-        mission_task = asyncio.create_task(execute_sql_mission(source, bridge=bridge))
-    elif sheet_name:
-        mission_task = asyncio.create_task(execute_analysis_mission(source, target_sheet=sheet_name, bridge=bridge))
-    else:
-        mission_task = asyncio.create_task(execute_multi_sheet_mission(source, bridge=bridge))
+    source = sql_conn or getattr(file_obj, "name", file_obj)
+    mission_task = asyncio.create_task(
+        run_analysis_pipeline(source, target_sheet=sheet_name, is_sql=bool(sql_conn), bridge=bridge)
+    )
 
     status_lines = ["🚀 Mission Started..."]
     last_progress_value = 0.0
@@ -40,14 +36,11 @@ async def run_analysis(file_obj, sql_conn, sheet_name, progress=gr.Progress()):
     last_yield_time = 0.0
     pending_update = False
 
-    print(f"\n[TERMINAL LOG] Mission started for {source}")
-    sys.stdout.flush()
-
     while not mission_task.done():
         try:
             update = await asyncio.wait_for(queue.get(), timeout=0.12)
             if isinstance(update, PhaseUpdate):
-                icon = "⏳" if update.status == "running" else "✅"
+                icon = PHASE_ICONS[update.status]
                 new_line = f"{icon} [{update.label}] {update.detail}"
                 status_lines.append(new_line)
                 print(f"[UI UPDATE] {new_line}")
@@ -55,7 +48,7 @@ async def run_analysis(file_obj, sql_conn, sheet_name, progress=gr.Progress()):
 
                 pval = PHASE_PROGRESS.get(update.phase, 0.5)
                 pdesc = f"Phase {update.phase}: {update.label}"
-                if pval != last_progress_value or pdesc != last_progress_desc:
+                if update.status != "error" and (pval != last_progress_value or pdesc != last_progress_desc):
                     progress(pval, desc=pdesc)
                     last_progress_value, last_progress_desc = pval, pdesc
                 pending_update = True
@@ -74,7 +67,7 @@ async def run_analysis(file_obj, sql_conn, sheet_name, progress=gr.Progress()):
         try:
             update = queue.get_nowait()
             if isinstance(update, PhaseUpdate):
-                icon = "⏳" if update.status == "running" else "✅"
+                icon = PHASE_ICONS[update.status]
                 status_lines.append(f"{icon} [{update.label}] {update.detail}")
         except asyncio.QueueEmpty:
             break
@@ -82,21 +75,14 @@ async def run_analysis(file_obj, sql_conn, sheet_name, progress=gr.Progress()):
     try:
         result = await mission_task
         status_log = "\n".join(status_lines)
-        if result:
-            narrative = result.get("narrative", "")
-            pptx_path = result.get("pptx_path")
-            status_log += "\n\n🏁 Mission accomplished successfully."
-            print("[TERMINAL LOG] Mission accomplished successfully.")
-            sys.stdout.flush()
-            yield status_log, narrative, pptx_path
-        else:
-            status_log += "\n\n❌ Mission failed."
-            yield status_log, "No results.", None
-    except Exception as e:
-        status_log = "\n".join(status_lines) + f"\n\n❌ Critical Error: {str(e)}"
-        print(f"[ERROR] {str(e)}")
-        sys.stdout.flush()
-        yield status_log, "Error.", None
+        summary = completion_summary(result)
+        if mission_exit_code(result) == 0:
+            progress(1.0, desc="Mission complete")
+        print(summary)
+        yield f"{status_log}\n\n{summary}", result["narrative"], result["pptx_path"]
+    except Exception:
+        yield "\n".join(status_lines) + "\n\nMission execution failed.", "", None
+
 
 # --- UI Layout ---
 with gr.Blocks(title="Agentic Data Analyst", theme="soft") as demo:
@@ -129,8 +115,10 @@ with gr.Blocks(title="Agentic Data Analyst", theme="soft") as demo:
         fn=run_analysis,
         inputs=[file_input, sql_input, sheet_input],
         outputs=[status_output, report_output, file_output],
-        show_progress="hidden",
+        show_progress="full",
+        show_progress_on=file_output,
     )
 
 if __name__ == "__main__":
+    logfire.configure()
     demo.launch()

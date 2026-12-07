@@ -283,47 +283,9 @@ class TestBuildCdoMultisheetPrompt:
 # ---------------------------------------------------------------------------
 
 class TestBuildFormatterPrompt:
-    def test_report_json_included(self):
-        result = build_formatter_prompt(
-            report_json='{"hypothesis_validation": "CONFIRMED"}',
-            deck_title="Q3 Sales Analysis",
-            critic_score=0.85,
-            analysis_mode="separate",
-        )
-        assert "CONFIRMED" in result
-
-    def test_deck_title_included(self):
-        result = build_formatter_prompt(
-            report_json="{}",
-            deck_title="My Custom Deck",
-            critic_score=0.7,
-            analysis_mode="joined",
-        )
-        assert "My Custom Deck" in result
-
-    def test_critic_score_included(self):
-        result = build_formatter_prompt(
-            report_json="{}",
-            deck_title="Analysis",
-            critic_score=0.92,
-            analysis_mode="separate",
-        )
-        assert "0.92" in result
-
-    def test_analysis_mode_included(self):
-        result = build_formatter_prompt(
-            report_json="{}",
-            deck_title="Analysis",
-            critic_score=0.5,
-            analysis_mode="both",
-        )
-        assert "both" in result
-
-    def test_output_is_string(self):
-        result = build_formatter_prompt(
-            report_json="{}",
-            deck_title="T",
-            critic_score=0.0,
-            analysis_mode="separate",
-        )
-        assert isinstance(result, str)
+    @pytest.mark.parametrize("sections", [
+        ["title", "report"], ["title", "chart-1", "report"], ["title", "limitations"],
+        ["title", "aggregates", "chart-2", "chart-1"], [],
+    ])
+    def test_only_section_references_are_sent(self, sections):
+        assert json.loads(build_formatter_prompt(sections)) == {"sections": sections}

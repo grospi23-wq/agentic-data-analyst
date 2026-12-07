@@ -1,7 +1,12 @@
 from enum import Enum
 
-from pydantic import BaseModel, Field, model_validator
-from typing import List, Literal, Optional
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from typing import Annotated, List, Literal, Optional, TypedDict
+
+from lib.joins import JoinAudit, JoinInstruction, JoinRejection
+from lib.measurements import ScalarClaim
+from lib.population import Population
+from generated_modules.data_profiler import ProfilerReport
 
 
 class SpecialistType(str, Enum):
@@ -63,11 +68,11 @@ class CriticalFinding(BaseModel):
 
 class CriticReport(BaseModel):
     approved: bool
-    score: float
+    score: float = Field(ge=0, le=1, allow_inf_nan=False, strict=True)
     findings: List[CriticalFinding]
     # Track 2: insight value scoring
     insight_scores: List[InsightScore] = Field(default_factory=list)
-    overall_value_score: float = Field(default=0.0, description="Mean value_score across all scored insights.")
+    overall_value_score: float = Field(default=0.0, ge=0, le=1, allow_inf_nan=False, description="Mean value_score across all scored insights.")
     low_value_insights: List[str] = Field(default_factory=list, description="insight_ids with value_tier == 'low_value'.")
     structural_failures: List[str] = Field(default_factory=list, description="Descriptions of hard structural errors (math, ID misuse, hallucination).")
     required_rewrites: List[RevisionRewrite] = Field(default_factory=list, description="Structured revision instructions for retry attempts.")
@@ -76,6 +81,8 @@ class CriticReport(BaseModel):
     @model_validator(mode="after")
     def enforce_score_consistency(self) -> "CriticReport":
         has_block = any(f.severity == "block" for f in self.findings)
+        if has_block or self.structural_failures:
+            self.approved = False
         if has_block and self.score > 0.3:
             self.score = 0.0
         if not self.approved and self.score > 0.5:
@@ -87,23 +94,61 @@ class CriticReport(BaseModel):
 
 class ChartDataPoint(BaseModel):
     label: str = Field(..., description="The category or x-axis label (e.g., 'Bikes', '2023').")
-    value: float = Field(..., description="The numerical value for this point.")
+    value: float = Field(strict=True, allow_inf_nan=False, description="The numerical value for this point.")
+
+    @field_validator("value", mode="before")
+    @classmethod
+    def preserve_integer(cls, value):
+        if isinstance(value, int) and (value.bit_length() > 1023 or float(value) != value):
+            raise ValueError("The chart cannot preserve this integer.")
+        return value
 
 class ChartSpec(BaseModel):
-    """Specification for a deterministic, non-hallucinated chart."""
+    """Analyst-proposed chart. Only supported category/value pairs are checked."""
     chart_type: Literal["bar", "line", "pie"]
     title: str = Field(..., description="A short, descriptive title for the chart.")
     x_label: Optional[str] = Field(default=None, description="Label for the X axis (if applicable).")
     y_label: Optional[str] = Field(default=None, description="Label for the Y axis (if applicable).")
+    claim_refs: list[Annotated[int, Field(strict=True, ge=1)]] = Field(default_factory=list, max_length=7)
+    group_series: Literal["measure", "share", "cumulative"] = "measure"
     data_points: List[ChartDataPoint] = Field(
-        ..., 
+        default_factory=list,
         max_length=7, 
         description="Limit to max 7 data points for visual clarity on the slide."
     )
 
+class AggregateClaim(BaseModel):
+    """A whole-frame row count or column missing count, optionally expressed as a percent."""
+    model_config = ConfigDict(extra="forbid")
+    population: str = Field(default="analytical_rows", description="Use analytical_rows for source frames and joined_rows for audited join output.")
+    table: str
+    missing_column: str | None = None
+    unit: Literal["count", "percent"]
+    numerator: int = Field(ge=0, strict=True)
+    denominator: int = Field(ge=0, strict=True)
+    value: float = Field(allow_inf_nan=False)
+    evidence_id: str
+
+    @property
+    def label(self) -> str:
+        metric = "rows" if self.missing_column is None else f"missing {self.missing_column}"
+        if self.population == "joined_rows":
+            metric = "joined rows" if self.missing_column is None else f"missing {self.missing_column} among joined rows"
+        return f"{self.table}: {metric} ({self.unit})"
+
+
 class AnalystOutput(BaseModel):
+    claims: list[AggregateClaim | ScalarClaim] = Field(default_factory=list)
+    unsupported_claims: list[str] = Field(default_factory=list, description="Unresolved material claims or required checks.")
+
+    join_limitations: list[str] = Field(default_factory=list, description="Application-owned joined-row scope.")
+    numeric_limitations: list[str] = Field(default_factory=list, description="Application-owned numeric profiling scope.")
+    population_limitations: list[str] = Field(default_factory=list, description="Application-owned source population scope.")
+    material_limitations: list[str] = Field(
+        default_factory=list, description="Every material caveat needed to interpret the report. Use claim references for quantities."
+    )
     validation_notes: List[str] = Field(
-        ..., description="Auditable evidence and validation checks supporting the report."
+        ..., description="Analyst assertions about checks performed; these require independent support."
     )
     hypothesis_validation: str = Field(
         ..., description="Confirmation or rejection of the CDO's hypothesis."
@@ -124,14 +169,6 @@ class SheetAnalysisPlan(BaseModel):
     excluded_from_profiling: List[str]
     correlation_columns: List[str]
     primary_focus: str
-
-
-class JoinInstruction(BaseModel):
-    left_sheet: str
-    right_sheet: str
-    on_column: str
-    join_type: Literal["inner", "left", "outer"]
-    result_name: str
 
 
 class MultiSheetStrategy(BaseModel):
@@ -157,12 +194,48 @@ class SlideContent(BaseModel):
     )    
 
 
+class FormatterLayout(BaseModel):
+    """The formatter can order whole application-owned sections."""
+    model_config = ConfigDict(extra="forbid", strict=True)
+    section_order: list[str] = Field(min_length=1)
+
+
 class PresentationSpec(BaseModel):
     deck_title: str
     subtitle: str
-    hypothesis_verdict: Literal["CONFIRMED", "PARTIALLY CONFIRMED", "REJECTED"]
+    hypothesis_verdict: Literal["CONFIRMED", "PARTIALLY CONFIRMED", "REJECTED"] | None = None
     slides: List[SlideContent]
     critic_score: float
     analysis_mode: str
 
 
+MissionRoute = Literal["single-sheet", "multi-sheet", "sql", "undetermined"]
+
+
+class MissionResult(TypedDict):
+    """Shared return value for direct missions, the router, the CLI and the GUI."""
+
+    route: MissionRoute
+    backend: str | None
+    preflight: Literal["not_run", "passed", "failed"]
+    analysis_status: Literal["completed", "rejected", "incomplete"]
+    validation_status: Literal["not_checked", "failed", "scoped_checks_passed"]
+    critic_decision: Literal["approved", "rejected", "unavailable"]
+    critic_score: float | None
+    presentation_status: Literal["generated", "failed", "skipped"]
+    pptx_path: str | None
+    narrative: str
+    reason: str | None
+    strategy: MultiSheetStrategy | None
+    join_failure: JoinRejection | None
+    join_audits: dict[str, JoinAudit]
+    populations: dict[str, Population]
+    profile_results: dict[str, ProfilerReport]
+
+
+def mission_result(route: MissionRoute, source_error: str | None = None) -> MissionResult:
+    return MissionResult(
+        route=route, backend=None, preflight="failed" if source_error else "not_run", analysis_status="incomplete",
+        validation_status="not_checked", critic_decision="unavailable", critic_score=None, presentation_status="skipped",
+        pptx_path=None, narrative="", reason=source_error, strategy=None, profile_results={}, populations={}, join_audits={}, join_failure=None,
+    )

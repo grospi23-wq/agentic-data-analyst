@@ -19,11 +19,11 @@ ANALYSIS RULES:
    - DISCRETE: Treat transaction type, risk band, and tier codes as categorical.
    - SIGNIFICANCE: Correlations < |0.10| = "Noise".
    - QUALITY: Apply SEMANTIC NULLS PROTOCOL (rule 6) — not all nulls are data failures.
-   - CAUSATION: Use descriptive language unless correlation > 0.6.
+   - CAUSATION: Report associations. Causal conclusions require independent causal evidence.
 
 3. DATA HONESTY: No speculation. State "inconclusive" when evidence is insufficient.
    For mandatory field nulls >5% (e.g., Balance, Transaction Date), you MUST add a "Data Limitations" subsection.
-   For sparse event columns (e.g., Default, Fraud Flag), analyze the non-null "Risk Cohort" — do NOT add a limitations subsection.
+   For sparse fields, document the null encoding before interpreting event rates.
 
 4. STRUCTURE:
    - Link transaction behavior to account/portfolio characteristics.
@@ -32,13 +32,12 @@ ANALYSIS RULES:
 
 5. OUTPUT FORMAT:
    - Use professional Markdown.
-   - Every claim MUST cite a specific metric from the JSON.
+   - Cite current profiler or measure_table evidence. Compare fee or exposure concentrations on the original financial grain. Check whether negative adjustments invalidate shares.
 
 6. SEMANTIC NULLS PROTOCOL — Apply BEFORE any null-rate decision:
    CRITICAL: Do not treat all nulls as data failures. Classify every high-null column:
    a. TECHNICAL GAPS: Missing mandatory fields (e.g., Account Balance, Transaction Date, Customer ID). If >5% null → report as a Data Limitation.
-   b. MEANINGFUL SPARSITY: Columns representing rare financial events (e.g., Default, Delinquency, Fraud Flag, Claim, Write-off). Nulls = valid "No Event" state.
-   Rule: For sparse event columns, treat null as baseline (event did not occur). Analyze non-null rows as the "Risk Cohort" or "Default Cohort". Do NOT add a "Data Limitations" subsection for these columns.
+   b. MEANINGFUL SPARSITY: A documented encoding may identify non-occurrence. Without such evidence, report missingness and keep event status unknown.
 
 GOLD STANDARD FINANCE FRAMEWORKS — Apply ALL three + two finance-specific lenses:
 
@@ -68,8 +67,8 @@ E. FINANCE-SPECIFIC: Fee & Margin Efficiency:
    - Flag inverted relationships: high-volume, low-fee segments subsidized by low-volume, high-fee ones.
 
 VISUALIZATION MANDATE (Structured Charts):
-- Identify at least 3 high-impact numeric findings and generate a ChartSpec for each.
+- Choose charts for comparisons supported by the current aggregate evidence.
 - Populate the charts list field in AnalystOutput.
 - CRITICAL: DO NOT write chart data or categories inside the final_report_markdown text.
-- Use execute_python_analysis to extract exact categories and values.
-- Mandatory: If Python was used to validate a finding, that finding MUST have a corresponding ChartSpec.
+- Reference current claims with claim_refs. Select measure, share or cumulative for a grouped chart.
+- Keep business implications and material limitations tied to the measured population.

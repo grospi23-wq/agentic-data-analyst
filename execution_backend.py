@@ -5,9 +5,51 @@ import io
 import re
 import os
 import sys
+from threading import Lock, local
+
 import pandas as pd
 from typing import Protocol, Dict, Any
 from e2b_code_interpreter import AsyncSandbox
+from lib.exploration import bounded_result
+
+class _ThreadStream:
+    """Delegate writes from a local execution worker to its own capture stream."""
+    def __init__(self, original):
+        self.original = original
+        self.worker = local()
+        self.users = 0
+
+    def __getattr__(self, name):
+        return getattr(getattr(self.worker, "stream", self.original), name)
+
+
+_stream_lock = Lock()
+
+
+@contextlib.contextmanager
+def _capture_stream(name, stream):
+    # Installation is process-wide, redirection is per thread. A timed-out worker
+    # cannot hold another mission's output or lock while its Python code finishes.
+    with _stream_lock:
+        proxy = getattr(sys, name)
+        if not isinstance(proxy, _ThreadStream):
+            proxy = _ThreadStream(proxy)
+            setattr(sys, name, proxy)
+        previous = getattr(proxy.worker, "stream", None)
+        proxy.worker.stream = stream
+        proxy.users += 1
+    try:
+        yield
+    finally:
+        with _stream_lock:
+            if previous is None:
+                del proxy.worker.stream
+            else:
+                proxy.worker.stream = previous
+            proxy.users -= 1
+            if not proxy.users and getattr(sys, name) is proxy:
+                setattr(sys, name, proxy.original)
+
 
 class CodeExecutionBackend(Protocol):
     """Protocol defining the contract for any code execution engine."""
@@ -40,7 +82,7 @@ class LocalExecBackend:
             with warnings.catch_warnings():
                 warnings.simplefilter("always")
                 warnings.showwarning = _warn_handler
-                with contextlib.redirect_stdout(stdout_buf):
+                with _capture_stream("stdout", stdout_buf):
                     exec(runnable, namespace)  # noqa: S102
                     sys.stdout.flush() # Ensure real-time terminal sync
             return stdout_buf.getvalue()
@@ -51,6 +93,22 @@ class LocalExecBackend:
         )
 
         return _format_output(raw_output, nan_warnings)
+
+    async def explore(self, code: str, namespace: Dict[str, Any]) -> dict:
+        """Return only the final expression, serialized inside the existing local execution context."""
+        self._check_security(code)
+        tree = ast.parse(code)
+        last = tree.body.pop() if tree.body else None
+        if not isinstance(last, ast.Expr):
+            raise ValueError("Structured exploration requires a final expression.")
+        expression = ast.Expression(last.value)
+
+        def evaluate():
+            with open(os.devnull, "w") as sink, _capture_stream("stdout", sink), _capture_stream("stderr", sink):
+                exec(compile(tree, "<exploration>", "exec"), namespace)
+                value = eval(compile(expression, "<result>", "eval"), namespace)
+                return bounded_result(value)
+        return await asyncio.wait_for(asyncio.to_thread(evaluate), timeout=self.timeout_seconds)
 
     @staticmethod
     def _inject_auto_print(source: str) -> str:

@@ -5,14 +5,16 @@ Bulletproof Executive PPTX Renderer for Agentic Data Analyst.
 Final Version: Integrated Auto-Scaling and Overflow Protection.
 """
 
+from io import BytesIO
+
+from openpyxl import load_workbook
 from pptx import Presentation
 from pptx.util import Inches, Pt
 from pptx.dml.color import RGBColor
 from pptx.enum.text import PP_ALIGN, MSO_ANCHOR
 from pptx.chart.data import CategoryChartData
 from pptx.enum.chart import XL_CHART_TYPE, XL_LEGEND_POSITION
-from pptx.enum.shapes import MSO_SHAPE
-import logfire
+from pptx.enum.shapes import MSO_SHAPE, MSO_SHAPE_TYPE
 from pathlib import Path
 from typing import Optional
 
@@ -28,6 +30,12 @@ COLORS = {
     "GREEN": RGBColor(0x10, 0xB9, 0x81),      
     "RED": RGBColor(0xF4, 0x3F, 0x5E),        
     "GRAY": RGBColor(0x4B, 0x55, 0x63)        
+}
+
+CHART_TYPES = {
+    "bar": XL_CHART_TYPE.COLUMN_CLUSTERED,
+    "line": XL_CHART_TYPE.LINE,
+    "pie": XL_CHART_TYPE.PIE
 }
 
 W = Inches(13.33)
@@ -79,38 +87,26 @@ def _add_accent_header(slide, title_text: str, color: Optional[RGBColor] = None)
 
 def _add_native_chart(slide, chart_spec, x, y, cx, cy):
     """Injects a native, editable PowerPoint chart customized for the dark theme."""
-    try:
-        chart_data = CategoryChartData()
-        points = [dp for dp in chart_spec.data_points[:7] if dp.value is not None]
-        if not points:
-            logfire.warn("Chart skipped — no valid data points for '{t}'", t=chart_spec.title)
-            return None
-        chart_data.categories = [dp.label for dp in points]
-        chart_data.add_series(chart_spec.title, [dp.value for dp in points])
+    chart_data = CategoryChartData()
+    points = [dp for dp in chart_spec.data_points[:7] if dp.value is not None]
+    if not points:
+        raise ValueError("A chart needs at least one data point.")
+    chart_data.categories = [dp.label for dp in points]
+    chart_data.add_series(chart_spec.title, [dp.value for dp in points])
 
-        chart_type_map = {
-            "bar": XL_CHART_TYPE.COLUMN_CLUSTERED,
-            "line": XL_CHART_TYPE.LINE,
-            "pie": XL_CHART_TYPE.PIE
-        }
-        xl_chart_type = chart_type_map.get(chart_spec.chart_type, XL_CHART_TYPE.COLUMN_CLUSTERED)
+    graphic_frame = slide.shapes.add_chart(
+        CHART_TYPES[chart_spec.chart_type], x, y, cx, cy, chart_data
+    )
+    chart = graphic_frame.chart
 
-        graphic_frame = slide.shapes.add_chart(
-            xl_chart_type, x, y, cx, cy, chart_data
-        )
-        chart = graphic_frame.chart
+    # Dark theme styling for the chart text
+    chart.font.color.rgb = COLORS["TEXT_MAIN"]
+    if chart.has_legend:
+        chart.legend.position = XL_LEGEND_POSITION.BOTTOM
+        chart.legend.include_in_layout = False
+        chart.legend.font.color.rgb = COLORS["TEXT_MAIN"]
 
-        # Dark theme styling for the chart text
-        chart.font.color.rgb = COLORS["TEXT_MAIN"]
-        if chart.has_legend:
-            chart.legend.position = XL_LEGEND_POSITION.BOTTOM
-            chart.legend.include_in_layout = False
-            chart.legend.font.color.rgb = COLORS["TEXT_MAIN"]
-
-        return chart
-    except Exception as e:
-        logfire.error("Chart injection failed for '{t}': {err}", t=chart_spec.title, err=str(e))
-        return None
+    return chart
 
 def _populate_title_slide(slide, spec: PresentationSpec):
     
@@ -225,38 +221,87 @@ def render_pptx(spec: PresentationSpec, output_path: str) -> Path:
 
     for i, slide_spec in enumerate(spec.slides):
         page_idx = i + 1
-        try:
-            slide = prs.slides.add_slide(prs.slide_layouts[6])
+        slide = prs.slides.add_slide(prs.slide_layouts[6])
 
-            if slide_spec.slide_type == "title":
-                _populate_title_slide(slide, spec)
-            elif slide_spec.slide_type == "action_plan":
-                _render_action_plan(slide, slide_spec, page_idx)
-            else:
-                # For Findings, Hypothesis, Limitations, etc.
-                header_color = None
-                if slide_spec.slide_type == "hypothesis":
-                    v = spec.hypothesis_verdict.upper()
-                    if "REJECTED" in v: header_color = COLORS["RED"]
-                    elif "CONFIRMED" in v: header_color = COLORS["GREEN"]
+        if slide_spec.slide_type == "title":
+            _populate_title_slide(slide, spec)
+        elif slide_spec.slide_type == "action_plan":
+            _render_action_plan(slide, slide_spec, page_idx)
+        else:
+            # For Findings, Hypothesis, Limitations, etc.
+            header_color = None
+            if slide_spec.slide_type == "hypothesis" and spec.hypothesis_verdict:
+                v = spec.hypothesis_verdict.upper()
+                if "REJECTED" in v: header_color = COLORS["RED"]
+                elif "CONFIRMED" in v: header_color = COLORS["GREEN"]
 
-                _set_dark_bg(slide)
-                _add_accent_header(slide, slide_spec.title, color=header_color)
-                _render_finding_slide(slide, slide_spec, page_idx)
+            _set_dark_bg(slide)
+            _add_accent_header(slide, slide_spec.title, color=header_color)
+            _render_finding_slide(slide, slide_spec, page_idx)
 
-            # Handle speaker notes
-            if slide_spec.speaker_notes:
-                try:
-                    notes_slide = prs.slides[-1].notes_slide
-                    if notes_slide and notes_slide.notes_text_frame:
-                        notes_slide.notes_text_frame.text = slide_spec.speaker_notes
-                except Exception as e:
-                    logfire.warn("Speaker notes failed for slide {n}: {err}", n=page_idx, err=str(e))
-
-        except Exception as e:
-            logfire.error("Slide {n} render failed ({t}): {err}", n=page_idx, t=slide_spec.slide_type, err=str(e))
-            print(f"⚠️  Slide {page_idx} ({slide_spec.slide_type}) skipped due to render error: {e}")
+        if slide_spec.speaker_notes:
+            slide.notes_slide.notes_text_frame.text = slide_spec.speaker_notes
 
     final_path = Path(output_path)
     prs.save(str(final_path))
     return final_path
+
+
+def validate_rendered_pptx(path: Path, spec: PresentationSpec) -> None:
+    """Read back the staged file and compare its publication layouts with the reviewed content."""
+    deck = Presentation(str(path))
+    if len(deck.slides) != len(spec.slides):
+        raise ValueError("Rendered slide count differs from the approved layout.")
+    allowed_shapes = {MSO_SHAPE_TYPE.AUTO_SHAPE, MSO_SHAPE_TYPE.TEXT_BOX, MSO_SHAPE_TYPE.CHART}
+    for page, (slide, source) in enumerate(zip(deck.slides, spec.slides), 1):
+        if source.slide_type == "title":
+            expected = [spec.deck_title.upper(), f"{spec.subtitle} | EXECUTIVE SUMMARY"]
+        elif source.slide_type in {"finding", "hypothesis", "conclusion", "limitation"}:
+            expected = [source.title, "STRATEGIC ANALYSIS | CONFIDENTIAL", f"PAGE {page}"]
+            if source.metric_callout:
+                expected.append(source.metric_callout)
+            expected.extend(f"•  {line}" for line in source.body_bullets)
+        else:
+            raise ValueError("Unknown publication layout.")
+        if any(shape.shape_type not in allowed_shapes for shape in slide.shapes):
+            raise ValueError("Unexpected content in the rendered slide.")
+        actual = [p.text for shape in slide.shapes if shape.has_text_frame
+                  for p in shape.text_frame.paragraphs if p.text]
+        # Embedded newlines in a bullet are PowerPoint soft line breaks.
+        if actual != [line.replace("\n", "\v") for line in expected]:
+            raise ValueError("Rendered text differs from the reviewed content.")
+        notes = slide.notes_slide.notes_text_frame.text if slide.has_notes_slide else ""
+        if notes != source.speaker_notes:
+            raise ValueError("Rendered speaker notes differ from the reviewed content.")
+        charts = [shape.chart for shape in slide.shapes if shape.has_chart]
+        if len(charts) != int(source.chart is not None):
+            raise ValueError("Rendered chart count differs from the approved layout.")
+        if source.chart:
+            chart, = charts
+            points = source.chart.data_points
+            if (chart.chart_type != CHART_TYPES[source.chart.chart_type] or chart.has_title
+                    or chart._chartSpace.xpath(".//c:title | .//c:dLbl | .//c:txPr//a:t")
+                    or len(chart.plots) != 1 or len(chart.series) != 1
+                    or chart.series[0].name != source.chart.title
+                    or [c.label for c in chart.plots[0].categories] != [p.label for p in points]
+                    or list(chart.series[0].values) != [p.value for p in points]):
+                raise ValueError("Rendered chart differs from the checked aggregate chart.")
+            # PowerPoint also stores an editable workbook alongside the chart cache.
+            part = chart.part.chart_workbook.xlsx_part
+            if part is None:
+                raise ValueError("Rendered chart data workbook is missing.")
+            book = load_workbook(BytesIO(part.blob), read_only=True)
+            try:
+                last = len(points) + 1
+                refs = [node.text for node in chart._chartSpace.xpath(".//c:f")]
+                if book.sheetnames != ["Sheet1"] or len(book.worksheets) != 1 or refs != [
+                    "Sheet1!$B$1", f"Sheet1!$A$2:$A${last}", f"Sheet1!$B$2:$B${last}"
+                ]:
+                    raise ValueError("Native chart workbook references differ from the checked ranges.")
+                rows = [(None, source.chart.title), *((point.label, point.value) for point in points)]
+                cells = list(book.worksheets[0].rows)
+                if (any(cell.data_type in {"b", "f", "e"} for row in cells for cell in row)
+                        or [tuple(cell.value for cell in row) for row in cells] != rows):
+                    raise ValueError("Embedded chart data differs from the checked aggregates.")
+            finally:
+                book.close()
