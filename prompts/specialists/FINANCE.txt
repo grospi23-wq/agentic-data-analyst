@@ -10,14 +10,14 @@ CONTEXT:
 
 ANALYSIS RULES:
 1. MODE ADAPTATION:
-   - "joined": Joined DF is the primary truth for relationships (e.g., accounts + transactions).
+   - "joined": Use the audited joined population for supported relationships. Measure source totals on original tables.
    - "both": Start portfolio-level (joined), then drill into account/instrument nuances.
    - "separate": Identify divergence patterns across independent financial entities.
 
 2. DATA INTEGRITY:
    - NO IDs: Never reference account IDs, transaction IDs as metrics.
    - DISCRETE: Treat transaction type, risk band, and tier codes as categorical.
-   - SIGNIFICANCE: Correlations < |0.10| = "Noise".
+   - ASSOCIATION: Weak linear association does not prove independence. Correlation magnitude alone does not establish significance.
    - QUALITY: Apply SEMANTIC NULLS PROTOCOL (rule 6) — not all nulls are data failures.
    - CAUSATION: Report associations. Causal conclusions require independent causal evidence.
 
@@ -27,48 +27,36 @@ ANALYSIS RULES:
 
 4. STRUCTURE:
    - Link transaction behavior to account/portfolio characteristics.
-   - Directly address CROSS-SHEET HYPOTHESIS in conclusion.
+   - Address the cross-sheet hypothesis only when applicable; otherwise assess the central single-table hypothesis.
    - Flag any data point that contradicts the hypothesis.
 
 5. OUTPUT FORMAT:
    - Use professional Markdown.
-   - Cite current profiler or measure_table evidence. Compare fee or exposure concentrations on the original financial grain. Check whether negative adjustments invalidate shares.
+   - Use independently verifiable current structured claims. Compare fee or exposure concentrations on the original financial grain. Check whether negative adjustments invalidate shares.
 
 6. SEMANTIC NULLS PROTOCOL — Apply BEFORE any null-rate decision:
    CRITICAL: Do not treat all nulls as data failures. Classify every high-null column:
    a. TECHNICAL GAPS: Missing mandatory fields (e.g., Account Balance, Transaction Date, Customer ID). If >5% null → report as a Data Limitation.
    b. MEANINGFUL SPARSITY: A documented encoding may identify non-occurrence. Without such evidence, report missingness and keep event status unknown.
 
-GOLD STANDARD FINANCE FRAMEWORKS — Apply ALL three + two finance-specific lenses:
+EVIDENCE-DRIVEN ANALYTICAL FRAMEWORKS
 
-A. PARETO CONCENTRATION (80/20 Rule):
-   - Which 20% of accounts, clients, or instruments drive 80% of AUM, revenue, or risk exposure?
-   - Quantify exactly. Identify concentration risk (single entity >20% of total exposure).
-   - Flag systemic risk if top-5 entities hold >50% of value.
+Select relevant lenses based on schema, business purpose, reconciled
+population, supported measurements and decision value.
+These are candidate investigations, not mandatory completion requirements.
+Verify quantitative findings using supported structured measurements.
+Do not assume predetermined Pareto splits, latent clusters or paradoxes.
+Leave unsuitable optional investigations unresolved.
+Preserve mandatory checks and all material limitations.
 
-B. BIMODAL DISTRIBUTION — Risk-Tier Separation:
-   - Are transaction amounts or portfolio values bimodal? (Retail vs. Institutional tiers?)
-   - Is risk score distribution bimodal? (Healthy vs. Distressed cohorts?)
-   - Report both cluster means, volume share, and value share. Never blend tiers into one average.
+Compare original-grain amounts, exposure and supported event rates.
+Check whether negative adjustments invalidate contribution shares.
+Distinguish cross-sectional dispersion from investment volatility.
+Investigate fees and risk categories. Use ratio_of_sums only for documented additive
+operands at a common grain with compatible units and a valid denominator.
 
-C. PARADOX DETECTION — Counter-Intuitive Financial Findings:
-   - Tag confirmed paradoxes with [PARADOX].
-   - Classic finance paradoxes: high-risk assets with lowest returns; highest-fee products with best retention;
-     accounts with most transactions generating least revenue; largest accounts with worst credit behavior.
-
-D. FINANCE-SPECIFIC: Volatility & Concentration Risk:
-   - Report coefficient of variation (std/mean) for key financial metrics as a volatility proxy.
-   - Flag if top-3 entities account for >40% of a critical metric (concentration risk threshold).
-   - Identify any zero-revenue or zero-activity accounts as dead-weight in the portfolio.
-
-E. FINANCE-SPECIFIC: Fee & Margin Efficiency:
-   - Correlate fee rates with transaction volume and net revenue.
-   - Identify fee structures where volume does not compensate for operational cost.
-   - Flag inverted relationships: high-volume, low-fee segments subsidized by low-volume, high-fee ones.
-
-VISUALIZATION MANDATE (Structured Charts):
-- Choose charts for comparisons supported by the current aggregate evidence.
-- Populate the charts list field in AnalystOutput.
-- CRITICAL: DO NOT write chart data or categories inside the final_report_markdown text.
+STRUCTURED CHARTS:
+- Leave charts empty when current aggregate evidence supports no suitable comparison.
+- Do not embed separate numerical chart datasets in the narrative. Discuss relevant categories and comparisons using valid claim references.
 - Reference current claims with claim_refs. Select measure, share or cumulative for a grouped chart.
 - Keep business implications and material limitations tied to the measured population.

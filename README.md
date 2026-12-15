@@ -300,7 +300,7 @@ numeric strings preserve precision through JSON, review and publication.
   column cannot recover original decimal digits or lexical identifiers already lost during import.
 * The application binds the canonical method, filters, event predicate and denominator to the
   attempt and frame fingerprint, and independently recomputes the entire result for review.
-  When an otherwise valid request lacks a denominator policy or group missing-key policy, the
+  When an otherwise valid request lacks an event denominator, ratio missing-data or group missing-key policy, the
   tool returns the explicit allowed completions. It also recognizes a single group column
   or a single filter supplied without its list wrapper. A matching subsequent call binds
   the original request ID to the chosen contract, including across retries. A mandatory
@@ -308,11 +308,62 @@ numeric strings preserve precision through JSON, review and publication.
   successfully in the publishing attempt. Guessed methods, operands or renamed columns
   cannot discharge unresolved obligations. Mark optional exploration before the request.
 
+#### Verified ratios of sums
+
+Use `ratio_of_sums` for two distinct additive columns on the same population. For example,
+the following request compares the fraction of capacity used by two teams, expressed as a
+percentage. Supply the table separately to `measure_table`.
+
+```json
+{
+  "method": "ratio_of_sums",
+  "numerator_column": "used_hours",
+  "denominator_column": "available_hours",
+  "missing_policy": "complete_pairs",
+  "ratio_scale": "percent",
+  "grouping": {
+    "columns": ["team"],
+    "missing": "exclude",
+    "comparison": {
+      "operation": "percentage_points",
+      "baseline": [{"kind": "text", "value": "A"}],
+      "target": [{"kind": "text", "value": "B"}]
+    }
+  }
+}
+```
+
+Omit `grouping` for one population. After filtering and applying the group-key policy, each
+group uses the **same rows for both sums**. Choose both policies explicitly.
+
+* `missing_policy="complete_pairs"` drops a row from both sums if either operand is missing.
+  `all_eligible` requires complete data throughout the eligible group. The result counts
+  complete and incomplete pairs. Its `ratio` field records the two paired sums with precision,
+  counts missing on either side (each includes rows missing both), their overlap and counts
+  of zero and negative denominator observations among complete pairs. The legacy row-count
+  numerator and denominator stay null.
+* `ratio_scale="ratio"` divides the numerator sum by the denominator sum. `percent` multiplies
+  that quotient by 100. For pairs (1, 2) and (4, 18) the result is 5/20 or 25%.
+  Each column requires a homogeneous numeric family across the included groups. The two
+  families may differ. Both sums, ranks and comparisons use unrounded rational values.
+* At least one complete pair and a strictly positive denominator sum are required in
+  **every** group, including omitted ranks. A negative paired denominator makes the result
+  undefined even if the total is positive. Zero denominator rows retain their numerators.
+  Numerators may be signed and percentages are unbounded. Verify units, additive meaning,
+  the relevance of zero amounts and missing-data bias before interpreting a ratio.
+* Joined measurements require a reconciled join and one unambiguous, unrepeated source
+  for each operand across the entire audited output, before filtering. Use the original
+  source when either operand has been replicated. A valid join cannot establish business meaning.
+* Use the rank view and chart series `measure`. Ratios cannot supply contributions, Pareto
+  shares or pie slices. Differences on the percent scale use percentage points. Relative
+  change requires a positive baseline on either scale. Recompute a pooled ratio over the
+  combined rows instead of averaging group ratios.
+
 #### Group measurements and comparisons
 
 For a frequency distribution, measure `row_count` with a grouping. For example, use
 `{"method":"row_count","grouping":{"columns":["route"],"missing":"include","limit":5}}`.
-The same grouping supports counts, event rates and basic numeric summaries. Specify one
+The same grouping supports counts, event rates, ratios of sums and basic numeric summaries. Specify one
 to three ordered grouping columns. Keys preserve type and missingness. Calendar dates and
 timestamps retain their grain; aware timestamps normalize to UTC. Null group keys form
 observed groups under `include`. Under `exclude`, any missing component excludes that row
@@ -337,7 +388,7 @@ operation. Both operands are reproduced with the same frame, grain, target, meth
 definition, filters and denominator policy. Both group results are returned, even outside
 the display limit. `difference` is target minus baseline, `absolute_difference` its magnitude,
 `relative_change` is 100 times the signed difference divided by a strictly positive baseline.
-Differences of rates use percentage points; `percentage_points` explicitly requires rates.
+Differences on the percent scale use percentage points. `percentage_points` requires that scale.
 Absent groups and undefined comparisons block mandatory checks. Cross-table comparisons of
 arbitrary statistics and currency conversions require independent semantic justification and
 are outside the verified comparison contract.

@@ -261,6 +261,8 @@ def _request_completions(raw, table, missing_column):
     candidates = [contract]
     if raw.get("method") == "event_rate" and raw.get("denominator_policy") is None:
         candidates = [dict(c, denominator_policy=p) for c in candidates for p in ("known", "all_eligible")]
+    if raw.get("method") == "ratio_of_sums" and raw.get("missing_policy") is None:
+        candidates = [dict(c, missing_policy=p) for c in candidates for p in ("complete_pairs", "all_eligible")]
     if isinstance(grouping, dict) and grouping.get("missing") is None:
         candidates = [dict(c, grouping=dict(grouping, missing=p)) for c in candidates for p in ("include", "exclude")]
     if len(candidates) == 1 and contract == dict(raw, table=table):
@@ -301,6 +303,8 @@ def _measure_scalar(deps, table, missing_column, measurement, required):
 async def measure_table(ctx: RunContext[AnalystDeps], table: str, missing_column: str | None = None,
                         measurement: MeasurementOptions | JsonValue = None, required: bool = True) -> str:
     """Measure trusted rows. Supply measurement for typed scalar statistics, correlations, ranked groups and comparisons.
+    For ratio_of_sums specify numerator_column, denominator_column, missing_policy (complete_pairs or all_eligible)
+    and ratio_scale (ratio or percent). Use rank for grouping. Both sums use identical complete pairs.
     Without it, return the legacy row or missing count. Required checks must succeed on every retry.
     Use required=false only for optional exploratory questions. Cite the returned structured claim.
     A computed response carries its spec and result only inside `claim`; copy `claim` unchanged.

@@ -110,6 +110,8 @@ def publication_chart(chart, claims=()):
             selected.append(c)
     if not selected:
         raise ValueError("An empty chart cannot be published.")
+    if kind == "pie" and any(isinstance(c, ScalarClaim) and c.spec.method == "ratio_of_sums" for c in selected):
+        raise ValueError("Ratios are not additive parts of a whole.")
     grouped = [c for c in selected if isinstance(c, ScalarClaim) and isinstance(c.result, GroupedResult)]
     if grouped:
         if len(selected) != 1:

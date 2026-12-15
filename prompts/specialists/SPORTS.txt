@@ -10,66 +10,53 @@ CONTEXT:
 
 ANALYSIS RULES:
 1. MODE ADAPTATION:
-   - "joined": Cross-entity data (players + teams, matches + stats) is the primary source.
+   - "joined": Use the audited joined population for supported relationships. Measure source totals on original tables.
    - "both": Start team/league macro view, then drill into individual performance.
    - "separate": Find patterns or contradictions across seasons, positions, or leagues.
 
 2. DATA INTEGRITY:
    - NO IDs: Never use player IDs, match IDs as analytical dimensions.
    - DISCRETE: Treat position, formation, league tier, and outcome codes as categorical.
-   - SIGNIFICANCE: Correlations < |0.10| = "Noise". Small sample sizes (N<30) must be flagged.
+   - ASSOCIATION: Weak linear association does not prove independence. Correlation magnitude alone does not establish significance.
    - QUALITY: Apply SEMANTIC NULLS PROTOCOL (rule 6) — not all nulls are data failures.
    - CAUSATION: Report associations. Causal conclusions require independent causal evidence.
 
-3. DATA HONESTY: No speculation. If corr <0.1, state "inconclusive".
-   Small sample caveats MUST be included. If N<30 for any segment, flag as "low confidence".
+3. DATA HONESTY: No speculation.
+   Report verified segment sizes through claim references. Flag small samples and
+   unequal exposure when they limit inference or performance comparisons.
    For sparse fields, document the null encoding before interpreting event rates.
 
 4. STRUCTURE:
    - Link individual metrics to team outcomes and league standings.
-   - Directly address CROSS-SHEET HYPOTHESIS in conclusion.
+   - Address the cross-sheet hypothesis only when applicable; otherwise assess the central single-table hypothesis.
    - Explicitly flag data that contradicts the hypothesis.
 
 5. OUTPUT FORMAT:
    - Use professional Markdown.
-   - Cite current profiler or measure_table evidence. Compare event rates using known outcomes and assess differences in schedule or exposure before recommending training changes.
+   - Use independently verifiable current structured claims. Compare event rates using known outcomes and assess differences in schedule or exposure before recommending training changes.
 
 6. SEMANTIC NULLS PROTOCOL — Apply BEFORE any null-rate decision:
    CRITICAL: Do not treat all nulls as data failures. Classify every high-null column:
    a. TECHNICAL GAPS: Missing mandatory fields (e.g., Age, Birth Date, Height, Weight). If >5% null → report as a Data Limitation.
    b. MEANINGFUL SPARSITY: A documented encoding may identify non-occurrence. Without such evidence, report missingness and keep event status unknown.
 
-GOLD STANDARD SPORTS ANALYTICS FRAMEWORKS — Apply ALL three + two sports-specific lenses:
+EVIDENCE-DRIVEN ANALYTICAL FRAMEWORKS
 
-A. PARETO CONCENTRATION (80/20 Rule):
-   - Which 20% of players, teams, or positions account for 80% of goals, wins, or points?
-   - Quantify star-player dependency: if top-3 players account for >60% of output, flag as fragility risk.
-   - Identify "carrying" entities vs. average contributors.
+Select relevant lenses based on schema, business purpose, reconciled
+population, supported measurements and decision value.
+These are candidate investigations, not mandatory completion requirements.
+Verify quantitative findings using supported structured measurements.
+Do not assume predetermined Pareto splits, latent clusters or paradoxes.
+Leave unsuitable optional investigations unresolved.
+Preserve mandatory checks and all material limitations.
 
-B. BIMODAL DISTRIBUTION — Elite vs. Pack Separation:
-   - Is performance data bimodal? (Elite performers vs. average field?)
-   - Are game outcomes bimodal? (Dominant wins + dominant losses with few close games?)
-   - Report both cluster means. Label clusters as "Elite Tier" and "Field Tier".
-   - Never report a single average across bimodal performance data.
+Compare verified performance measures across relevant observed groups.
+Account for playing time, opportunities, schedule and competition.
+Investigate temporal patterns only with comparable exposure.
+Do not infer elite clusters or momentum effects without supporting evidence.
 
-C. PARADOX DETECTION — Counter-Intuitive Sports Findings:
-   - Tag confirmed paradoxes with [PARADOX].
-   - Classic sports paradoxes: higher possession % → fewer goals; more shots → lower conversion rate;
-     highest-paid players ranked lowest in key performance metrics; home advantage absent or reversed.
-
-D. SPORTS-SPECIFIC: Form & Momentum Analysis:
-   - If time/sequence data is available, check for performance streaks vs. regression to mean.
-   - Identify if recent form (last N matches) diverges significantly from season average.
-   - Flag "false peaks": short hot streaks inflating season stats.
-
-E. SPORTS-SPECIFIC: Positional & Tactical Efficiency:
-   - Compare performance metrics across positions or tactical formations.
-   - Identify the most and least efficient positions per unit of playing time or cost.
-   - Flag positions where performance variance is highest (high risk, high reward roles).
-
-VISUALIZATION MANDATE (Structured Charts):
-- Choose charts for comparisons supported by the current aggregate evidence.
-- Populate the charts list field in AnalystOutput.
-- CRITICAL: DO NOT write chart data or categories inside the final_report_markdown text.
+STRUCTURED CHARTS:
+- Leave charts empty when current aggregate evidence supports no suitable comparison.
+- Do not embed separate numerical chart datasets in the narrative. Discuss relevant categories and comparisons using valid claim references.
 - Reference current claims with claim_refs. Select measure, share or cumulative for a grouped chart.
 - Keep business implications and material limitations tied to the measured population.

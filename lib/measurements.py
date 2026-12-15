@@ -20,7 +20,7 @@ from lib.descriptive_statistics import pearson, univariate
 
 NumberText = Annotated[str, Field(min_length=1, max_length=1100, pattern=r"^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$")]
 Method = Literal["row_count", "missing_count", "nonmissing_count", "missing_percent", "filtered_count",
-                 "event_count", "event_rate", "sum", "mean", "median", "min", "max",
+                 "event_count", "event_rate", "ratio_of_sums", "sum", "mean", "median", "min", "max",
                  "variance_population", "variance_sample", "std_population", "std_sample", "q1", "q3",
                  "iqr", "outlier_count", "outlier_rate", "pearson"]
 NUMERIC = {"sum", "mean", "median", "min", "max"}
@@ -174,6 +174,10 @@ class MeasurementOptions(Frozen):
 
     second_column: str | None = None
     grouping: Grouping | None = None
+    numerator_column: str | None = Field(default=None, min_length=1, exclude_if=lambda v: v is None)
+    denominator_column: str | None = Field(default=None, min_length=1, exclude_if=lambda v: v is None)
+    missing_policy: Literal["complete_pairs", "all_eligible"] | None = Field(default=None, exclude_if=lambda v: v is None)
+    ratio_scale: Literal["ratio", "percent"] | None = Field(default=None, exclude_if=lambda v: v is None)
 
     @field_validator("filters")
     @classmethod
@@ -193,6 +197,14 @@ class MeasurementOptions(Frozen):
             raise ValueError("A filtered count requires a population predicate.")
         if (self.method == "pearson") != (self.second_column is not None):
             raise ValueError("Pearson correlation requires a second column.")
+        operands = (self.numerator_column, self.denominator_column)
+        if self.method == "ratio_of_sums":
+            if any(not c or not c.strip() for c in operands) or self.numerator_column == self.denominator_column:
+                raise ValueError("A ratio of sums requires two distinct named columns.")
+            if self.missing_policy is None or self.ratio_scale is None:
+                raise ValueError("A ratio of sums requires a missing policy and scale.")
+        elif any(v is not None for v in (*operands, self.missing_policy, self.ratio_scale)):
+            raise ValueError("Ratio fields apply only to a ratio of sums.")
         if self.grouping:
             if self.method in STATS:
                 raise ValueError("Request statistical summaries for a single filtered population.")
@@ -201,10 +213,9 @@ class MeasurementOptions(Frozen):
             }:
                 raise ValueError("Shares require a nonnegative additive measure.")
             comparison = self.grouping.comparison
-            if comparison and comparison.operation == "percentage_points" and self.method not in {
-                "event_rate", "missing_percent", "outlier_rate"
-            }:
-                raise ValueError("Percentage points require rates.")
+            percent = self.method in {"event_rate", "missing_percent", "outlier_rate"} or self.ratio_scale == "percent"
+            if comparison and comparison.operation == "percentage_points" and not percent:
+                raise ValueError("Percentage points require a percentage measure.")
         return self
 
 
@@ -216,6 +227,9 @@ class MeasurementSpec(MeasurementOptions):
         label = f"{self.table} [{grain}]: {self.method.replace('_', ' ')}"
         if self.column is not None:
             label += f"({self.column}, {self.second_column})" if self.second_column is not None else f"({self.column})"
+        if self.method == "ratio_of_sums":
+            coverage = "complete pairs" if self.missing_policy == "complete_pairs" else "all eligible pairs required"
+            label += f" (sum({self.numerator_column}) / sum({self.denominator_column}), {self.ratio_scale}, {coverage})"
         if self.filters:
             label += " where " + " AND ".join(p.describe() for p in self.filters)
         if self.event:
@@ -230,6 +244,22 @@ class MeasurementSpec(MeasurementOptions):
 Count = Annotated[int, Field(ge=0, strict=True)]
 
 
+class PublishedNumber(Frozen):
+    value: NumberText
+    precision: str
+
+
+class RatioSupport(Frozen):
+    """Sums cover the same complete pairs. Each missing count includes rows missing both."""
+    numerator_sum: PublishedNumber | None
+    denominator_sum: PublishedNumber | None
+    missing_numerator: Count
+    missing_denominator: Count
+    missing_both: Count
+    zero_denominators: Count
+    negative_denominators: Count
+
+
 class MeasurementResult(Frozen):
     source_rows: Count
     eligible: Count
@@ -239,19 +269,14 @@ class MeasurementResult(Frozen):
     numerator: Count | None
     denominator: Count | None
     value: NumberText | None
-    unit: Literal["rows", "percent", "source column units", "squared source column units", "correlation coefficient"]
+    unit: Literal["rows", "percent", "ratio", "source column units", "squared source column units", "correlation coefficient"]
     precision: Literal["exact", "rounded (34 significant digits)", "binary floating input (17 significant digits)", "undefined"]
     limitation: str | None = None
-
+    ratio: RatioSupport | None = Field(default=None, exclude_if=lambda v: v is None)
 
     @property
     def defined(self):
         return self.value is not None
-
-
-class PublishedNumber(Frozen):
-    value: NumberText
-    precision: str
 
 
 class GroupRow(Frozen):
@@ -403,20 +428,31 @@ def numeric_text(q, floating):
     return value, "binary floating input (17 significant digits)" if floating else "rounded (34 significant digits)"
 
 
+def _check_ratio_grain(spec: MeasurementSpec, audit: JoinAudit, rows: int) -> None:
+    if audit.contract.result_name != spec.table or audit.expected_rows != rows or audit.actual_rows != rows:
+        raise MeasurementError("The ratio requires a reconciled audit for the named join.")
+    for operand in (spec.numerator_column, spec.denominator_column):
+        origins = [root for root in audit.lineage for col in root.columns if col.output_column == operand]
+        if len(origins) != 1:
+            raise MeasurementError("Each ratio operand requires a single audited source column.")
+        if origins[0].repeated_rows or origins[0].max_copies > 1:
+            raise MeasurementError("Repeated ratio operands require a calculation on the original table.")
+
+
 def calculate(spec: MeasurementSpec, frame: pd.DataFrame, audit: JoinAudit | None = None) -> MeasurementResult | GroupedResult:
     if spec.population != ("joined_rows" if audit else "analytical_rows"):
         raise MeasurementError("Measurement grain differs from the named table.")
     columns = {p.column for p in spec.filters}
     if spec.event is not None:
         columns.add(spec.event.column)
-    if spec.column is not None:
-        columns.add(spec.column)
-    if spec.second_column is not None:
-        columns.add(spec.second_column)
+    columns.update(c for c in (spec.column, spec.second_column, spec.numerator_column, spec.denominator_column)
+                   if c is not None)
     if spec.grouping:
         columns.update(spec.grouping.columns)
     if any(c not in frame or not isinstance(frame.columns.get_loc(c), Integral) for c in columns):
         raise MeasurementError("A measurement column is absent or ambiguous.")
+    if audit and spec.method == "ratio_of_sums":
+        _check_ratio_grain(spec, audit, len(frame))
     if audit and spec.method in STATS | {"sum", "mean", "median"}:
         if any(root.repeated_rows and any(c.output_column in (spec.column, spec.second_column) for c in root.columns) for root in audit.lineage):
             raise MeasurementError("Repeated source measures require a calculation on the original table.")
@@ -466,8 +502,56 @@ def _numeric_column(series):
     return values, kind
 
 
+def _published(value: Fraction, floating: bool) -> PublishedNumber:
+    text, precision = numeric_text(value, floating)
+    return PublishedNumber(value=text, precision=precision)
+
+
+def _ratio_result(spec, selected, source_rows, filter_unknown):
+    """Accumulate both operands on exactly the same rows before any rounding."""
+    xs, x_kind = _numeric_column(selected[spec.numerator_column])
+    ys, y_kind = _numeric_column(selected[spec.denominator_column])
+    numerator = denominator = Fraction()
+    valid = missing_x = missing_y = missing_both = zeros = negatives = 0
+    for x, y in zip(xs, ys, strict=True):
+        if x is None or y is None:
+            missing_x += x is None
+            missing_y += y is None
+            missing_both += x is None and y is None
+            continue
+        numerator += x
+        denominator += y
+        zeros += y == 0
+        negatives += y < 0
+        valid += 1
+    unknown = len(selected) - valid
+    support = RatioSupport(
+        numerator_sum=_published(numerator, x_kind == "float") if valid else None,
+        denominator_sum=_published(denominator, y_kind == "float") if valid else None,
+        missing_numerator=missing_x, missing_denominator=missing_y, missing_both=missing_both,
+        zero_denominators=zeros, negative_denominators=negatives,
+    )
+    reason = None
+    if not valid:
+        reason = "A ratio requires at least one complete pair."
+    elif unknown and spec.missing_policy == "all_eligible":
+        reason = "Missing operands prevent an all-eligible ratio."
+    elif negatives:
+        reason = "A ratio requires nonnegative denominator observations on complete pairs."
+    elif denominator == 0:
+        reason = "The denominator sum is zero."
+    scale = 100 if spec.ratio_scale == "percent" else 1
+    q = None if reason else scale * numerator / denominator
+    value, precision = (None, "undefined") if q is None else numeric_text(q, "float" in (x_kind, y_kind))
+    return MeasurementResult(source_rows=source_rows, eligible=len(selected), filter_unknown=filter_unknown,
+                             valid=valid, unknown=unknown, numerator=None, denominator=None, ratio=support,
+                             value=value, precision=precision, unit=spec.ratio_scale, limitation=reason), q
+
+
 def _scalar_result(spec, selected, source_rows, filter_unknown):
     """Return the published result and its unrounded rational for group comparisons."""
+    if spec.method == "ratio_of_sums":
+        return _ratio_result(spec, selected, source_rows, filter_unknown)
     eligible = len(selected)
     valid = eligible
     unknown = 0

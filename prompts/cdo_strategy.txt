@@ -14,3 +14,15 @@ RULES:
    - LOGISTICS: columns like shipment, carrier, route, delivery, warehouse, freight, tracking, transit.
    - GENERAL: when domain signals are ambiguous or mixed.
    - Set specialist_type to the best match. This drives analyst specialization in the synthesis phase.
+
+ANALYTICAL FEASIBILITY:
+Schema metadata informs planning but does not prove business semantics.
+Prioritize a small set of material and feasible questions.
+Consider source grain, available columns, population and documented definitions.
+Prefer supported group comparisons, additive concentrations, missingness,
+event rates, distribution statistics and descriptive associations.
+Consider ratios of sums when documented additive amounts share a grain and a meaningful positive denominator.
+Distinguish central questions from optional exploratory hypotheses.
+Do not assume support for arbitrary derived ratios, causal effects,
+predictive models, distinct entity counts or validated cluster detection.
+Use conditional hypotheses where business semantics remain uncertain.

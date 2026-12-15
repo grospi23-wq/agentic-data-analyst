@@ -7,8 +7,8 @@ import numpy as np
 import pandas as pd
 
 from lib.measurements import (
-    CalendarKey, GroupedResult, GroupRow, MeasurementError, NUMERIC, Operand, PublishedNumber,
-    _scalar_result, native, numeric_observation, numeric_text, plain,
+    CalendarKey, GroupedResult, GroupRow, MeasurementError, NUMERIC, Operand,
+    _published, _scalar_result, native, numeric_observation, plain,
 )
 
 
@@ -30,11 +30,6 @@ def _key_part(raw):
     else:
         text = str(value)
     return Operand(kind=kind, value=text)
-
-
-def _published(value, floating):
-    text, precision = numeric_text(value, floating)
-    return PublishedNumber(value=text, precision=precision)
 
 
 def _compare(operation, baseline, target, unit):
@@ -63,17 +58,21 @@ def grouped_result(spec, selected, source_rows, filter_unknown):
     rows = []
     valid = unknown = 0
     reason = None if partitions else "The grouped population is empty."
+    ratio_issues = set()
     shares = grouping.view != "rank"
     floating = False
-    families = set()
+    numeric_columns = (spec.column,) if spec.method in NUMERIC else ()
+    if spec.method == "ratio_of_sums":
+        numeric_columns = (spec.numerator_column, spec.denominator_column)
+    families = {column: set() for column in numeric_columns}
     for key, positions in partitions.items():
         group = selected.iloc[positions]
-        if spec.method in NUMERIC:
-            for raw in group[spec.column]:
+        for column, kinds in families.items():
+            for raw in group[column]:
                 observation = numeric_observation(raw)
                 if observation is not None:
                     kind, value = observation
-                    families.add(kind)
+                    kinds.add(kind)
                     if shares and spec.method == "sum" and value < 0:
                         raise MeasurementError("Contributions require nonnegative source amounts.")
         measure, exact = _scalar_result(spec, group, len(group), 0)
@@ -82,9 +81,13 @@ def grouped_result(spec, selected, source_rows, filter_unknown):
         floating |= measure.precision.startswith("binary")
         if exact is None:
             reason = "A group has an undefined measure; ranking the full population is unavailable."
+            if measure.ratio and measure.limitation:
+                ratio_issues.add(measure.limitation)
         rows.append((key, measure, exact))
-    if len(families) > 1:
+    if any(len(kinds) > 1 for kinds in families.values()):
         raise MeasurementError("Grouped numeric measures require a homogeneous type across groups.")
+    if reason and ratio_issues:
+        reason += " " + " ".join(sorted(ratio_issues))
     # Canonical typed keys break exact ties, independently of input order.
     rows.sort(key=lambda r: tuple(p.model_dump_json() if p else "" for p in r[0]))
     rows.sort(key=lambda r: (r[2] is not None, r[2]), reverse=True)

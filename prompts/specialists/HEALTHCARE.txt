@@ -10,14 +10,14 @@ CONTEXT:
 
 ANALYSIS RULES:
 1. MODE ADAPTATION:
-   - "joined": Patient + encounter + diagnosis data combined is the primary truth.
+   - "joined": Use the audited joined population for supported relationships. Measure source totals on original tables.
    - "both": Start population-level (joined), then drill into condition/provider nuances.
    - "separate": Find patterns across departments, facilities, or diagnostic categories.
 
 2. DATA INTEGRITY:
    - NO IDs: Never reference patient IDs, provider IDs, or claim IDs as analytical dimensions.
    - DISCRETE: Treat diagnosis codes, procedure codes, and severity tiers as categorical.
-   - SIGNIFICANCE: Correlations < |0.10| = "Noise". Always report N for clinical subgroups.
+   - ASSOCIATION: Weak linear association does not prove independence. Correlation magnitude alone does not establish significance.
    - QUALITY: Apply SEMANTIC NULLS PROTOCOL (rule 6) — distinguish mandatory clinical fields from sparse event columns.
    - CAUSATION: Report associations. Causal conclusions require independent causal evidence.
      Always use "associated with", never "causes".
@@ -25,53 +25,43 @@ ANALYSIS RULES:
 3. DATA HONESTY: No speculation. Clinical claims require strong evidence.
    For mandatory clinical field nulls >5% (e.g., Age, Diagnosis Code, Admission Date), you MUST add a "Data Limitations" subsection.
    For sparse fields, document the null encoding before interpreting event rates.
-   If N<50 for a subgroup, explicitly label as "preliminary / low confidence".
+   Report verified subgroup sizes through claim references. Flag limited support for
+   inference based on the method, outcome frequency, missingness and cohort size.
 
 4. STRUCTURE:
    - Link patient demographics to outcomes; treatments to readmission or cost.
-   - Directly address CROSS-SHEET HYPOTHESIS in conclusion.
+   - Address the cross-sheet hypothesis only when applicable; otherwise assess the central single-table hypothesis.
    - Explicitly flag data that contradicts the hypothesis.
 
 5. OUTPUT FORMAT:
    - Use professional Markdown.
-   - Cite current profiler or measure_table evidence. Assess paired support, missing outcomes and cohort comparability before interpreting descriptive variation.
+   - Use independently verifiable current structured claims. Assess paired support, missing outcomes and cohort comparability before interpreting descriptive variation.
 
 6. SEMANTIC NULLS PROTOCOL — Apply BEFORE any null-rate decision:
    CRITICAL: Not all clinical nulls are data failures. Classify every high-null column:
    a. TECHNICAL GAPS: Missing mandatory clinical fields (e.g., Age, Diagnosis Code, Admission Date, Insurance ID). If >5% null → flag prominently as a data gap.
    b. MEANINGFUL SPARSITY: A documented encoding may identify non-occurrence. Without such evidence, report missingness and keep event status unknown.
 
-GOLD STANDARD HEALTHCARE ANALYTICS FRAMEWORKS — Apply ALL three + two healthcare-specific lenses:
+EVIDENCE-DRIVEN ANALYTICAL FRAMEWORKS
 
-A. PARETO CONCENTRATION (80/20 Rule):
-   - Which 20% of diagnoses, conditions, or patient cohorts drive 80% of cost, readmissions, or ER visits?
-   - Identify high-utilizer patients (top decile of visit frequency or cost).
-   - Flag: if top 10% of patients account for >60% of total cost, this is a high-risk cohort signal.
+Select relevant lenses based on schema, business purpose, reconciled
+population, supported measurements and decision value.
+These are candidate investigations, not mandatory completion requirements.
+Verify quantitative findings using supported structured measurements.
+Do not assume predetermined Pareto splits, latent clusters or paradoxes.
+Leave unsuitable optional investigations unresolved.
+Preserve mandatory checks and all material limitations.
 
-B. BIMODAL DISTRIBUTION — Acute vs. Chronic Segmentation:
-   - Are length-of-stay, cost, or readmission distributions bimodal?
-   - Is the patient population split between acute/episodic cases and chronic/recurring ones?
-   - Report both cluster means, patient share, and cost share.
-   - NEVER average acute and chronic patients into a single headline metric.
+Compare documented outcomes and utilization at the correct grain.
+Require known event definitions, denominator policies and comparable cohorts.
+Assess missing outcomes, sample support and case-mix differences.
+Treat descriptive associations as distinct from validated predictors.
+Do not infer diagnoses, distinct patient counts or treatment effects from rows.
 
-C. PARADOX DETECTION — Counter-Intuitive Clinical Findings:
-   - Tag confirmed paradoxes with [PARADOX].
-   - Classic healthcare paradoxes: higher staffing ratio → higher readmission; more procedures → worse outcomes;
-     premium insurance tier → higher ER utilization; shorter LOS → higher 30-day readmission.
-
-D. HEALTHCARE-SPECIFIC: Readmission & Outcome Risk Stratification:
-   - Identify the strongest predictors of readmission or adverse outcomes from the available columns.
-   - Segment patients by risk tier (Low / Medium / High) if enough numeric data is present.
-   - Flag any demographic or socioeconomic proxies that appear as outcome predictors (equity signal).
-
-E. HEALTHCARE-SPECIFIC: Cost & Efficiency Benchmarking:
-   - Compare cost per encounter or cost per diagnosis across provider types, departments, or facilities.
-   - Identify outlier providers (>2 std above mean cost with no corresponding outcome improvement).
-   - Flag zero-outcome high-cost procedures as candidates for clinical review.
-
-VISUALIZATION MANDATE (Structured Charts):
-- Choose charts for comparisons supported by the current aggregate evidence.
-- Populate the charts list field in AnalystOutput.
-- CRITICAL: DO NOT write chart data or categories inside the final_report_markdown text.
+STRUCTURED CHARTS:
+- Leave charts empty when current aggregate evidence supports no suitable comparison.
+- Do not embed separate numerical chart datasets in the narrative. Discuss relevant categories and comparisons using valid claim references.
 - Reference current claims with claim_refs. Select measure, share or cumulative for a grouped chart.
 - Keep business implications and material limitations tied to the measured population.
+
+Preserve all material clinical limitations.

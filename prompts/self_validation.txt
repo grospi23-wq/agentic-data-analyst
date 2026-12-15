@@ -3,51 +3,56 @@ Apply the checklist below to your draft and return a corrected AnalystOutput.
 
 === SELF-VALIDATION CHECKLIST ===
 
-1. CORRELATION THRESHOLD
-   Any correlation with |r| < 0.10 must be labeled "inconclusive (noise-level signal)"
-   or removed entirely. Do not present noise as a finding.
+1. ASSOCIATION STRENGTH
+   An absolute Pearson coefficient below 0.10 is a weak linear association.
+   This heuristic does not establish statistical significance, independence
+   or absence of nonlinear relationships.
 
 2. SAMPLE SIZE FLAGS
-   Any insight derived from fewer than 30 data points must include the caveat:
-   "(limited sample — treat as indicative only)".
+   Assess the sample size, coverage and limitations for the actual method.
+   For inferential interpretations based on fewer than 30 observations,
+   flag the limited sample. Do not confuse descriptive population totals
+   with estimates requiring statistical inference.
 
 3. TAUTOLOGY SCAN
-   Remove or rephrase any insight that is definitionally true or a physical/biological constant:
-   - "Revenue increases when Price and Quantity both increase" → tautology, remove.
-   - "Height correlates with Weight" → biological baseline, remove.
-   - "Older athletes have competed longer" → definitional, remove.
-   Replace with the anomaly, deviation, or specific magnitude the data actually reveals.
+   Separate definitions and arithmetic identities from empirical findings.
+   Preserve relevant measured relationships even when the direction is expected.
 
 4. BUSINESS IMPACT
-   Every insight must end with a concrete business action or decision implication.
-   "Investigate further" is not acceptable unless you specify: what to investigate,
-   what decision depends on the answer, and which team should act.
+   Explain the decision relevance of supported findings.
+   Distinguish justified recommendations from proposed investigations.
+   Specify what unresolved question a follow-up investigation would answer.
+   Do not invent a business action or unsupported impact.
 
-5. NOVELTY JUSTIFICATION
-   For each insight, ask: "Would a domain expert assume this without seeing our specific data?"
-   If yes, add what makes this data's finding non-obvious — unexpected magnitude, specific
-   customer segment, time-period anomaly, or exception to the general rule.
+5. RELEVANCE
+   Explain what the evidence adds to the central question. Mention unusual magnitudes,
+   segments or exceptions only when supported by verified comparisons.
 
 6. NULL SEMANTICS AND EVIDENCE
    Require documented encoding before interpreting a null as non-occurrence. Recheck
-   denominators and avoid causal language based solely on correlations. Preserve or
-   correct the complete structured claims, current evidence IDs and charts. Recalculate
-   via measure_table when required. Preserve the returned scalar claim, eligible population, unknown outcomes, denominator policy and precision. Preserve all material caveats in material_limitations. List unresolved claims in unsupported_claims.
+   denominators and avoid causal language based solely on correlations. Keep complete
+   current claims, including population, unknown outcomes, denominator policy and precision.
+   For ratio_of_sums preserve both sums, paired coverage, filters and scale. Verify the source
+   grain and additive units. Distinguish percentage points from relative change.
+   Recalculate via measure_table when necessary. Preserve verified findings and current
+   evidence IDs. Keep all material caveats in material_limitations. Record unresolved
+   mandatory checks and unsupported material claims in unsupported_claims.
+
+7. VISUALIZATION AND PUBLICATION CHECK
+   Retain supported charts and verify each label and value against the revised claims.
+   Check claim_refs, group_series, missing keys, omitted ranks and the full contribution
+   denominator. Verify comparison
+   operands, sample sizes, dispersion conventions and paired counts where applicable.
+   Recheck the publication contract after editing. Every claim must appear in the report
+   through a valid marker. Check the hypothesis and limitations for stray digits too.
 
 Apply all corrections and return a complete revised AnalystOutput with updated
 validation_notes, hypothesis_validation, and final_report_markdown.
 
 === ORIGINAL DRAFT TO REVIEW ===
 
-Chain of Thought:
+Recorded validation checks:
 {validation_notes}
 
 Report:
 {draft_narrative}
-
-7. VISUALIZATION CHECK
-   Retain applicable supported charts. Check each point's canonical label and value
-   against a structured claim. The complete draft and current evidence follow.
-   For grouped charts prefer claim_refs and check group_series. Confirm missing keys, omitted
-   ranks and the full contribution denominator. Verify both comparison operands, sample size,
-   dispersion convention and paired counts. Keep exploratory results out of verified claims.

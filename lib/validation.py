@@ -204,6 +204,18 @@ VALIDATION_SCOPE = (
 )
 
 
+def _ratio_details(result: MeasurementResult) -> str:
+    support = result.ratio
+    if support is None or support.numerator_sum is None or support.denominator_sum is None:
+        # The mission also renders rejected drafts. Recalculation prevents their publication.
+        return "paired sums unavailable"
+    x, y = support.numerator_sum, support.denominator_sum
+    return (f"{result.valid} complete pairs, sums {x.value} ({x.precision}) / {y.value} ({y.precision}), "
+            f"{result.unknown} incomplete pairs (numerator missing {support.missing_numerator}, "
+            f"denominator missing {support.missing_denominator}, both missing {support.missing_both}), "
+            f"{support.zero_denominators} paired zero denominators")
+
+
 def describe_claim(claim: AggregateClaim | ScalarClaim) -> str:
     if isinstance(claim, ScalarClaim):
         r = claim.result
@@ -224,6 +236,8 @@ def describe_claim(claim: AggregateClaim | ScalarClaim) -> str:
                         f"{m.eligible} eligible, {m.valid} valid, {m.unknown} unknown)")
                 if m.denominator is not None:
                     line += f" ({m.numerator}/{m.denominator})"
+                if claim.spec.method == "ratio_of_sums":
+                    line += f" ({_ratio_details(m)})"
                 if row.share:
                     line += f", share {row.share.value}% ({row.share.precision})"
                 if row.cumulative:
@@ -235,6 +249,12 @@ def describe_claim(claim: AggregateClaim | ScalarClaim) -> str:
                 if grouping.comparison is None:
                     raise ValueError("Missing group comparison contract.")
                 left, right = r.comparison_groups
+                if claim.spec.method == "ratio_of_sums":
+                    for operand in (left, right):
+                        if operand not in r.groups:
+                            m = operand.measure
+                            lines.append(f"{key_text(operand)} outside displayed ranks, {m.value} {m.unit} "
+                                         f"({m.precision}), {_ratio_details(m)}.")
                 lines.append(f"{grouping.comparison.operation} from {key_text(left)} "
                              f"({left.measure.value}) to {key_text(right)} ({right.measure.value}): "
                              f"{r.comparison.value} {r.comparison_unit} ({r.comparison.precision}).")
@@ -244,6 +264,8 @@ def describe_claim(claim: AggregateClaim | ScalarClaim) -> str:
             details.append(f"{r.filter_unknown} rows excluded with unknown filter status")
         if r.denominator is not None:
             details.append(f"{r.numerator}/{r.denominator}")
+        if claim.spec.method == "ratio_of_sums":
+            details.append(_ratio_details(r))
         if claim.spec.method == "event_count":
             details.append("observed positive outcomes")
         if claim.spec.method == "pearson":
