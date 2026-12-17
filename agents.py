@@ -29,12 +29,14 @@ import logfire
 from execution_backend import LocalExecBackend, CodeExecutionBackend
 from schema import (
     AnalysisStrategy,
-    AnalystOutput,
+    AnalystDraft,
+    DraftCorrection,
     CriticReport,
     MultiSheetStrategy,
 )
 from memory_schema import AnalystMemoryStore
 from lib.validation import Evidence, EvidenceLedger
+from lib.report_compiler import report_refs
 from lib.measurements import MeasurementError, MeasurementOptions, MeasurementSpec, calculate, count_and_population
 from lib.frame_integrity import frame_digest
 from lib.joins import JoinAudit
@@ -137,11 +139,15 @@ openrouter_provider = (
 )
 
 
-def _configured_model(name: str) -> OpenAIChatModel | None:
+def _configured_model(name: str, *, single_request: bool = False) -> OpenAIChatModel | None:
     # Allow the CLI and GUI to report configuration errors through the mission result.
     if openrouter_provider is None:
         return None
-    return OpenAIChatModel(name, provider=openrouter_provider)
+    provider = openrouter_provider
+    if single_request:
+        # PydanticAI's request limit does not count retries inside the OpenAI client.
+        provider = OpenAIProvider(openai_client=provider.client.with_options(max_retries=0))
+    return OpenAIChatModel(name, provider=provider)
 
 
 # ---------------------------------------------------------------------------
@@ -177,12 +183,22 @@ orchestrator_agent: Agent[None, AnalysisStrategy] = Agent(
 )
 
 # Agent 2: Senior Data Analyst
-analyst_agent: Agent[AnalystDeps, AnalystOutput] = Agent(
+analyst_agent: Agent[AnalystDeps, AnalystDraft] = Agent(
     _configured_model(ANALYST_MODEL),
     deps_type=AnalystDeps,
-    output_type=AnalystOutput,
+    output_type=AnalystDraft,
     system_prompt=load_prompt("analyst_synthesis"),
     model_settings=HEAVY_MODEL,
+)
+
+# Separate output contract, no Analyst dependencies, conversation history or function tools.
+correction_agent: Agent[None, DraftCorrection] = Agent(
+    _configured_model(ANALYST_MODEL, single_request=True),
+    output_type=DraftCorrection,
+    system_prompt=load_prompt("self_validation"),
+    model_settings=ModelSettings(max_tokens=2000),
+    retries=0,
+    output_retries=0,
 )
 
 # Agent 3: Critic / Auditor
@@ -305,9 +321,9 @@ async def measure_table(ctx: RunContext[AnalystDeps], table: str, missing_column
     """Measure trusted rows. Supply measurement for typed scalar statistics, correlations, ranked groups and comparisons.
     For ratio_of_sums specify numerator_column, denominator_column, missing_policy (complete_pairs or all_eligible)
     and ratio_scale (ratio or percent). Use rank for grouping. Both sums use identical complete pairs.
-    Without it, return the legacy row or missing count. Required checks must succeed on every retry.
-    Use required=false only for optional exploratory questions. Cite the returned structured claim.
-    A computed response carries its spec and result only inside `claim`; copy `claim` unchanged.
+    Without it, return the legacy row or missing count. Repeat all required checks on every retry.
+    Use required=false only for optional exploratory questions. Cite exact strings from report_refs.
+    Inspect the spec and result in claim. The application constructs the claims for publication.
     Failed, invalid and undefined responses return spec, result and allowed_corrections at the top level.
     """
     if measurement is not None:
@@ -315,11 +331,12 @@ async def measure_table(ctx: RunContext[AnalystDeps], table: str, missing_column
         key = ctx.deps.record(record)
         spec = record.spec.model_dump(mode="json") if record.spec else None
         result = record.result.model_dump(mode="json") if record.result else None
-        response = {"evidence_id": key, "status": record.status, "reason": record.reason,
+        response = {"evidence_id": key, "report_refs": report_refs(key, record),
+                    "status": record.status, "reason": record.reason,
                     "allowed_corrections": [s.model_dump(mode="json") for s in record.repair_options],
                     "label": record.spec.label() if record.spec else None}
         if record.status == "computed":
-            # The claim is the single authoritative container; copy it unchanged into the report.
+            # Keep the existing tool response for inspection. Compilation reads the ledger.
             response["claim"] = {"spec": spec, "result": result, "evidence_id": key}
         else:
             # Failed, invalid and undefined measurements keep full diagnostics at the top level.
@@ -338,5 +355,6 @@ async def measure_table(ctx: RunContext[AnalystDeps], table: str, missing_column
             numerator, denominator = counts
             record = replace(record, missing_column=missing_column, numerator=numerator, denominator=denominator)
     key = ctx.deps.record(record)
-    return json.dumps({"evidence_id": key, "status": record.status, "numerator": record.numerator,
+    return json.dumps({"evidence_id": key, "report_refs": report_refs(key, record),
+                       "status": record.status, "numerator": record.numerator,
                        "denominator": record.denominator, "population": population})

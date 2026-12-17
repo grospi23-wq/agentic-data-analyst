@@ -10,7 +10,8 @@ import agents
 import missions
 from lib.frame_integrity import frame_digest
 from lib.population import Population
-from test_mission_reliability import runtime, sources, run_route
+from test_mission_reliability import corrupt_compiled, draft_for, runtime, sources, run_route
+from lib.report_compiler import evidence_ref
 
 
 def context(frame, name="Records"):
@@ -251,26 +252,26 @@ async def test_canonical_keys_are_distinct_and_reproducible():
 
 @pytest.mark.parametrize("route", ["one", "multi", "sql"])
 @pytest.mark.parametrize("tamper", [False, True])
-async def test_mission_scalar_claim_publication(route, tamper, sources, runtime):
+async def test_mission_scalar_claim_publication(route, tamper, sources, runtime, monkeypatch):
     from pptx import Presentation
-    from schema import ChartSpec
     async def analyst(prompt, *, deps):
         row = await measure(SimpleNamespace(deps=deps), "sum", table="Sales", column="amount",
                             filters=[pred("cost", "ge", "integer", "1")])
         assert row["status"] == "computed" and row["result"]["value"] == "7"
         with pytest.raises(TypeError):
             deps.evidence.records[row["evidence_id"]] = deps.evidence.records[row["evidence_id"]]
-        if tamper:
-            row["claim"]["result"]["eligible"] = 3
-        report = report_for(row["claim"])
-        report.charts = [ChartSpec(title="Proposal", chart_type="bar",
-                                   data_points=[{"label":report.claims[0].label, "value":7}])]
-        return SimpleNamespace(output=report)
+        return SimpleNamespace(output=draft_for(row["report_refs"][0], chart="bar"))
 
+    if tamper:
+        def change(report):
+            claim = report.claims[0]
+            report.claims[0] = claim.model_copy(update={"result": claim.result.model_copy(update={"eligible": 3})})
+        corrupt_compiled(monkeypatch, change)
     runtime.analyst.side_effect = analyst
     result = await run_route(route, sources)
-    assert result["critic_decision"] == "approved"
+    assert result["critic_decision"] == ("unavailable" if tamper else "approved")
     if tamper:
+        runtime.critic.assert_not_called()
         assert result["validation_status"] == "failed" and result["pptx_path"] is None
         runtime.presentation.assert_not_called()
     else:
@@ -302,7 +303,7 @@ async def test_mandatory_check_survives_retry_but_optional_failure_is_scoped(req
             assert row["status"] == failure
         seen.add(deps.evidence.attempt_id)
         replacement = await measure(ctx, "mean", table="Sales",column="amount")
-        return SimpleNamespace(output=report_for(replacement["claim"]))
+        return SimpleNamespace(output=draft_for(replacement["report_refs"][0]))
     runtime.analyst.side_effect = analyst
     result = await run_route("one", sources)
     if required:
@@ -350,7 +351,7 @@ async def test_sql_decimal_survives_review_and_powerpoint(tmp_path, runtime, mon
     async def analyst(prompt, *, deps):
         row = await measure(SimpleNamespace(deps=deps), "sum", table="Sales",column="amount",
                             filters=[pred("cohort","eq","text","01")])
-        return SimpleNamespace(output=report_for(row["claim"]))
+        return SimpleNamespace(output=draft_for(row["report_refs"][0]))
     runtime.analyst.side_effect = analyst
     result = await run_analysis_pipeline(url, is_sql=True)
     assert result["presentation_status"] == "generated", result["reason"]
@@ -475,7 +476,7 @@ async def test_mission_recovers_missing_rate_policy(repair_attempt, policy, sour
             assert row["result"]["value"] == "50"
         else:
             row = await measure(ctx, "row_count", table="Sales", required=False)
-        return SimpleNamespace(output=report_for(row["claim"]))
+        return SimpleNamespace(output=draft_for(row["report_refs"][0]))
 
     runtime.analyst.side_effect = analyst
     result = await run_route("one", sources)
@@ -513,13 +514,15 @@ async def test_invalid_mandatory_rate_needs_a_matching_later_request(substitutio
                                 filters=[] if substitution == "filters" else filters, required=substitution != "optional")
         else:
             row = await measure(ctx, "row_count", table="Sales")
-        return SimpleNamespace(output=report_for(row["claim"]))
+        return SimpleNamespace(output=draft_for(row["report_refs"][0]))
 
     runtime.analyst.side_effect = analyst
     result = await run_route("one", sources)
-    assert result["critic_decision"] == "approved" and result["validation_status"] == "failed"
-    assert result["pptx_path"] is None and runtime.critic.await_count == 4
-    payload = json.loads(runtime.critic.await_args.args[0])
+    assert result["critic_decision"] == "unavailable" and result["validation_status"] == "failed"
+    assert result["pptx_path"] is None and runtime.analyst.await_count == 4
+    runtime.critic.assert_not_called()
+    runtime.correction.assert_not_called()
+    payload = runtime.validate.call_args.args[0].review_payload()
     assert payload["invalid_measurement_requests"][invalid_id]["corrected_by"] is None
     runtime.presentation.assert_not_called()
 
@@ -547,7 +550,7 @@ async def test_repaired_contract_stays_mandatory_after_critic_retry(retry, sourc
             claim = old_claim
         elif retry == "invented":
             claim["evidence_id"] += "/invented"
-        return SimpleNamespace(output=report_for(claim))
+        return SimpleNamespace(output=draft_for(evidence_ref(claim["evidence_id"])))
 
     approved = runtime.critic.return_value.output
     async def critic(prompt):
@@ -557,10 +560,11 @@ async def test_repaired_contract_stays_mandatory_after_critic_retry(retry, sourc
     runtime.critic.side_effect = critic
     runtime.analyst.side_effect = analyst
     result = await run_route("one", sources)
-    assert result["critic_decision"] == "approved"
+    assert result["critic_decision"] == ("approved" if retry == "fresh" else "unavailable")
+    assert runtime.critic.await_count == (2 if retry == "fresh" else 1)
     first_review = json.loads(runtime.critic.await_args_list[0].args[0])
     assert first_review["check_failures"] == []
-    last_review = json.loads(runtime.critic.await_args.args[0])
+    last_review = runtime.validate.call_args.args[0].review_payload()
     assert last_review["invalid_measurement_requests"] == first_review["invalid_measurement_requests"]
     if retry == "fresh":
         assert result["presentation_status"] == "generated" and runtime.critic.await_count == 2

@@ -12,8 +12,7 @@ import missions
 from generated_modules.data_profiler import get_full_profile
 from lib.profile_payload import CORRELATION_FORMAT, compact_correlations, expand_correlations, model_profile
 from test_mission_reliability import run_route, runtime, sources  # noqa: F401
-from schema import AggregateClaim, AnalystOutput
-from test_validation_integrity import row_key
+from test_validation_integrity import report_for, row_key
 
 
 def sym(entries):
@@ -138,17 +137,7 @@ async def test_actual_analyst_and_critic_payloads_and_prompt_savings(columns, tm
             if not prompts or deps.evidence.attempt_id != getattr(analyst, "seen", None):
                 analyst.seen = deps.evidence.attempt_id
                 prompts.append(prompt)
-            n = len(deps.dfs["Sales"])
-            report = AnalystOutput(
-                final_report_markdown="Coverage: [[1]]",
-                hypothesis_validation="Descriptive only.",
-                validation_notes=["Review assertion."],
-                claims=[AggregateClaim(
-                    table="Sales", unit="count",
-                    numerator=n, denominator=n,
-                    value=n, evidence_id=row_key(deps),
-                )],
-            )
+            report = report_for(row_key(deps))
             return SimpleNamespace(output=report)
 
         async def critic(prompt):

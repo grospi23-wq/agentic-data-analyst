@@ -14,9 +14,10 @@ import missions
 import pptx_renderer
 from execution_backend import LocalExecBackend
 from lib.mission_utils import completion_summary, mission_exit_code
-from schema import AggregateClaim, AnalystOutput, ChartDataPoint, ChartSpec, CriticalFinding, CriticReport
+from lib.report_compiler import evidence_ref
+from schema import ChartDataPoint, ChartSpec, CriticalFinding, CriticReport
 # Share the real route fixtures, including their temporary memory and output directories.
-from test_mission_reliability import run_route, runtime, sources
+from test_mission_reliability import corrupt_compiled, draft_for, run_route, runtime, sources
 
 
 @pytest.mark.parametrize("score", [-0.1, 1.1, float("nan"), float("inf"), -float("inf")])
@@ -33,13 +34,8 @@ def test_contradictory_approval_becomes_rejection(block):
     assert decision.approved is False
 
 
-def report_for(key, value=2):
-    return AnalystOutput(
-        final_report_markdown="Coverage: [[1]]", hypothesis_validation="Descriptive only.",
-        validation_notes=["Review assertion."],
-        claims=[AggregateClaim(table="Sales", unit="count", numerator=2, denominator=2,
-                               value=value, evidence_id=key)],
-    )
+def report_for(key):
+    return draft_for(evidence_ref(key) + ":count", "Coverage:")
 
 
 def row_key(deps):
@@ -53,11 +49,13 @@ def warning():
 
 
 @pytest.mark.parametrize("route", ["one", "multi", "sql"])
-async def test_missing_required_claims_blocks_approved_missions(route, sources, runtime):
+async def test_missing_required_claims_blocks_review(route, sources, runtime):
     runtime.analyst.side_effect = None
     result = await run_route(route, sources)
     assert result["analysis_status"] == "incomplete" and result["validation_status"] == "failed"
-    assert result["critic_decision"] == "approved" and result["critic_score"] == .82
+    runtime.critic.assert_not_called()
+    runtime.correction.assert_not_called()
+    assert result["critic_decision"] == "unavailable" and result["critic_score"] is None
     assert result["pptx_path"] is None and result["presentation_status"] == "skipped"
     assert "Aggregate validation: failed" in completion_summary(result) and mission_exit_code(result) == 1
     runtime.presentation.assert_not_called()
@@ -71,20 +69,18 @@ async def test_missing_required_claims_blocks_approved_missions(route, sources, 
     "wrong_population", "wrong_count", "wrong_percent", "bad_denominator", "chart_value",
     "chart_label", "unsupported", "unreferenced_number", "invalid_marker",
 ])
-async def test_bad_evidence_never_publishes(fault, sources, runtime):
+async def test_bad_evidence_never_publishes(fault, sources, runtime, monkeypatch):
     first_id = None
 
     async def analyst(prompt, *, deps):
         nonlocal first_id
         ctx = SimpleNamespace(deps=deps)
         current = row_key(deps)
-        report = report_for(current)
-        claim = report.claims[0]
         if fault == "invented":
-            claim.evidence_id = "not-in-ledger"
+            current = "not-in-ledger"
         elif fault == "stale":
             first_id = first_id or current
-            claim.evidence_id = first_id if first_id != current else "not-in-ledger"
+            current = first_id if first_id != current else "not-in-ledger"
         elif fault in {"failed_tool", "empty_tool", "unrelated_scalar"}:
             code = {"failed_tool": "raise ValueError('sensitive-fixture')",
                     "empty_tool": "x = 1", "unrelated_scalar": "print(2)"}[fault]
@@ -93,10 +89,21 @@ async def test_bad_evidence_never_publishes(fault, sources, runtime):
             assert evidence["status"] == {"failed_tool": "failed", "empty_tool": "unusable",
                                           "unrelated_scalar": "computed"}[fault]
             assert "sensitive-fixture" not in output
-            claim.evidence_id = evidence["evidence_id"]
+            current = evidence["evidence_id"]
         elif fault == "required_failure":
             await agents.measure_table(ctx, "Sales", "absent")
-        elif fault == "wrong_population":
+        report = report_for(current)
+        if fault == "unsupported":
+            report.unsupported_claims = ["The proposed causal conclusion lacks evidence."]
+        elif fault == "unreferenced_number":
+            report.final_report_markdown += " Another 99 records."
+        elif fault == "invalid_marker":
+            report.final_report_markdown += " [[999]]"
+        return SimpleNamespace(output=report)
+
+    def tamper(report):
+        claim = report.claims[0]
+        if fault == "wrong_population":
             claim.table = "Regions"
         elif fault == "wrong_count":
             claim.numerator = 1
@@ -111,22 +118,19 @@ async def test_bad_evidence_never_publishes(fault, sources, runtime):
             else:
                 point.label = "Unrelated population"
             report.charts = [ChartSpec(title="Coverage", chart_type="bar", data_points=[point])]
-        elif fault == "unsupported":
-            report.unsupported_claims = ["The proposed causal conclusion lacks evidence."]
-        elif fault == "unreferenced_number":
-            report.final_report_markdown += " Another 99 records."
-        else:
-            report.final_report_markdown += " [[999]]"
-        return SimpleNamespace(output=report)
 
+    if fault in {"wrong_population", "wrong_count", "wrong_percent", "bad_denominator", "chart_value", "chart_label"}:
+        corrupt_compiled(monkeypatch, tamper)
     runtime.analyst.side_effect = analyst
     result = await run_route("csv", sources)
     assert result["validation_status"] == "failed" and result["pptx_path"] is None
-    assert result["critic_decision"] == "approved" and result["analysis_status"] == "incomplete"
+    assert result["critic_decision"] == "unavailable" and result["analysis_status"] == "incomplete"
+    runtime.critic.assert_not_called()
+    assert runtime.correction.await_count == (4 if fault == "unreferenced_number" else 0)
     runtime.presentation.assert_not_called()
 
 
-@pytest.mark.parametrize("stage", ["Analyst", "Self-validation", "Critic", "success"])
+@pytest.mark.parametrize("stage", ["Analyst", "Targeted correction", "Critic", "success"])
 async def test_retry_isolation_and_exact_decision(stage, sources, runtime):
     seen = []
     first_evidence = None
@@ -134,23 +138,18 @@ async def test_retry_isolation_and_exact_decision(stage, sources, runtime):
 
     async def analyst(prompt, *, deps):
         nonlocal first_evidence
-        drafting = deps.evidence.attempt_id not in seen
-        if drafting:
-            seen.append(deps.evidence.attempt_id)
-            assert deps.dfs["Sales"]["amount"].tolist() == [2, 5]
-            if len(seen) == 2:
-                assert first_evidence in prompt and "Recheck the scope." in prompt
-            if len(seen) > 1 and stage == "Analyst":
-                raise ValueError()
-            first_evidence = first_evidence or row_key(deps)
-            deps.dfs["Sales"].iloc[0, 1] = 99
-        else:
-            assert deps.dfs["Sales"].iloc[0, 1] == 99
-            assert row_key(deps) in prompt and "Review assertion." in prompt
-            if len(seen) > 1 and stage == "Self-validation":
-                raise ValueError()
-        report = report_for(row_key(deps))
-        report.final_report_markdown = f"Draft {'A' if len(seen) == 1 else 'B'} [[1]]"
+        assert deps.evidence.attempt_id not in seen
+        seen.append(deps.evidence.attempt_id)
+        assert deps.dfs["Sales"]["amount"].tolist() == [2, 5]
+        if len(seen) == 2:
+            assert first_evidence in prompt and "Recheck the scope." in prompt
+        if len(seen) > 1 and stage == "Analyst":
+            raise ValueError()
+        first_evidence = first_evidence or row_key(deps)
+        deps.dfs["Sales"].iloc[0, 1] = 99
+        report = draft_for(evidence_ref(row_key(deps)) + ":count", f"Draft {'A' if len(seen) == 1 else 'B'}")
+        if len(seen) > 1 and stage == "Targeted correction":
+            report.final_report_markdown += " Literal 42."
         return SimpleNamespace(output=report)
 
     async def critic(prompt):
@@ -164,9 +163,11 @@ async def test_retry_isolation_and_exact_decision(stage, sources, runtime):
                                findings=[], revision_instructions="Recheck the scope."))
 
     runtime.analyst.side_effect, runtime.critic.side_effect = analyst, critic
+    runtime.correction.side_effect = RuntimeError("Correction unavailable.")
     result = await run_route("multi", sources)
     with sqlite3.connect(runtime.memory) as db:
         joins, = db.execute("SELECT COUNT(*) FROM join_records").fetchone()
+    assert runtime.correction.await_count == (3 if stage == "Targeted correction" else 0)
     if stage == "success":
         assert result["critic_score"] == .82 and result["narrative"].startswith("Critic-reviewed interpretation\n\nDraft B")
         assert result["validation_status"] == "scoped_checks_passed" and joins == 1
@@ -182,7 +183,7 @@ async def test_retry_isolation_and_exact_decision(stage, sources, runtime):
         runtime.presentation.assert_not_called()
 
 
-@pytest.mark.parametrize("part", ["notes", "charts", "claim", "evidence"])
+@pytest.mark.parametrize("part", ["notes", "charts", "claim", "evidence", "selection"])
 async def test_modified_report_or_evidence_invalidates_review(part, monkeypatch, sources, runtime):
     original = missions._shared_phase5_synthesis
     async def tamper(*args, **kwargs):
@@ -194,6 +195,8 @@ async def test_modified_report_or_evidence_invalidates_review(part, monkeypatch,
             attempt.report.charts.append(ChartSpec(title="New chart", chart_type="bar", data_points=[]))
         elif part == "claim":
             attempt.report.claims[0].value = 1
+        elif part == "selection":
+            attempt.selected_evidence = ()
         else:
             attempt.evidence.records.clear()
         return attempt
@@ -229,11 +232,7 @@ async def test_measured_percentage_and_native_chart(layout_change, sources, runt
             deps.namespace["measurement_key"] = output["evidence_id"]
         else:
             assert deps.namespace["measurement_key"] in prompt and '"charts": [{' in prompt
-        report = report_for(deps.namespace["measurement_key"])
-        claim = report.claims[0]
-        claim.unit, claim.missing_column, claim.numerator, claim.value = "percent", "cost", 0, 0
-        report.charts.append(ChartSpec(title="Missing cost", chart_type="bar",
-                             data_points=[ChartDataPoint(label=claim.label, value=0)]))
+        report = draft_for(evidence_ref(deps.namespace["measurement_key"]) + ":percent", chart="bar")
         return SimpleNamespace(output=report)
 
     runtime.analyst.side_effect = analyst
@@ -272,7 +271,7 @@ async def test_unsupported_output_withholds_raw_values():
     assert "private fixture value" not in response and json.loads(response)["status"] == "unusable"
 
 
-async def test_ui_reports_approved_but_unpublishable(runtime, sources, monkeypatch, capsys):
+async def test_ui_reports_validation_failure_before_review(runtime, sources, monkeypatch, capsys):
     monkeypatch.setenv("GRADIO_ANALYTICS_ENABLED", "False")
     import gui
     import main
@@ -283,7 +282,7 @@ async def test_ui_reports_approved_but_unpublishable(runtime, sources, monkeypat
     assert await main.main() == 1
     output = capsys.readouterr().out
     messages = [msg async for msg in gui.run_analysis(sources["one"], "", "", progress=Mock())]
-    for label in ("Analysis: incomplete", "Critic: approved", "Aggregate validation: failed", "Presentation: skipped"):
+    for label in ("Analysis: incomplete", "Critic: unavailable", "Aggregate validation: failed", "Presentation: skipped"):
         assert label in output and label in messages[-1][0]
     assert messages[-1][2] is None
     runtime.presentation.assert_not_called()
@@ -326,18 +325,20 @@ async def test_report_changed_while_presentation_renders(monkeypatch, runtime, s
 
 
 async def test_source_frame_and_object_cells_are_isolated(runtime):
+    from lib.population import Population, frame_digest
+
     frame = pd.DataFrame({"values": [["start"], ["other"]]})
     deps = missions._execution_context({"Sales": frame}, LocalExecBackend())
+    deps.evidence.source_fingerprints["Sales"] = frame_digest(frame)
+    deps.evidence.populations["Sales"] = Population.loaded("sql", len(frame))
     strategy = runtime.multi.return_value.output
     checked = []
     async def analyst(prompt, *, deps):
         values = deps.dfs["Sales"].iloc[0, 0]
-        if deps.evidence.attempt_id not in checked:
-            checked.append(deps.evidence.attempt_id)
-            assert values == ["start"]
-            values.append("changed")
-        else:
-            assert values == ["start", "changed"]
+        assert deps.evidence.attempt_id not in checked
+        checked.append(deps.evidence.attempt_id)
+        assert values == ["start"]
+        values.append("changed")
         return SimpleNamespace(output=report_for(row_key(deps)))
     runtime.analyst.side_effect = analyst
     runtime.critic.return_value.output.approved = False
@@ -361,9 +362,7 @@ async def test_profiler_percentage_uses_source_values_and_rounding(tmp_path, run
     def analyst(prompt, *, deps):
         key = next(k for k, item in deps.evidence.records.items()
                    if item.table == "Sales" and item.missing_column == "cost")
-        report = report_for(key)
-        report.claims = [AggregateClaim(table="Sales", missing_column="cost", unit="percent", value=33.33,
-                                        numerator=1, denominator=3, evidence_id=key)]
+        report = draft_for(evidence_ref(key) + ":percent")
         return SimpleNamespace(output=report)
     runtime.analyst.side_effect = analyst
     result = await missions.execute_analysis_mission(str(path))

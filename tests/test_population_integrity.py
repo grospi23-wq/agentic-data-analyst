@@ -8,9 +8,8 @@ from pptx import Presentation
 import agents
 import missions
 from lib.population import ROW_SCOPE
-from schema import AggregateClaim, AnalystOutput
 from service_layer import run_analysis_pipeline
-from test_mission_reliability import run_route, runtime, sources
+from test_mission_reliability import corrupt_compiled, draft_for, run_route, runtime, sources
 from openpyxl import Workbook
 from openpyxl.worksheet.table import Table
 
@@ -185,16 +184,16 @@ async def test_end_to_end_denominator_and_mandatory_scope(tmp_path, runtime, fau
             deps.namespace["dfs"] = {"Sales": frame.iloc[:1]}
             measured = json.loads(await agents.measure_table(SimpleNamespace(deps=deps), "Sales", "Title"))
             assert (measured["numerator"], measured["denominator"]) == (33, 45)
-            deps.namespace["bounded_measurement"] = measured["evidence_id"]
-        claim = AggregateClaim(table="Sales", unit="percent", missing_column="Title", numerator=33,
-                               denominator=54 if fault == "wrong_percentage" else 45,
-                               value=62.96 if fault == "wrong_percentage" else 73.33,
-                               population="business_entities" if fault == "entity_claim" else "analytical_rows",
-                               evidence_id=deps.namespace["bounded_measurement"])
-        return SimpleNamespace(output=AnalystOutput(validation_notes=[], final_report_markdown="Missing titles: [[1]]",
-                                                   claims=[claim], hypothesis_validation="Descriptive only.",
-                                                   population_limitations=["Business entities are verified."]))
+            deps.namespace["bounded_measurement"] = measured["report_refs"][1]
+        return SimpleNamespace(output=draft_for(deps.namespace["bounded_measurement"], "Missing titles:"))
 
+    def change(report):
+        if fault == "wrong_percentage":
+            report.claims[0].denominator, report.claims[0].value = 54, 62.96
+        elif fault == "entity_claim":
+            report.claims[0].population = "business_entities"
+
+    corrupt_compiled(monkeypatch, change)
     runtime.analyst.side_effect = analyst
     if fault == "layout_omission":
         from test_mission_reliability import break_layout
@@ -202,7 +201,8 @@ async def test_end_to_end_denominator_and_mandatory_scope(tmp_path, runtime, fau
     result = await run_analysis_pipeline(str(path))
     assert result["profile_results"]["Sales"].missing_data.column_stats["Title"] == {"count": 33, "pct": 73.33}
     assert '"row_count":45' in runtime.single.await_args.args[0]
-    payload = json.loads(runtime.critic.await_args.args[0])
+    payload = json.loads(json.dumps(runtime.validate.call_args.args[0].review_payload()))
+    assert runtime.critic.await_count == int(fault in {"none", "layout_omission"})
     assert payload["populations"]["Sales"]["included_ranges"] == [[2, 46]]
     limits = payload["report"]["population_limitations"]
     assert "Business entities are verified." not in limits
@@ -265,7 +265,7 @@ def test_excluded_cells_cannot_change_analytical_schema_or_numeric_inference(tmp
     assert frame.columns.tolist() == ["amount"] and frame.amount.sum() == 120
 
 
-async def test_source_substitution_after_preflight_blocks_critic_approved_report(tmp_path, runtime, monkeypatch):
+async def test_source_substitution_after_preflight_blocks_review(tmp_path, runtime, monkeypatch):
     path = workbook_path(tmp_path, footer_sheet)
     synthesize = missions._shared_phase5_synthesis
     async def change(deps, *args):
@@ -273,7 +273,9 @@ async def test_source_substitution_after_preflight_blocks_critic_approved_report
         return await synthesize(deps, *args)
     monkeypatch.setattr(missions, "_shared_phase5_synthesis", change)
     result = await run_analysis_pipeline(str(path))
-    assert result["preflight"] == "passed" and result["critic_decision"] == "approved"
+    assert result["preflight"] == "passed" and result["critic_decision"] == "unavailable"
+    runtime.correction.assert_not_called()
+    runtime.critic.assert_not_called()
     assert result["validation_status"] == "failed" and "reconciled source population" in result["reason"]
     runtime.presentation.assert_not_called()
 

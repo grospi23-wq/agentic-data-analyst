@@ -105,11 +105,12 @@ async def test_retry_prompt_compacts_and_recovers(kind, sources, runtime):
 
 async def test_historical_ids_cannot_be_cited(sources, runtime):
     result, prompts, keys = await run_retry("csv", sources, runtime, cite_stale=True)
-    stale_review = run_retry.critic_payloads[1]
+    assert len(run_retry.critic_payloads) == 2
+    stale_review = json.loads(prompts[2].split("Previous attempt:\n")[1].split("\nMeasurements to repeat")[0])
     assert any("lacks matching current aggregate evidence" in issue for issue in stale_review["check_failures"])
     # The stale attempt cannot publish; only a later attempt citing current IDs can recover.
     assert len(keys) == 3 and result["validation_status"] == "scoped_checks_passed"
-    assert keys[0] in prompts[1] and keys[0] not in run_retry.critic_payloads[2]["evidence"]
+    assert keys[0] in prompts[1] and keys[0] not in run_retry.critic_payloads[1]["evidence"]
 
 
 @pytest.mark.parametrize("kind", ["csv", "multi"])

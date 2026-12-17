@@ -7,7 +7,7 @@ import pytest
 
 import missions
 from schema import JoinInstruction
-from test_mission_reliability import runtime
+from test_mission_reliability import corrupt_compiled, draft_for, runtime
 
 
 def contract(**updates):
@@ -202,10 +202,9 @@ def relational_fixture(tmp_path, route, left_ids=("01", "1")):
     return str(path)
 
 
-def configure_route(runtime, *, claim_scope="joined_rows"):
+def configure_route(runtime):
     import json
     import agents
-    from schema import AggregateClaim, AnalystOutput
 
     instruction = contract(left_sheet="Orders", right_sheet="Events", expected_cardinality="one_to_many",
                            output_grain="right_row", preserve="all_right", purpose="Describe recorded events by order.")
@@ -217,10 +216,7 @@ def configure_route(runtime, *, claim_scope="joined_rows"):
         assert "one_to_many" in prompt and "matched_pairs" in prompt
         measured = json.loads(await agents.measure_table(SimpleNamespace(deps=deps), "Combined"))
         assert measured["population"] == "joined_rows" and measured["denominator"] == 3
-        claim = AggregateClaim(table="Combined", population=claim_scope, unit="count", numerator=3, denominator=3,
-                               value=3, evidence_id=measured["evidence_id"])
-        return SimpleNamespace(output=AnalystOutput(claims=[claim], hypothesis_validation="Descriptive only.",
-                    validation_notes=[], final_report_markdown="Event rows: [[1]]", join_limitations=["All fees are additive."]))
+        return SimpleNamespace(output=draft_for(measured["report_refs"][0], "Event rows:"))
     runtime.analyst.side_effect = analyst
 
 
@@ -264,22 +260,21 @@ async def test_orchestrated_audit_publication_and_refresh(tmp_path, runtime, rou
 async def test_join_gates_remain_fail_closed(fault, tmp_path, runtime, monkeypatch):
     import sqlite3
     from service_layer import run_analysis_pipeline
-    configure_route(runtime, claim_scope="analytical_rows" if fault == "source_scope" else "joined_rows")
+    configure_route(runtime)
     if fault == "mutation":
         synthesize = missions._shared_phase5_synthesis
         async def corrupt(deps, *args):
             deps.dfs["Combined"].loc[0, "fee"] = 123
             return await synthesize(deps, *args)
         monkeypatch.setattr(missions, "_shared_phase5_synthesis", corrupt)
-    elif fault == "inflated_total":
-        analyze = runtime.analyst.side_effect
-        async def inflated(*args, **kwargs):
-            result = await analyze(*args, **kwargs)
-            duplicated_fees = int(kwargs["deps"].dfs["Combined"].fee.sum())
-            result.output.claims[0] = result.output.claims[0].model_copy(
-                update={"numerator": duplicated_fees, "value": duplicated_fees})
-            return result
-        runtime.analyst.side_effect = inflated
+    elif fault in {"inflated_total", "source_scope"}:
+        def change(report):
+            if fault == "source_scope":
+                report.claims[0].population = "analytical_rows"
+            else:
+                total = int(runtime.analyst.await_args.kwargs["deps"].dfs["Combined"].fee.sum())
+                report.claims[0].numerator = report.claims[0].value = total
+        corrupt_compiled(monkeypatch, change)
     elif fault == "omit_join_scope":
         from test_mission_reliability import break_layout
         break_layout(monkeypatch, omit="aggregates")

@@ -3,6 +3,7 @@
 from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
+from enum import StrEnum
 import hashlib
 import json
 import math
@@ -14,13 +15,25 @@ import pandas as pd
 
 from lib.evidence_charts import publication_chart
 from lib.joins import JoinAudit
-from lib.measurements import GroupedResult, MeasurementError, MeasurementResult, MeasurementSpec, ScalarClaim, calculate, count_and_population
+from lib.measurements import GroupedResult, GroupRow, MeasurementError, MeasurementResult, MeasurementSpec, ScalarClaim, calculate, count_and_population
 from lib.population import Population, ROW_SCOPE, frame_digest
 from generated_modules.data_profiler import ProfilerReport
 from schema import AggregateClaim, AnalystOutput, ChartSpec, CriticReport
 
 Metric = str
 REFERENCE = re.compile(r"\[\[([1-9][0-9]{0,5})\]\]")
+
+
+class TextIssue(StrEnum):
+    """The only validation failures eligible for a tool-free correction."""
+    COVERAGE = "Narrative references must cover exactly the reported claims."
+    LITERALS = "Numeric literals and markers in report text must use valid claim references."
+
+
+def _group_key(columns: tuple[str, ...], row: GroupRow) -> str:
+    return ", ".join(f"{column} = {key.kind} {json.dumps(key.value, ensure_ascii=False)}"
+                     if key else f"{column} = missing"
+                     for column, key in zip(columns, row.key, strict=True))
 
 
 @dataclass(frozen=True)
@@ -54,6 +67,35 @@ class Evidence:
         identity = json.dumps([self.attempt_id, self.source, request, self.fingerprint, self.required])
         digest = hashlib.sha256(identity.encode()).hexdigest()
         return f"{self.attempt_id}/{digest}/"
+
+    def ratio_limitation(self) -> str | None:
+        """Candidate disclosure only. The full result still requires independent recomputation."""
+        spec, result = self.spec, self.result
+        if (self.source != "measurement" or not self.required or self.status != "undefined"
+                or spec is None or spec.method != "ratio_of_sums" or spec.filters
+                or spec.missing_policy != "complete_pairs" or spec.grouping is None
+                or spec.grouping.view != "rank" or spec.grouping.comparison is not None
+                or not isinstance(result, GroupedResult) or result.defined
+                or result.omitted_groups or result.missing_key_rows
+                or len(result.groups) != result.group_count):
+            return None
+        affected = []
+        for row in result.groups:
+            measure = row.measure
+            if measure.defined:
+                continue
+            support = measure.ratio
+            # Exact observation counts distinguish zero from rounding, cancellation and no pairs.
+            if (support is None or support.denominator_sum is None or support.numerator_sum is None
+                    or not measure.valid or support.negative_denominators
+                    or support.zero_denominators != measure.valid):
+                return None
+            affected.append(_group_key(spec.grouping.columns, row))
+        if not affected or len(affected) == result.group_count:
+            return None
+        return (f"{spec.label()}. The ratio is undefined for {' and '.join(affected)} because "
+                "every denominator on complete pairs is zero. Incomplete pairs are excluded. "
+                "The full group ranking is unavailable.")
 
 
 @dataclass(frozen=True)
@@ -128,6 +170,28 @@ class EvidenceLedger:
                          if request.original.required and request.corrected_spec is not None)
         return contracts
 
+    def required_records(self) -> dict[Metric, Evidence]:
+        measured: dict[Metric, Evidence] = {}
+        conflicting = set()
+        for key, record in self.records.items():
+            if (record.source != "measurement" or not record.required or record.spec is None
+                    or record.attempt_id != self.attempt_id or not key.startswith(record.key_prefix())):
+                continue
+            metric = record.metric()
+            if metric in measured and measured[metric] != record:
+                conflicting.add(metric)
+            measured[metric] = record
+        # A limitation cannot discharge contradictory results for the same obligation.
+        return {m: r for m, r in measured.items() if r.status != "undefined" or m not in conflicting}
+
+    def ratio_limitations(self) -> list[str]:
+        """Derive disclosures afresh in canonical specification order on every pass."""
+        return list(dict.fromkeys(note for _, record in sorted(self.required_records().items())
+                                  if (note := record.ratio_limitation())))
+
+    def mandatory_numeric_limitations(self) -> list[str]:
+        return [*self.numeric_limitations, *self.ratio_limitations()]
+
     def catalog(self) -> dict:
         catalog = {}
         for key, item in self.records.items():
@@ -194,7 +258,7 @@ def retry_review_context(previous: "Attempt", current: "Attempt") -> dict:
     context["omitted_identical_to_current"] = omitted
     context["historical_context_notice"] = (
         "Historical evidence IDs and mapping keys are not valid for citation. Mapping values identify current profiler evidence. "
-        "Cite only IDs from the current evidence catalog or issue new measurements.")
+        "Cite only report_refs from the current evidence catalog or issue new measurements.")
     return context
 
 
@@ -224,9 +288,7 @@ def describe_claim(claim: AggregateClaim | ScalarClaim) -> str:
             if grouping is None:
                 raise ValueError("Grouped results require a grouping contract.")
             def key_text(row):
-                return ", ".join(f"{column} = {key.kind} {json.dumps(key.value, ensure_ascii=False)}"
-                                 if key else f"{column} = missing"
-                                 for column, key in zip(grouping.columns, row.key))
+                return _group_key(grouping.columns, row)
             lines = [f"{claim.label}: {r.eligible} eligible of {r.source_rows} rows; "
                      f"{r.valid} valid and {r.unknown} unknown across included groups; {r.filter_unknown} unknown filter outcomes; {r.missing_key_rows} rows with missing keys; "
                      f"{r.omitted_groups} of {r.group_count} groups omitted."]
@@ -316,19 +378,17 @@ def check_claims(report: AnalystOutput, ledger: EvidenceLedger, frames: dict[str
         issues.append("Report narrative or hypothesis assessment is missing.")
     narrative_refs = {int(i) for i in REFERENCE.findall(report.final_report_markdown)}
     if narrative_refs != set(range(1, len(report.claims) + 1)):
-        issues.append("Narrative references must cover exactly the reported claims.")
+        issues.append(TextIssue.COVERAGE)
     for text in (report.final_report_markdown, report.hypothesis_validation, *report.material_limitations):
         remainder = REFERENCE.sub("", text)
         if re.search(r"\d|\[\[|\]\]", remainder) or any(int(i) > len(report.claims) for i in REFERENCE.findall(text)):
-            issues.append("Numeric literals and markers in report text must use valid claim references.")
+            issues.append(TextIssue.LITERALS)
             break
 
-    measured = {r.metric(): r for key, r in ledger.records.items()
-                if r.source == "measurement" and r.required and r.spec is not None
-                and r.attempt_id == ledger.attempt_id and key.startswith(r.key_prefix())}
+    measured = ledger.required_records()
     recomputed = {}
 
-    def verify_scalar(record):
+    def matches_recomputation(record: Evidence) -> bool:
         spec = record.spec
         if (spec is None or record.table != spec.table or spec.table not in frames
                 or record.fingerprint is None or record.fingerprint != ledger.source_fingerprints.get(spec.table)):
@@ -340,20 +400,23 @@ def check_claims(report: AnalystOutput, ledger: EvidenceLedger, frames: dict[str
             except (MeasurementError, ArithmeticError, TypeError, ValueError):
                 recomputed[spec] = None
         result = recomputed[spec]
-        if result is None or not result.defined or record.result != result:
+        if result is None or record.result != result or record.status != ("computed" if result.defined else "undefined"):
             return False
         if record.numerator is not None or record.denominator is not None:
             return (spec.grouping is None and spec.method in {"row_count", "missing_count"}
                     and count_and_population(result) == (record.numerator, record.denominator))
         return True
 
-    for metric in required_measurements | ledger.requested_measurements():
+    for metric in sorted(required_measurements | ledger.requested_measurements()):
         item = measured.get(metric)
-        if item is None or item.status != "computed":
+        if item is None or (item.status != "computed" and item.ratio_limitation() is None):
             issues.append("A required measurement did not complete successfully.")
             break
-        if not verify_scalar(item):
+        if not matches_recomputation(item):
             issues.append("A required scalar measurement differs from its specification or source.")
+
+    if report.numeric_limitations != ledger.mandatory_numeric_limitations():
+        issues.append("Mandatory numeric limitations differ from the profile or required measurements.")
 
     if any(request.original.required and request.corrected_by is None for request in ledger.invalid_requests.values()):
         issues.append("A required measurement request is invalid and has no matching correction.")
@@ -366,7 +429,7 @@ def check_claims(report: AnalystOutput, ledger: EvidenceLedger, frames: dict[str
             issues.append(f"Claim {i} lacks matching current aggregate evidence.")
             continue
         if isinstance(claim, ScalarClaim):
-            if record.spec != claim.spec or record.result != claim.result or not verify_scalar(record):
+            if record.spec != claim.spec or record.result != claim.result or not matches_recomputation(record):
                 issues.append(f"Claim {i} differs from the current verified scalar measurement.")
             continue
         expected_population = "joined_rows" if claim.table in ledger.join_audits else "analytical_rows"
@@ -377,7 +440,7 @@ def check_claims(report: AnalystOutput, ledger: EvidenceLedger, frames: dict[str
         if (record.spec is None or record.spec.grouping is not None
                 or record.spec.method != ("missing_count" if col is not None else "row_count")
                 or record.spec.population != claim.population or record.spec.filters or record.spec.column != col
-                or record.table != claim.table or not verify_scalar(record)):
+                or record.table != claim.table or not matches_recomputation(record)):
             issues.append(f"Claim {i} lacks matching current aggregate evidence.")
             continue
         counts = count_and_population(record.result)
@@ -415,6 +478,11 @@ class Attempt:
     review: Review | None = None
     issues: tuple[str, ...] | None = None
     error: str | None = None
+    selected_evidence: tuple[str, ...] = ()
+    revisions: list[dict] = field(default_factory=list)
+    primary_questions: tuple[str, ...] = ()
+    business_hypothesis: str = ""
+    cross_sheet_hypothesis: str = ""
 
     def review_payload(self) -> dict:
         charts = []
@@ -426,6 +494,11 @@ class Attempt:
                     continue  # The rejected proposal and deterministic failure are both included below.
         return {
             "attempt": self.evidence.attempt_id,
+            "primary_questions": self.primary_questions,
+            "business_hypothesis": self.business_hypothesis,
+            "cross_sheet_hypothesis": self.cross_sheet_hypothesis,
+            "selected_evidence": self.selected_evidence,
+            "revisions": self.revisions,
             "report": self.report.model_dump(mode="json") if self.report else None,
             "evidence": self.evidence.catalog(),
             "invalid_measurement_requests": {key: request.review_payload()
@@ -447,21 +520,29 @@ class Attempt:
             return None
         return CriticReport.model_validate_json(self.review.decision_json)
 
-    def publication_blocker(self) -> str | None:
+    def structural_blocker(self) -> str | None:
         if self.error:
             return self.error
+        if self.report is None or self.issues is None:
+            return "Required aggregate checks were not performed."
+        if self.issues:
+            return self.issues[0]
+        if self.report.join_limitations != self.evidence.join_limitations():
+            return "Mandatory join limitations differ from the reviewed audits."
+        if self.report.numeric_limitations != self.evidence.mandatory_numeric_limitations():
+            return "Mandatory numeric limitations differ from the profile or required measurements."
+        if self.report.population_limitations != self.evidence.population_limitations():
+            return "Mandatory population limitations differ from the current source population."
+        return None
+
+    def publication_blocker(self) -> str | None:
+        blocker = self.structural_blocker()
+        if blocker:
+            return blocker
         critic = self.paired_decision()
         if critic is None:
             return "No Critic decision is bound to the current report and evidence."
         if (not critic.approved or critic.structural_failures or any(f.severity == "block" for f in critic.findings)
                 or not 0 <= critic.score <= 1):
             return "The Critic decision does not authorize publication."
-        if self.report.join_limitations != self.evidence.join_limitations():
-            return "Mandatory join limitations differ from the reviewed audits."
-        if self.report.numeric_limitations != self.evidence.numeric_limitations:
-            return "Mandatory numeric limitations differ from the profile."
-        if self.report.population_limitations != self.evidence.population_limitations():
-            return "Mandatory population limitations differ from the current source population."
-        if self.issues is None:
-            return "Required aggregate checks were not performed."
-        return self.issues[0] if self.issues else None
+        return None

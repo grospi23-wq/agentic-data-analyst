@@ -137,12 +137,46 @@ class AggregateClaim(BaseModel):
         return f"{self.table}: {metric} ({self.unit})"
 
 
+class DraftChart(BaseModel):
+    """The application derives all chart content from the selected evidence."""
+    model_config = ConfigDict(extra="forbid", strict=True)
+    chart_type: Literal["bar", "line", "pie"]
+    evidence_refs: list[str] = Field(min_length=1, max_length=7)
+    group_series: Literal["measure", "share", "cumulative"] = "measure"
+
+
+class AnalystDraft(BaseModel):
+    """Model-authored fields. Only the application can construct an AnalystOutput."""
+    model_config = ConfigDict(extra="forbid", strict=True)
+    selected_evidence: list[str] = Field(description="Distinct current report_refs cited in the narrative.")
+    unsupported_claims: list[str] = Field(default_factory=list)
+    material_limitations: list[str] = Field(default_factory=list)
+    validation_notes: list[str]
+    hypothesis_validation: str
+    final_report_markdown: str
+    charts: list[DraftChart] = Field(default_factory=list)
+
+
+class CorrectedLine(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    target: str
+    text: str = Field(min_length=1)
+
+
+class DraftCorrection(BaseModel):
+    """Only the lines requested by the application may be supplied."""
+    model_config = ConfigDict(extra="forbid", strict=True)
+    base_digest: str
+    edits: list[CorrectedLine] = Field(min_length=1)
+    reason: str = Field(min_length=1)
+
+
 class AnalystOutput(BaseModel):
     claims: list[AggregateClaim | ScalarClaim] = Field(default_factory=list)
     unsupported_claims: list[str] = Field(default_factory=list, description="Unresolved material claims or required checks.")
 
     join_limitations: list[str] = Field(default_factory=list, description="Application-owned joined-row scope.")
-    numeric_limitations: list[str] = Field(default_factory=list, description="Application-owned numeric profiling scope.")
+    numeric_limitations: list[str] = Field(default_factory=list, description="Application-owned profile and measurement limitations.")
     population_limitations: list[str] = Field(default_factory=list, description="Application-owned source population scope.")
     material_limitations: list[str] = Field(
         default_factory=list, description="Every material caveat needed to interpret the report. Use claim references for quantities."
@@ -231,11 +265,12 @@ class MissionResult(TypedDict):
     join_audits: dict[str, JoinAudit]
     populations: dict[str, Population]
     profile_results: dict[str, ProfilerReport]
+    revision_history: list[dict]
 
 
 def mission_result(route: MissionRoute, source_error: str | None = None) -> MissionResult:
     return MissionResult(
         route=route, backend=None, preflight="failed" if source_error else "not_run", analysis_status="incomplete",
         validation_status="not_checked", critic_decision="unavailable", critic_score=None, presentation_status="skipped",
-        pptx_path=None, narrative="", reason=source_error, strategy=None, profile_results={}, populations={}, join_audits={}, join_failure=None,
+        revision_history=[], pptx_path=None, narrative="", reason=source_error, strategy=None, profile_results={}, populations={}, join_audits={}, join_failure=None,
     )

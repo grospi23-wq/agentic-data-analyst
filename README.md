@@ -44,10 +44,10 @@ The application resolves the section order into a `PresentationSpec` using revie
 To eliminate manual path configuration, the engine implements a dynamic resolver that scans both WSL and Windows host environments. It automatically locates datasets in common landing zones like `Downloads`, `Desktop`, and `Documents`, ensuring a "plug-and-play" experience for the user.
 
 ## 🤖 The Multi-Agent Pipeline
-The analysis is orchestrated by four model-backed agents (single-sheet CDO, multi-sheet CDO, Analyst, Critic), followed by deterministic presentation generation:
+The analysis uses the appropriate CDO, the Analyst, an optional text correction and the independent Critic before deterministic presentation generation.
 * **Chief Data Officer (CDO):** Defines high-level strategy and join maps (single-sheet and multi-sheet variants).
 * **Senior Analyst:** Explores hypotheses with `execute_python_analysis` and cites independently recomputed `measure_table` results for quantitative findings, grouped comparisons and descriptive statistics.
-* **Self-Validation Pass:** A second Analyst call acting as an internal checklist for tautologies, noise correlations, and missing business impact — before the Critic sees the draft.
+* **Validation and correction** run before independent review. Only localized text defects can trigger a single tool-free correction request.
 * **Critic Auditor:** Ruthless evaluator blocking structural failures (math errors, ID misuse, hallucinations).
 * **Deterministic Presentation (no model):** Application code orders the reviewed sections (title, hypothesis, report, aggregates, charts, limitations), then renders, re-validates and atomically publishes the PPTX.
 
@@ -261,17 +261,43 @@ establish an exact total. The meaning of the column and its currency require sou
 ### Validation and publication
 
 Each synthesis attempt starts with an isolated copy of the loaded tables. An application-generated
-attempt ID scopes evidence. The Critic receives the complete self-reviewed report, aggregate evidence,
-profiler context and deterministic check failures. The application binds its decision to a digest of
-the exact report, attempt, evidence and checks. Later drafts require a fresh review. Critic scores
+attempt ID scopes evidence. The application compiles the Analyst draft and independently
+checks required measurements, citations, source integrity, charts and profile availability.
+A clean draft goes directly to the Critic. Structural failures leave the Critic decision
+unavailable and block publication. The existing isolated retry path carries forward mandatory
+measurement contracts and invalid requests even when the associated finding disappears.
+
+Only literal digits in report text and missing narrative coverage of already selected evidence
+qualify for targeted correction. Every issue must qualify. The correction agent gets just the
+affected lines, relevant measurements, required citations and a draft digest. It can replace
+only those lines and append a finding for each omitted citation. The application preserves
+existing citation order, all selections, charts, unsupported items and mandatory limitations.
+The agent has no analytical tools. The SDK allows one request per synthesis attempt with
+output and HTTP retries disabled. Every corrected candidate is compiled and checked again.
+A failed correction cannot trigger a second correction in the same attempt.
+
+The mission result exposes `revision_history`. It records correction outcomes and compares
+successive drafts, including fresh attempts. Findings are nonempty narrative lines. Exact
+moves are ignored, repeated lines are counted, and a rewrite appears as a removal and an
+addition. For comparisons across attempts, equivalent evidence is matched by specification,
+source fingerprint and display unit. Historical IDs never authorize citations. These changes
+describe text and evidence, without certifying semantic equivalence.
+
+The Critic receives the eligible report, aggregate evidence, profile context and revision
+history. The application binds its decision to a digest of the exact report, attempt,
+revision history, evidence and checks. Later drafts require a fresh review. Critic scores
 must be finite and in [0, 1]. A block finding or structural failure normalizes approval to rejection;
 the existing score caps and separate insight-value framework still apply.
 
-The measurement tool measures the reconciled source frame, or an audited joined-row frame. Supply
-`measure_table(table, measurement=...)` and copy its returned `claim` (the single container of spec and result for computed measurements) with its attempt-local ID.
+The measurement tool measures the reconciled source frame or an audited joined-row frame. With
+`measure_table(table, measurement=...)`, inspect the specification and result in the returned
+`claim`. Select the issued `report_refs` string for the finding. The application builds the
+claim directly from the current ledger during compilation.
 Failed, invalid and undefined responses return `spec`, `result` and `allowed_corrections` at the top level and a null `claim`.
 Existing calls with just a table or missing column retain the legacy count/percentage contract
-and two-decimal percentage display. New claims carry a validated specification and result;
+and two-decimal percentage display. The profiler and legacy calls issue separate `:count` and
+`:percent` references for the same record. Zero eligible rows allow only the count. Typed
+measurements have one reference with the original unit and scale. Each carries a validated specification and result, and
 numeric strings preserve precision through JSON, review and publication.
 
 * Basic methods are row_count, filtered_count, missing_count, nonmissing_count, missing_percent,
@@ -304,8 +330,8 @@ numeric strings preserve precision through JSON, review and publication.
   tool returns the explicit allowed completions. It also recognizes a single group column
   or a single filter supplied without its list wrapper. A matching subsequent call binds
   the original request ID to the chosen contract, including across retries. A mandatory
-  call requires a mandatory correction. Every established mandatory contract must compute
-  successfully in the publishing attempt. Guessed methods, operands or renamed columns
+  call requires a mandatory correction. Every established mandatory contract must be repeated
+  and independently verified in the publishing attempt. Guessed methods, operands or renamed columns
   cannot discharge unresolved obligations. Mark optional exploration before the request.
 
 #### Verified ratios of sums
@@ -377,6 +403,15 @@ break display ties. `limit` selects 1–20 rows (default 7) and the result count
 An absent population or an undefined group prevents a verified ranking. Distinct business
 entities are never inferred. Use original tables for fan-out-sensitive source measures.
 
+One undefined result can satisfy a mandatory measurement as a limitation. An unfiltered
+`ratio_of_sums` ranking with `complete_pairs` must have no explicit comparison, missing
+keys or omitted groups. At least one group must be defined. Each undefined group must have
+complete pairs with every paired denominator equal to zero. The application independently
+recomputes the full result and includes the affected keys and reason in the reviewed limitations.
+The result remains unavailable for claims, charts and partial rankings. Other undefined
+mandatory results block publication. The Critic reviews the original CDO questions and
+hypotheses alongside the report and must reject unresolved material questions.
+
 For `contribution` and `pareto`, shares divide each group by the sum across **all included
 groups**, including omitted ranks. These views accept additive counts or sums of nonnegative
 observations, with a strictly positive total. Pareto additionally reports the running share
@@ -430,7 +465,7 @@ Use synthetic or authorized data and return only the aggregate needed for the qu
 Exploration can investigate methods beyond the deterministic catalog. Publication requires
 a supported claim from the trusted, independently recomputed measurement path.
 
-For a chart supply one-based `claim_refs` and omit `data_points`. For one grouped claim
+For a chart supply `chart_type` and one to seven distinct selected `evidence_refs`. For one grouped claim
 choose `group_series` of `measure`, `share` or `cumulative`. The application builds all
 points from the reviewed evidence. To chart top-N, set the measurement limit to at most
 seven. The renderer checks both the native cache and the editable workbook. Bars support
@@ -448,8 +483,16 @@ contrasts even when each individual value is close. Full verified text keeps its
 precision, and chart slides disclose the graphical precision. Unrepresentable values
 remain suitable for text. Pie and line proposals with incompatible semantics fail validation.
 
-The report references each claim with a one-based marker such as `[[1]]`. The application expands
-the marker into the measured population, value and supporting counts. Unresolved material claims,
+The Analyst returns an `AnalystDraft`. List each chosen reference
+once in `selected_evidence` and cite it in the narrative, for example `[[ev:7KM4T3NW2H6QX5RP]]`.
+The hypothesis and material limitations can cite the same selections. References derive from
+the complete issued evidence ID and remain stable across edits within that attempt. A retry
+requires fresh references. Ambiguous, unavailable, historical or positional citations block publication.
+
+The compiler converts each candidate once into the existing `AnalystOutput` contract.
+Only this internal report uses numbered markers and chart positions. The Critic decision binds
+the selection order, full evidence IDs, compiled report and independent checks. The application
+expands each marker into the measured population, value and supporting counts. Unresolved material claims,
 unavailable required profiles, unreferenced numeric literals in report text, and mismatched chart points
 block publication. Each chart point must match a claim's canonical label and value. The Critic sees
 both the proposed chart and its publication version with an application-generated caption.

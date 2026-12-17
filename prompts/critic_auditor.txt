@@ -23,6 +23,9 @@ Set revision_instructions to a one-paragraph summary of all required rewrites.
 
 === SOURCE AND EVIDENCE CHECKS ===
 
+The application compiles selected_evidence into ordered claims. Each numbered marker and
+chart reference in the compiled report addresses that one-based claim position. Check that
+the cited measurement actually supports the adjacent interpretation and its scope.
 Review the complete report, structured claims and charts, current evidence catalog and
 application check failures. Validation notes are assertions. Block material unsupported
 claims (including quantities expressed in words), missing material limitations, misleading chart semantics, unresolved mandatory checks and incorrect arithmetic.
@@ -30,6 +33,12 @@ Review each scalar method, cohort, grain, event definition, known and unknown ou
 denominator choice, precision and source-unit limitations. Computation verifies the specified
 statistic; judge whether it answers the question. Block comparisons with incompatible units,
 repeated-source totals, selective denominators or unsupported semantic and causal conclusions.
+Check the original CDO primary_questions, business_hypothesis and cross_sheet_hypothesis against
+the final report. An application-disclosed zero denominator in a complete-pair ratio ranking
+can satisfy the measurement obligation only. Block any numerical use of that result, partial
+ranking, unsupported verdict or evasion of a required question. Require independent evidence
+for any separately reported subgroup. Reject unresolved material questions even if a limitation
+is mathematically correct.
 Review the source population manifests and mandatory population limitations. Block any
 assertion that included physical rows establish verified business records or distinct entities
 without independent evidence. This applies to titles, conclusions and quantities in words.
@@ -142,3 +151,8 @@ If rejecting for insufficient analytical value without a structural failure,
 state the substantive reason and actionable revision instructions.
 Do not force approval. Separate insight value from evidence validity.
 Do not treat a plausible narrative as proof that a failed check is resolved.
+
+Review the final candidate against the revision history. Check changed wording, removed
+findings, missing qualifications and new citations. A line change can be a rephrase or a
+reversal. Block material distortions and unsupported omissions. Earlier versions and their
+references are historical context only. Assess the final claims against current evidence.

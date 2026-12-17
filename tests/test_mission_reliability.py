@@ -16,8 +16,9 @@ import missions
 import pptx_renderer
 from execution_backend import AsyncSandbox, LocalExecBackend
 from memory_manager import MemoryManager
+from lib.report_compiler import evidence_ref
 from schema import (
-    AggregateClaim, AnalysisStrategy, AnalystOutput, CriticReport, JoinInstruction, MultiSheetStrategy,
+    AnalysisStrategy, AnalystDraft, DraftChart, CriticReport, JoinInstruction, MultiSheetStrategy,
     SheetAnalysisPlan, SpecialistType, mission_result,
 )
 from service_layer import run_analysis_pipeline
@@ -76,6 +77,26 @@ def sources(tmp_path):
             "multi": str(multi), "sql": f"sqlite:///{db}"}
 
 
+def draft_for(ref, text="Measurement", *, chart=None, series="measure"):
+    return AnalystDraft(
+        selected_evidence=[ref], final_report_markdown=f"{text} [[{ref}]]",
+        hypothesis_validation="Descriptive only.", validation_notes=["Review assertion."],
+        charts=[DraftChart(chart_type=chart, evidence_refs=[ref], group_series=series)] if chart else [],
+    )
+
+
+def corrupt_compiled(monkeypatch, change):
+    """Exercise independent validation even though agents cannot submit raw claims anymore."""
+    compile_report = missions.compile_report
+
+    def corrupt(draft, ledger):
+        report = compile_report(draft, ledger)
+        change(report)
+        return report
+
+    monkeypatch.setattr(missions, "compile_report", corrupt)
+
+
 @pytest.fixture
 def runtime(tmp_path, monkeypatch):
     monkeypatch.setenv("EXECUTION_BACKEND", "local")
@@ -102,7 +123,7 @@ def runtime(tmp_path, monkeypatch):
                                           purpose="Describe sales by region.", output_grain="left_row", preserve="all_left")],
         cross_sheet_hypothesis="Compare regional sales.",
     )
-    report = AnalystOutput(validation_notes=["Synthetic fixture."], hypothesis_validation="Inconclusive.",
+    report = AnalystDraft(selected_evidence=[], validation_notes=["Synthetic fixture."], hypothesis_validation="Inconclusive.",
                            final_report_markdown="Sample report.")
     mocks = []
     for agent, output in [(missions.orchestrator_agent, single), (missions.multi_orchestrator_agent, multi),
@@ -115,17 +136,23 @@ def runtime(tmp_path, monkeypatch):
         key = next(k for k, v in deps.evidence.records.items()
                    if v.source == "profiler" and v.table == "Sales" and v.missing_column is None)
         output = report.model_copy(deep=True)
-        output.final_report_markdown += " [[1]]"
-        output.claims = [AggregateClaim(table="Sales", unit="count", numerator=2, denominator=2,
-                                        value=2, evidence_id=key)]
+        ref = evidence_ref(key) + ":count"
+        output.final_report_markdown += f" [[{ref}]]"
+        output.selected_evidence = [ref]
         return SimpleNamespace(output=output)
 
     mocks[2].side_effect = supported_report
+    correction = AsyncMock(side_effect=AssertionError("Unexpected correction request."))
+    monkeypatch.setattr(missions, "correction_agent", SimpleNamespace(run=correction))
+    mocks.append(correction)
+    validate = Mock(wraps=missions._validate_candidate)
+    monkeypatch.setattr(missions, "_validate_candidate", validate)
     # Spy on the real presentation stage; the implementation still runs.
     presentation = AsyncMock(wraps=missions._shared_phase6_formatting)
     monkeypatch.setattr(missions, "_shared_phase6_formatting", presentation)
     yield SimpleNamespace(single=mocks[0], multi=mocks[1], analyst=mocks[2], critic=mocks[3],
-                          presentation=presentation, agents=mocks, memory=memory_path)
+                          correction=correction, validate=validate, presentation=presentation,
+                          agents=mocks, memory=memory_path)
     cloud.assert_not_called()
 
 
@@ -145,8 +172,9 @@ async def test_actual_routes(kind, sources, runtime):
     assert len(Presentation(result["pptx_path"]).slides) == 5
     assert result["reason"] is None and result["narrative"] == "Critic-reviewed interpretation\n\nSample report. Sales: rows (count): 2 (2/2)"
     assert set(result["profile_results"]) == {"Sales"}
-    deps, validation_deps = [call.kwargs["deps"] for call in runtime.analyst.await_args_list]
-    assert deps is validation_deps
+    runtime.analyst.assert_awaited_once()
+    runtime.correction.assert_not_called()
+    deps = runtime.analyst.await_args.kwargs["deps"]
     assert set(deps.namespace["dfs"]) == ({"Sales", "Regions", "Joined sales"} if relational else {"Sales"})
     await deps.executor.run("total = dfs['Sales']['amount'].sum()", deps.namespace)
     assert await deps.executor.run("total", deps.namespace) == "7"

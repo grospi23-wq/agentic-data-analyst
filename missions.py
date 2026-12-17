@@ -12,6 +12,7 @@ import pickle
 import logfire
 import pandas as pd
 import numpy as np
+from pydantic_ai.usage import UsageLimits
 from tempfile import TemporaryDirectory
 from urllib.parse import unquote, urlsplit
 from uuid import uuid4
@@ -20,7 +21,7 @@ from types import MappingProxyType
 from typing import Dict, List, cast, Tuple
 from generated_modules.data_profiler import ProfilerReport, get_full_profile
 from schema import (
-    SheetAnalysisPlan, SpecialistType, AnalystOutput, MultiSheetStrategy, CriticReport,
+    SheetAnalysisPlan, SpecialistType, AnalystDraft, MultiSheetStrategy, CriticReport,
     MissionRoute, MissionResult, PresentationSpec, mission_result,
 )
 from lib.ui_bridge import UIBridge 
@@ -32,6 +33,7 @@ from agents import (
     openrouter_provider,
     orchestrator_agent,
     analyst_agent,
+    correction_agent,
     critic_agent,
     multi_orchestrator_agent,
     load_prompt,
@@ -51,7 +53,9 @@ from lib.joins import JoinBatch, JoinError, run_join_plan
 from lib.population import PopulationError, PopulationOverrides, frame_digest
 from lib.profile_payload import model_profile
 from lib.presentation import default_layout, resolve_layout, reviewed_sections
-from lib.validation import Attempt, EvidenceLedger, Metric, Review, check_claims, render_claims, retry_review_context
+from lib.report_compiler import CompilationError, compile_report, draft_catalog, unpublished_draft
+from lib.revision import apply_correction, correction_request, revision_diff
+from lib.validation import Attempt, EvidenceLedger, Metric, Review, TextIssue, check_claims, render_claims, retry_review_context
 from execution_backend import CodeExecutionBackend
 from sqlalchemy import text
 
@@ -82,26 +86,24 @@ def _load_specialist_prompt(specialist_type: SpecialistType) -> str:
     return Path("prompts/specialists/GENERAL.txt").read_text(encoding="utf-8").strip()
 
 
-_SELF_VALIDATION_TEMPLATE = load_prompt("self_validation")
 _ANALYST_RETRY_TEMPLATE = load_prompt("analyst_retry")
 
 
-async def _self_validate_report(report: AnalystOutput, analyst_deps: AnalystDeps, schema_context: str) -> AnalystOutput:
-    """Performs a self-reflection pass to catch trivial errors before the Critic audit."""
-    prompt = pb.build_self_validation_prompt(
-        template=_SELF_VALIDATION_TEMPLATE,
-        schema_context=schema_context,
-        validation_notes=report.validation_notes,
-        draft_narrative=report.final_report_markdown
-    )
-    prompt += "\nStructured draft fields and current evidence:\n" + json.dumps({
-        "draft": report.model_dump(mode="json", exclude={"validation_notes", "final_report_markdown"}),
-        "evidence": analyst_deps.evidence.catalog(),
-        "population_limitations": analyst_deps.evidence.population_limitations(),
-        "join_audits": {n: a.model_dump() for n, a in analyst_deps.evidence.join_audits.items()},
-    })
-    result = await analyst_agent.run(prompt, deps=analyst_deps)
-    return result.output
+def _validate_candidate(attempt: Attempt, draft: AnalystDraft, frames: dict[str, pd.DataFrame],
+                        required: set[Metric], missing_profile: bool) -> None:
+    """Compile and independently verify every candidate against the same trusted frames."""
+    attempt.selected_evidence = tuple(draft.selected_evidence)
+    issues: list[str] = []
+    try:
+        attempt.report = compile_report(draft, attempt.evidence)
+    except CompilationError as exc:
+        issues.append(str(exc))
+        attempt.report = unpublished_draft(draft, attempt.evidence)
+    issues.extend(check_claims(attempt.report, attempt.evidence, frames, required))
+    if missing_profile:
+        issues.append("A requested table profile is unavailable.")
+    # Report the blocking cause first when the draft also has repairable text issues.
+    attempt.issues = tuple(sorted(issues, key=lambda issue: isinstance(issue, TextIssue)))
 
 
 async def _profile_sheet_async(
@@ -237,11 +239,16 @@ async def _shared_phase5_synthesis(
     # Only round-trip process-owned, freshly loaded frames. Pandas deep copies share object cells.
     snapshot = pickle.dumps(deps.dfs, protocol=pickle.HIGHEST_PROTOCOL)
     required_measurements: set[Metric] = set()
+    missing_profile = any(plan.should_profile and plan.sheet_name not in profiles for plan in strategy.per_sheet_plans)
     previous = None
+    last_draft = None
     for number in range(1, 5):
-        attempt = Attempt()
+        attempt = Attempt(primary_questions=tuple(strategy.primary_questions),
+                          business_hypothesis=strategy.business_hypothesis,
+                          cross_sheet_hypothesis=strategy.cross_sheet_hypothesis)
         if previous is not None:
             attempt.evidence.invalid_requests = previous.evidence.invalid_requests.copy()
+            attempt.revisions = previous.revisions.copy()
         attempt.evidence.join_audits = deps.evidence.join_audits.copy()
         attempt.evidence.populations = deps.evidence.populations.copy()
         attempt.evidence.source_fingerprints = deps.evidence.source_fingerprints.copy()
@@ -268,32 +275,51 @@ async def _shared_phase5_synthesis(
             )
         repeat = [json.loads(key) for key in sorted(required_measurements)]
         prompt += "\nMeasurements to repeat in this attempt: " + json.dumps(repeat)
-        prompt += "\nCurrent evidence:\n" + json.dumps(attempt.evidence.catalog())
+        prompt += "\nCurrent evidence:\n" + json.dumps(draft_catalog(attempt.evidence))
         if bridge:
             await bridge.emit(5, "Synthesis", "running", f"Analysis attempt {number}/4.")
         stage = "Analyst"
+        draft = None
         try:
-            draft = (await analyst_agent.run(prompt, deps=current)).output
-            attempt.report = AnalystOutput.model_validate(draft.model_dump())
-            stage = "Self-validation"
-            revised = await _self_validate_report(attempt.report, current, schema_context)
-            attempt.report = AnalystOutput.model_validate(revised.model_dump())
-            attempt.report.join_limitations = attempt.evidence.join_limitations()
-            attempt.report.population_limitations = attempt.evidence.population_limitations()
-            attempt.report.numeric_limitations = list(attempt.evidence.numeric_limitations)
+            initial_output = (await analyst_agent.run(prompt, deps=current)).output
+            draft = AnalystDraft.model_validate(initial_output.model_dump())
             stage = "Aggregate validation"
-            issues = check_claims(attempt.report, attempt.evidence, deps.dfs, required_measurements)
-            if any(plan.should_profile and plan.sheet_name not in profiles for plan in strategy.per_sheet_plans):
-                issues.append("A requested table profile is unavailable.")
-            attempt.issues = tuple(issues)
-            stage = "Critic"
-            digest = attempt.digest()
-            review = json.dumps({"profiler": profiles, **attempt.review_payload()})
-            decision = (await critic_agent.run(review)).output
-            valid_decision = CriticReport.model_validate(decision.model_dump())
-            attempt.review = Review(digest, valid_decision.model_dump_json())
+            if last_draft is not None:
+                prior, ledger = last_draft
+                attempt.revisions.append({"stage": "retry", "attempt": number,
+                                          **revision_diff(prior, draft, ledger, attempt.evidence)})
+            _validate_candidate(attempt, draft, deps.dfs, required_measurements, missing_profile)
+
+            if (attempt.report is not None and attempt.issues
+                    and all(isinstance(issue, TextIssue) for issue in attempt.issues)):
+                stage = "Targeted correction"
+                request = correction_request(draft, attempt.report)
+                change: dict = {"stage": "correction", "attempt": number, "issues": attempt.issues,
+                                "before": request["base_digest"], "status": "failed"}
+                attempt.revisions.append(change)
+                response = await correction_agent.run(
+                    json.dumps(request, ensure_ascii=False),
+                    usage_limits=UsageLimits(request_limit=1, tool_calls_limit=0),
+                )
+                revised = apply_correction(draft, request, response.output)
+                change.update(revision_diff(draft, revised, attempt.evidence, attempt.evidence))
+                draft = revised
+                stage = "Aggregate revalidation"
+                _validate_candidate(attempt, draft, deps.dfs, required_measurements, missing_profile)
+                change.update(reason=response.output.reason, status="invalid" if attempt.issues else "validated",
+                              remaining_issues=attempt.issues)
+
+            if attempt.structural_blocker() is None:
+                stage = "Critic"
+                digest = attempt.digest()
+                review = json.dumps({"profiler": profiles, **attempt.review_payload()})
+                decision = (await critic_agent.run(review)).output
+                valid_decision = CriticReport.model_validate(decision.model_dump())
+                attempt.review = Review(digest, valid_decision.model_dump_json())
         except Exception:
             attempt.error = f"{stage} failed on attempt {number}."
+            if draft is not None and attempt.report is None:
+                attempt.report = unpublished_draft(draft, attempt.evidence)
             if attempt.issues is None and any(r.source == "measurement" and r.required and r.status != "computed"
                                               for r in attempt.evidence.records.values()):
                 attempt.issues = ("A required measurement did not complete successfully.",)
@@ -305,6 +331,8 @@ async def _shared_phase5_synthesis(
         if not blocker:
             return attempt
         required_measurements.update(attempt.evidence.requested_measurements())
+        if draft is not None:
+            last_draft = (draft, attempt.evidence)
         previous = attempt
     return attempt
 
@@ -567,6 +595,7 @@ async def _mission(route: MissionRoute, source: str, target_sheet: str | None, b
         else:
             attempt = await _relational_analysis(discovery, deps, expected, result, bridge)
 
+        result["revision_history"] = attempt.revisions
         artifact = None
         if attempt.publication_blocker() is None:
             strategy = result["strategy"]
@@ -591,6 +620,8 @@ async def _mission(route: MissionRoute, source: str, target_sheet: str | None, b
                 result["analysis_status"] = "rejected"
         else:
             result["narrative"] = "Critic-reviewed interpretation\n\n" + result["narrative"]
+            for limitation in attempt.evidence.ratio_limitations():
+                result["narrative"] += "\n\n" + limitation
             result["analysis_status"] = "completed"
             if artifact:
                 result.update(pptx_path=artifact, presentation_status="generated")

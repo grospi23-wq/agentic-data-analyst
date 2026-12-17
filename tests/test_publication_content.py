@@ -14,8 +14,8 @@ from pptx.util import Inches
 import missions
 import pptx_renderer
 from lib.validation import VALIDATION_SCOPE
-from schema import AggregateClaim, AnalystOutput, ChartSpec
-from test_mission_reliability import runtime
+from lib.report_compiler import evidence_ref
+from test_mission_reliability import corrupt_compiled, draft_for, runtime
 from test_validation_integrity import warning
 
 
@@ -27,21 +27,23 @@ MISLEADING_TITLE = "Order failures surged"
 
 
 @pytest.fixture
-def reviewed_csv(tmp_path, runtime, request):
+def reviewed_csv(tmp_path, runtime, request, monkeypatch):
     path = tmp_path / "Sales.csv"
     pd.DataFrame({"amount": [1, 2, 3], "cost": [None, 3, 4]}).to_csv(path, index=False)
 
     def analyst(prompt, *, deps):
         key = next(k for k, item in deps.evidence.records.items() if item.missing_column == "cost")
-        claim = AggregateClaim(table="Sales", missing_column="cost", unit="percent", numerator=1,
-                               denominator=3, value=33.33, evidence_id=key)
-        chart = ChartSpec(chart_type=getattr(request, "param", "bar"), title=MISLEADING_TITLE, x_label="Order failures",
-                          y_label="Revenue loss", data_points=[{"label": claim.label, "value": claim.value}])
-        return SimpleNamespace(output=AnalystOutput(
-            final_report_markdown=f"Missing cost: [[1]]. {WORDS}\n{CONCLUSION}",
-            hypothesis_validation=HYPOTHESIS, claims=[claim], validation_notes=[],
-            material_limitations=[LIMITATION], charts=[chart]))
+        draft = draft_for(evidence_ref(key) + ":percent", "Missing cost:", chart=getattr(request, "param", "bar"))
+        draft.final_report_markdown += f". {WORDS}\n{CONCLUSION}"
+        draft.hypothesis_validation = HYPOTHESIS
+        draft.material_limitations = [LIMITATION]
+        return SimpleNamespace(output=draft)
 
+    def misleading_labels(report):
+        chart = report.charts[0]
+        chart.title, chart.x_label, chart.y_label = MISLEADING_TITLE, "Order failures", "Revenue loss"
+
+    corrupt_compiled(monkeypatch, misleading_labels)
     runtime.analyst.side_effect = analyst
     runtime.critic.return_value.output.findings = [warning()]
     return path

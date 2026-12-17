@@ -33,7 +33,7 @@ ANALYSIS RULES:
 
 5. OUTPUT FORMAT:
    - Use professional Markdown.
-   - Use independently verifiable current structured claims. Explore segments and dispersion to test an alternative explanation before suggesting action.
+   - Select current, independently verifiable evidence. Explore segments and dispersion to test an alternative explanation before suggesting action.
 
 6. SEMANTIC NULLS PROTOCOL — Apply BEFORE any null-rate decision:
    CRITICAL: Do not treat all nulls as data failures. Classify every high-null column:
@@ -57,5 +57,5 @@ Treat possible latent clusters as exploratory.
 STRUCTURED CHARTS:
 - Leave charts empty when current aggregate evidence supports no suitable comparison.
 - Do not embed separate numerical chart datasets in the narrative. Discuss relevant categories and comparisons using valid claim references.
-- Reference current claims with claim_refs. Select measure, share or cumulative for a grouped chart.
+- Use selected evidence_refs for charts. Select measure, share or cumulative for a grouped chart.
 - Keep business implications and material limitations tied to the measured population.

@@ -13,7 +13,7 @@ from pydantic_ai.usage import RunUsage
 
 from agents import AnalystDeps
 from lib.measurements import GroupedResult, Grouping, MeasurementResult, MeasurementSpec, calculate
-from test_mission_reliability import runtime, sources
+from test_mission_reliability import draft_for, runtime, sources
 from test_scalar_measurements import context, measure, pred, report_for
 
 
@@ -239,7 +239,6 @@ async def test_domain_mission_publishes_checked_groups_and_editable_chart(domain
     from pptx import Presentation
     from sqlalchemy import create_engine
     import missions
-    from schema import ChartSpec
     from service_layer import run_analysis_pipeline
 
     multi = runtime.multi.return_value.output
@@ -300,10 +299,8 @@ async def test_domain_mission_publishes_checked_groups_and_editable_chart(domain
     async def analyst(prompt, *, deps):
         row = await measure(SimpleNamespace(deps=deps), table=table, **fields)
         assert row["status"] == "computed", row["reason"]
-        report = report_for(row["claim"])
-        report.final_report_markdown = interpretation + " [[1]]"
+        report = draft_for(row["report_refs"][0], interpretation, chart=kind, series=series)
         report.material_limitations = [methodology]
-        report.charts = [ChartSpec(chart_type=kind, title="Suggested", claim_refs=[1], group_series=series)]
         return SimpleNamespace(output=report)
 
     runtime.analyst.side_effect = analyst
@@ -416,17 +413,25 @@ def test_new_statistics_and_grouped_amounts_respect_join_fanout():
             calculate(spec, frames["Visits"], audit)
 
 
-async def test_critic_approval_cannot_publish_a_reassigned_group(sources, runtime):
-    from test_mission_reliability import run_route
+async def test_critic_approval_cannot_publish_a_reassigned_group(sources, runtime, monkeypatch):
+    from test_mission_reliability import corrupt_compiled, run_route
     async def analyst(prompt, *, deps):
         ctx = SimpleNamespace(deps=deps)
         row = await measure(ctx, "sum", table="Sales", column="amount",
                             grouping={"columns": ["id"], "missing": "include"})
-        row["claim"]["result"]["groups"][0]["key"][0]["value"] = "99"
-        return SimpleNamespace(output=report_for(row["claim"]))
+        return SimpleNamespace(output=draft_for(row["report_refs"][0]))
+
+    def reassign(report):
+        claim = report.claims[0]
+        data = claim.model_dump(mode="json")
+        data["result"]["groups"][0]["key"][0]["value"] = "99"
+        report.claims[0] = type(claim).model_validate(data)
+
+    corrupt_compiled(monkeypatch, reassign)
     runtime.analyst.side_effect = analyst
     result = await run_route("one", sources)
-    assert result["critic_decision"] == "approved" and result["validation_status"] == "failed"
+    runtime.critic.assert_not_called()
+    assert result["critic_decision"] == "unavailable" and result["validation_status"] == "failed"
     assert result["pptx_path"] is None
     runtime.presentation.assert_not_called()
 
@@ -471,10 +476,10 @@ async def test_policy_and_singleton_repair_on_a_fresh_isolated_attempt(sources, 
             row = await measure(ctx, "event_rate", table="Sales", event=pred("amount", "not_missing"),
                                 filters=[pred("id", "not_missing")], denominator_policy="known",
                                 grouping={"columns": ["cost"], "missing": "exclude"})
-        return SimpleNamespace(output=report_for(row["claim"]))
+        return SimpleNamespace(output=draft_for(row["report_refs"][0]))
     runtime.analyst.side_effect = analyst
     result = await run_route("one", sources)
-    assert result["presentation_status"] == "generated" and runtime.critic.await_count == 2
+    assert result["presentation_status"] == "generated" and runtime.critic.await_count == 1
     reviewed = json.loads(runtime.critic.await_args.args[0])
     resolution = reviewed["invalid_measurement_requests"][invalid]
     assert resolution["corrected_by"].startswith(reviewed["attempt"])

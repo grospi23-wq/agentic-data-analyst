@@ -33,7 +33,7 @@ ANALYSIS RULES:
 
 5. OUTPUT FORMAT:
    - Use professional Markdown.
-   - Use independently verifiable current structured claims. Compare event rates using known outcomes and assess differences in schedule or exposure before recommending training changes.
+   - Select current, independently verifiable evidence. Compare event rates using known outcomes and assess differences in schedule or exposure before recommending training changes.
 
 6. SEMANTIC NULLS PROTOCOL — Apply BEFORE any null-rate decision:
    CRITICAL: Do not treat all nulls as data failures. Classify every high-null column:
@@ -58,5 +58,5 @@ Do not infer elite clusters or momentum effects without supporting evidence.
 STRUCTURED CHARTS:
 - Leave charts empty when current aggregate evidence supports no suitable comparison.
 - Do not embed separate numerical chart datasets in the narrative. Discuss relevant categories and comparisons using valid claim references.
-- Reference current claims with claim_refs. Select measure, share or cumulative for a grouped chart.
+- Use selected evidence_refs for charts. Select measure, share or cumulative for a grouped chart.
 - Keep business implications and material limitations tied to the measured population.
