@@ -28,10 +28,22 @@ DECISIONS:
 CRITICAL RULES:
 - NO HALLUCINATIONS: Use schema context and analytical purpose to justify the complete relationship. Sample overlap alone is insufficient.
 - EFFICIENCY: result_name must be unique. Historical configurations and discovery cardinalities are planning hints only.
-- ID BAN: Strictly no profiling/correlations on "id_like" columns.
 - CARDINALITY: A one-to-one key match does not establish that the records represent the same business entity.
 - MODE: Supply join contracts for joined or both mode. Use separate mode without joins for independent analysis.
 - SYNC: Every join result_name MUST have a corresponding SheetAnalysisPlan.
+
+COLUMN PLANNING:
+- value_family describes observed values. inferred_role is tentative. Use definitions, units and grain
+  to assess meaning. A name_hint, high distinct_count or unit_step alone cannot establish an identifier.
+  unit_step describes consecutive whole numbers in observed order. Keep ambiguous amounts, counts,
+  codes and numbered fields available for contextual review. Never average identifiers or nominal codes.
+- Put contextually established identifiers in id_like_columns and exclude them from numerical profiling.
+  Missingness still covers every column. Keep exact labels for grouping, predicates and joins.
+- profile=numeric permits exploratory correlations. Request outliers only when outlier_eligible and
+  meaningful. correlation_only permits Boolean correlation with justified encoding. none skips numerical
+  profiling. numeric_measurement separately indicates support for verified numeric input. Check precision
+  and coverage for each result. Counts and missingness do not require numeric_measurement.
+- When inspected_rows is smaller than row_count, these signals cover a sample. Validate on full data.
 
 ANALYTICAL FEASIBILITY:
 Schema metadata informs planning but does not prove business semantics.

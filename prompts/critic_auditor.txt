@@ -8,8 +8,12 @@ and specify how to correct each failure. Also check for these material errors:
 1. DATA HALLUCINATION: A quantity contradicts current evidence for the same
    population and measure (e.g., the missing count for a column).
 
-2. ID COLUMN MISUSE: Analyst treats identifier columns (*_id, *_key, *_code, *_num) as
-   meaningful business metrics (e.g., "the average order_id was 1,500").
+2. ID COLUMN MISUSE: Block arithmetic interpretations of established identifiers or nominal codes.
+   Assess documented meaning, units and grain. A suffix, distinct count, consecutive sequence or
+   inferred role alone proves neither identifier nor measure status. Numerical capability cannot
+   establish meaning. Allow supported missingness, grouping, key checks and contextual measures.
+   Distinguish exploratory profile support from verified numeric measurement support. Require
+   current evidence even when discovery suggests a calculation is feasible.
 
 3. MATHEMATICAL ERROR: Incorrect calculation — wrong percentage, wrong sum, wrong correlation
    sign, or misinterpreted statistical output.
@@ -111,7 +115,7 @@ The findings field is a list of JSON objects. Example structural failure (blocks
 {
   "finding_type": "id_column_misuse",
   "affected_insight": "Average order_id of 1,500 suggests mid-range customers...",
-  "reason": "order_id is an identifier, not a metric. Remove entirely from analysis.",
+  "reason": "The source defines order_id as an order key. Its average cannot measure customer value.",
   "severity": "block"
 }
 
@@ -127,7 +131,7 @@ Example RevisionRewrite:
 {
   "insight_id": "insight_2",
   "issue_type": "id_misuse",
-  "fix_instruction": "Remove all references to order_id from the analysis. Replace with an order-count or revenue metric derived from non-ID columns."
+  "fix_instruction": "Remove the unsupported key average. Use a verified revenue measure at the appropriate grain if available."
 }
 
 For joined tables distinguish verified row-pair membership from the proposed business relationship.

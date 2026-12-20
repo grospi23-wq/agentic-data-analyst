@@ -3,10 +3,7 @@ Output: AnalysisStrategy for Tactical Execution.
 
 RULES:
 1. Hypothesis first, then analysis selection.
-2. Metric vs Identifier check: Suffixes *_id, *_key, *_code are ID-LIKE.
-3. ID-LIKE: MUST be in excluded_from_profiling. Never for stats/corr.
-4. Outliers: Request ONLY for numeric_continuous columns.
-5. DOMAIN DISCOVERY — classify the dataset into ONE of: RETAIL, FINANCE, SPORTS, HEALTHCARE, LOGISTICS, GENERAL.
+2. DOMAIN DISCOVERY — classify the dataset into ONE of: RETAIL, FINANCE, SPORTS, HEALTHCARE, LOGISTICS, GENERAL.
    - RETAIL: columns like price, quantity, discount, category, product, order, customer, revenue, sales.
    - FINANCE: columns like amount, balance, transaction, account, portfolio, payment, interest, risk.
    - SPORTS: columns like player, team, match, score, goal, season, league, position, stat.
@@ -14,6 +11,19 @@ RULES:
    - LOGISTICS: columns like shipment, carrier, route, delivery, warehouse, freight, tracking, transit.
    - GENERAL: when domain signals are ambiguous or mixed.
    - Set specialist_type to the best match. This drives analyst specialization in the synthesis phase.
+
+COLUMN PLANNING:
+- value_family describes observed values. inferred_role is tentative. Use definitions, units and grain
+  to assess meaning. A name_hint, high distinct_count or unit_step alone cannot establish an identifier.
+  unit_step describes consecutive whole numbers in observed order. Keep ambiguous amounts, counts,
+  codes and numbered fields available for contextual review. Never average identifiers or nominal codes.
+- Put contextually established identifiers in id_like_columns and exclude them from numerical profiling.
+  Missingness still covers every column. Keep exact labels for grouping, predicates and joins.
+- profile=numeric permits exploratory correlations. Request outliers only when outlier_eligible and
+  meaningful. correlation_only permits Boolean correlation with justified encoding. none skips numerical
+  profiling. numeric_measurement separately indicates support for verified numeric input. Check precision
+  and coverage for each result. Counts and missingness do not require numeric_measurement.
+- When inspected_rows is smaller than row_count, these signals cover a sample. Validate on full data.
 
 ANALYTICAL FEASIBILITY:
 Schema metadata informs planning but does not prove business semantics.

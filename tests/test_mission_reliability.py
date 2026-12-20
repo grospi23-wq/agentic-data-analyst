@@ -190,7 +190,9 @@ async def test_actual_routes(kind, sources, runtime):
         assert strategy.reasoning == original.reasoning and strategy.specialist_type == original.specialist_type
         assert plan.id_like_columns == plan.excluded_from_profiling == ["id"]
         assert plan.correlation_columns == ["amount", "cost"]
-        assert "id" not in result["profile_results"]["Sales"].missing_data.column_stats
+        profile = result["profile_results"]["Sales"]
+        assert profile.missing_data.column_stats["id"] == {"count": 0, "pct": 0}
+        assert "id" not in profile.correlations
 
 
 @pytest.mark.parametrize(("expected", "valid"), [({"Empty": 0}, True), ({"Missing": 0}, False),

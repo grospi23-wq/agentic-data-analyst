@@ -275,12 +275,12 @@ async def test_composite_mission_publishes_reviewed_limitations(tmp_path, runtim
 
 
 def test_cross_name_discovery_bounds_candidate_generation():
-    from lib.data_discovery_lib import ColumnMetadata, SheetMetadata, _detect_by_name
+    from lib.data_discovery_lib import _classify_column, SheetMetadata, _detect_by_name
     sheets = {}
     for i in range(18):
-        columns = [ColumnMetadata(name=f"role{j}_{'id' if i % 2 else 'code'}", dtype="str", category="id_like")
+        columns = [_classify_column(pd.Series(["a", "b"], name=f"role{j}_{'id' if i % 2 else 'code'}"))
                    for j in range(10)]
-        sheets[str(i)] = SheetMetadata(name=str(i), columns=columns, row_count=2)
+        sheets[str(i)] = SheetMetadata(name=str(i), columns=columns, row_count=2, inspected_rows=2)
     hints = [hint for hint in _detect_by_name(sheets) if hint.column_a != hint.column_b]
     assert len(hints) == 64 and all(int(hint.column_a[4]) < 8 for hint in hints)
 

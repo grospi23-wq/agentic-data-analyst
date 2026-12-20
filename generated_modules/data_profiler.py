@@ -15,6 +15,9 @@ from pydantic import BaseModel, Field
 
 from lib.population import numeric_profile_column
 
+MIN_OUTLIER_DISTINCT = 20
+
+
 class OutlierReport(BaseModel):
     """Detailed report for outliers in a specific column."""
     column: str
@@ -134,17 +137,19 @@ def _correlations(projected, original, decimals, requested, limitations):
 
 
 def get_full_profile(df: pd.DataFrame, skip_discrete_outliers: bool = True, *,
-                     correlation_columns: list[str] | None = None) -> ProfilerReport:
+                     correlation_columns: list[str] | None = None,
+                     excluded_columns: list[str] | None = None) -> ProfilerReport:
     """Run a comprehensive profiling suite and return a structured report."""
     
     if len(df) == 0:
         return ProfilerReport(outliers=[], correlations={}, missing_data=MissingDataReport(
             total_missing=0, column_stats={str(col): {"count": 0} for col in df.columns}, critical_columns=[]))
 
-    projected = df.copy(deep=False)
+    # Numerical exclusions never narrow the source frame used for missingness.
+    projected = df.drop(columns=excluded_columns or [], errors="ignore")
     limitations = []
     decimals = set()
-    for col, dtype in df.dtypes.items():
+    for col, dtype in projected.dtypes.items():
         if pd.api.types.is_object_dtype(dtype):
             numeric = numeric_profile_column(df[col], limitations)
             if pd.api.types.is_numeric_dtype(numeric):
@@ -154,10 +159,10 @@ def get_full_profile(df: pd.DataFrame, skip_discrete_outliers: bool = True, *,
 
     # 1. Analyze Outliers (Bug #3 Fix: Filtering low-cardinality numeric columns)
     outlier_reports = []
-    numeric_cols = projected.select_dtypes(include=['number']).columns
+    numeric_cols = projected.select_dtypes(include=['number'], exclude=['timedelta']).columns
     for col in numeric_cols:
         # Skip columns like status codes where IQR is meaningless
-        if skip_discrete_outliers and int(cast(Any, projected[col].nunique())) < 20:
+        if skip_discrete_outliers and int(cast(Any, projected[col].nunique())) < MIN_OUTLIER_DISTINCT:
             continue
         outlier_reports.append(detect_outliers(projected, col))
         

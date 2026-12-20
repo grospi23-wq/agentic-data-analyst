@@ -2,50 +2,57 @@
 Discovery layer utilities for Phase 3.
 
 This module produces a lightweight, structured metadata map over one dataset source
-(CSV file or Excel workbook). It is intentionally limited to **Discovery** concerns:
+(CSV, Excel or SQL). It is intentionally limited to **Discovery** concerns:
 
-- Build per-sheet / per-table column metadata (types, semantic categories, samples).
+- Build per-sheet / per-table column metadata (planning hints, capabilities, facts, samples).
 - Detect likely cross-sheet relationships for downstream join planning.
 
 Downstream layers (Strategy and Mission) consume the resulting `GlobalDiscoveryMap`.
 """
-from typing import Dict, List, Literal, cast
+import re
 from io import BytesIO
+from pathlib import Path
+from typing import Dict, List, Literal
 
+import numpy as np
 import pandas as pd
 from openpyxl import load_workbook
+from pydantic import BaseModel, Field, PrivateAttr
+from sqlalchemy import inspect, text
+
+from generated_modules.data_profiler import MIN_OUTLIER_DISTINCT
 from lib.csv_ingestion import CsvMissingValues, CsvSchema, read_csv_frame
+from lib.measurements import supports_numeric_measurement
 from lib.population import (
     Population, PopulationError, PopulationOverrides, frame_digest, numeric_profile_column,
     parse_excel_population, resolve_excel, source_column,
 )
-from pathlib import Path
-from pydantic import BaseModel, Field, PrivateAttr
-import numpy as np
-from sqlalchemy import inspect, text
 
-ColumnCategory = Literal[
-    "numeric_continuous", 
-    "numeric_discrete", 
-    "categorical_low_cardinality", 
-    "categorical_high_cardinality", 
-    "datetime", 
-    "free_text", 
-    "id_like"
-]
+ValueFamily = Literal["numeric", "boolean", "temporal", "text", "empty", "mixed", "other"]
+
 
 class ColumnMetadata(BaseModel):
-    """Metadata for a single column in a dataset."""
+    """Planning evidence about the observed rows. Roles are deliberately tentative."""
     name: str
     dtype: str
-    category: ColumnCategory
+    value_family: ValueFamily
+    profile: Literal["numeric", "correlation_only", "none"]
+    outlier_eligible: bool
+    numeric_measurement: bool
+    inferred_role: Literal["identifier_candidate", "code_candidate", "measure_candidate", "undetermined"]
+    name_hint: str | None
+    nonmissing_count: int
+    distinct_count: int
+    unit_step: Literal[-1, 1] | None
     sample_values: List[str] = Field(default_factory=list)
+
 
 class SheetMetadata(BaseModel):
     """Metadata for a single sheet or CSV file."""
     name: str
     columns: List[ColumnMetadata]
     row_count: int
+    inspected_rows: int
     population: Population | None = None
     numeric_limitations: list[str] = Field(default_factory=list, exclude_if=lambda notes: not notes)
     _frame_digest: str | None = PrivateAttr(default=None)
@@ -80,74 +87,127 @@ class GlobalDiscoveryMap(BaseModel):
     relationships: List[ColumnRelationship] = Field(default_factory=list)
     suggested_joins: List[str] = Field(default_factory=list)  # Human-readable for the CDO
 
-def _classify_column(series: pd.Series) -> ColumnCategory:
-    """
-    Classify a column into coarse semantic categories for Strategy planning.
-    """
-    name_lower = str(series.name).lower() if series.name else ""
-    unique_count = series.nunique()
-    total_count = len(series)
+_KEY_TOKENS = {"id", "key", "pk", "fk", "uuid", "guid"}
+_KEY_OR_CODE = _KEY_TOKENS | {"code"}
+_NAME_HINTS = _KEY_OR_CODE | {"num", "no", "number"}
 
-    # 1. Datetime check is safe to do first
-    if pd.api.types.is_datetime64_any_dtype(series):
-        return "datetime"
-        
-    # 2. Check 1: Explicit ID name indicator (MUST be before general numeric checks)
-    id_suffixes = ("_id", "_key", "_code", "_num", "_no")
-    if name_lower.endswith(id_suffixes):
-        return "id_like"
-        
-    # 3. Numeric handling (including Check 2 for implicit high-cardinality IDs)
-    if pd.api.types.is_numeric_dtype(numeric_profile_column(series)):
-        cardinality_ratio = unique_count / total_count if total_count > 0 else 0
-        
-        # High cardinality threshold for unlabeled IDs
-        if cardinality_ratio > 0.6 and unique_count > 50:
-            return "id_like"
-            
-        if unique_count < 20:
-            return "numeric_discrete"
-            
-        return "numeric_continuous"
-        
-    # 4. Categorical and text handling fallback
-    if unique_count < 15:
-        return "categorical_low_cardinality"
-        
-    if unique_count > 100:
-        return "free_text"
-        
-    return "categorical_high_cardinality"
+
+def _name_tokens(label: str) -> list[str]:
+    """Split at separators and camel-case boundaries, never inside words like paid or monkey."""
+    spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", " ", label)
+    return re.findall(r"[^\W_]+", spaced.casefold())
+
+
+def _name_hint(label: str) -> str | None:
+    tokens = _name_tokens(label)
+    if tokens and tokens[-1] in _NAME_HINTS:
+        return tokens[-1]
+    return None
+
+
+def _value_family(present: pd.Series) -> ValueFamily:
+    if present.empty:
+        return "empty"
+    kind = pd.api.types.infer_dtype(present, skipna=True)
+    if kind in {"integer", "floating", "mixed-integer-float", "decimal"}:
+        return "numeric"
+    if kind == "boolean":
+        return "boolean"
+    if kind in {"datetime", "datetime64", "date", "time", "timedelta", "timedelta64", "period"}:
+        return "temporal"
+    if kind == "string":
+        return "text"
+    return "mixed" if kind.startswith("mixed") else "other"
+
+
+def _distinct_count(present: pd.Series, family: ValueFamily) -> int:
+    if family != "mixed":
+        return present.nunique()
+    # Python equates False/True with 0/1. Tag Booleans separately while keeping
+    # native numeric equality across integers, floats and Decimal.
+    keys = set()
+    for value in present:
+        if isinstance(value, np.generic) and value.dtype.kind in "biuf":
+            value = value.item()
+        keys.add((isinstance(value, bool), value))
+    return len(keys)
+
+
+def _unit_step(present: pd.Series) -> Literal[-1, 1] | None:
+    """Check consecutive whole values in observed order, without projecting to float."""
+    if len(present) < 3:
+        return None
+    previous = None
+    step: Literal[-1, 1] | None = None
+    for value in present:
+        current = int(value)
+        if current != value:
+            return None
+        if previous is not None:
+            delta = current - previous
+            if delta not in (-1, 1) or (step is not None and delta != step):
+                return None
+            step = 1 if delta == 1 else -1
+        previous = current
+    return step
+
+
+def _classify_column(series: pd.Series) -> ColumnMetadata:
+    name = str(series.name)
+    present = series.dropna()
+    family = _value_family(present)
+    hint = _name_hint(name)
+    if hint in _KEY_TOKENS:
+        role = "identifier_candidate"
+    elif hint == "code":
+        role = "code_candidate"
+    elif family == "numeric" and hint is None:
+        role = "measure_candidate"
+    else:
+        role = "undetermined"
+
+    # Keep the two numerical contracts independent. Neither implies business meaning.
+    measurable = family == "numeric" and supports_numeric_measurement(series)
+    projected = numeric_profile_column(series)
+    profile = "none"
+    if family == "numeric" and pd.api.types.is_numeric_dtype(projected):
+        profile = "numeric"
+    elif family == "boolean" and pd.api.types.is_bool_dtype(projected):
+        profile = "correlation_only"
+    return ColumnMetadata(
+        name=name, dtype=str(series.dtype), value_family=family, inferred_role=role, name_hint=hint,
+        profile=profile, numeric_measurement=measurable,
+        outlier_eligible=profile == "numeric" and projected.nunique() >= MIN_OUTLIER_DISTINCT,
+        nonmissing_count=len(present), distinct_count=_distinct_count(present, family),
+        unit_step=_unit_step(present) if measurable else None,
+        sample_values=present.head(3).apply(str).tolist(),
+    )
+
 
 def _create_sheet_metadata(df: pd.DataFrame, sheet_name: str, *, csv_source: bool = False) -> SheetMetadata:
     """Create metadata for a single sheet or CSV file."""
-    columns = []
-    for col in df.columns:
-        series = cast(pd.Series, df[col])
-        sample_values = series.dropna().head(3).apply(str).tolist()
-        
-        columns.append(ColumnMetadata(
-            name=str(col),
-            dtype=str(series.dtype),
-            category=_classify_column(series),
-            sample_values=sample_values
-        ))
-
     return SheetMetadata(
         name=sheet_name,
-        columns=columns,
+        columns=[_classify_column(series) for _, series in df.items()],
         row_count=len(df),
+        inspected_rows=len(df),
         sample_rows=get_semantic_sample(df, n_rows=5, preserve_values=csv_source)
     )
-def _identifier_stem(name: str, table: str) -> str | None:
-    """Use naming conventions only to shortlist candidates; keep the actual labels intact."""
-    name = name.casefold()
-    if name in {"id", "key", "code"}:
-        return table.casefold().removesuffix("s")
-    stem, _, suffix = name.rpartition("_")
-    if stem and suffix in {"id", "key", "code"}:
-        return stem.removesuffix("s")
-    return None
+
+
+def _identifier_stem(column: ColumnMetadata, table: str) -> str | None:
+    """Keep differently named candidates limited to the existing ID/key/code conventions."""
+    if column.name_hint not in {"id", "key", "code"}:
+        return None
+    tokens = _name_tokens(column.name)[:-1] or _name_tokens(table)
+    return "_".join(tokens).removesuffix("s")
+
+
+def _low_distinct_count(column: ColumnMetadata) -> bool:
+    # Legacy low-distinctness thresholds are join hints only.
+    if column.value_family == "numeric":
+        return column.distinct_count < 20
+    return column.value_family in {"text", "boolean"} and column.distinct_count < 15
 
 
 def _detect_by_name(sheets_meta: Dict[str, SheetMetadata]) -> List[ColumnRelationship]:
@@ -161,7 +221,7 @@ def _detect_by_name(sheets_meta: Dict[str, SheetMetadata]) -> List[ColumnRelatio
     for table, sheet in sheets_meta.items():
         identifiers[table] = []
         for col in sheet.columns:
-            stem = _identifier_stem(col.name, table)
+            stem = _identifier_stem(col, table)
             if stem:
                 identifiers[table].append((col.name, stem))
                 if len(identifiers[table]) == 8:
@@ -181,16 +241,11 @@ def _detect_by_name(sheets_meta: Dict[str, SheetMetadata]) -> List[ColumnRelatio
                 meta_a = cols_a[col_name]
                 meta_b = cols_b[col_name]
 
-                # We only care about joinable types (IDs, discrete numbers, etc.)
-                # This prevents joining on random 'Notes' or 'Amount' columns
-                joinable_categories = ["id_like", "numeric_discrete", "categorical_low_cardinality"]
-                if meta_a.category not in joinable_categories:
+                # Camel-case boundaries may only be visible on one side of a name match.
+                hint = meta_a.name_hint or meta_b.name_hint
+                if hint is None and not _low_distinct_count(meta_a):
                     continue
-
-                # Heuristic: Boost confidence for specific suffixes
-                base_confidence = 0.7
-                if col_name.endswith(("_id", "_key", "_code", "pk", "fk")):
-                    base_confidence = 0.9
+                base_confidence = 0.9 if hint in _KEY_OR_CODE else 0.7
 
                 relationships.append(ColumnRelationship(
                     sheet_a=name_a,
@@ -472,5 +527,5 @@ __all__ = [
     "SheetMetadata",
     "ColumnMetadata",
     "ColumnRelationship",
-    "ColumnCategory",
+    "ValueFamily",
 ]

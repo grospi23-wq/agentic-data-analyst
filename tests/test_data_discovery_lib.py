@@ -4,7 +4,7 @@ test_data_discovery_lib.py
 Comprehensive tests for lib/data_discovery_lib.py.
 
 Coverage targets:
-  - _classify_column     — all 7 categories, edge cases
+  - _classify_column     — families, hints, eligibility and structural facts
   - _detect_by_name      — shared-name relationship detection, joinability filter
   - _verify_by_value_overlap — confidence boost, cardinality, join hint
   - run_dataset_discovery — CSV + Excel integration, column metadata correctness
@@ -24,7 +24,6 @@ from data_discovery_lib import (
     get_semantic_sample,
     GlobalDiscoveryMap,
     SheetMetadata,
-    ColumnMetadata,
     ColumnRelationship,
 )
 
@@ -83,79 +82,53 @@ def joinable_excel_file(tmp_path):
 class TestClassifyColumn:
     def test_datetime_series(self):
         s = pd.Series(pd.date_range("2023-01-01", periods=10), name="created_at")
-        assert _classify_column(s) == "datetime"
+        assert _classify_column(s).value_family == "temporal"
 
-    def test_id_suffix_returns_id_like(self):
-        for col_name in ("order_id", "customer_key", "product_code", "item_num", "ref_no"):
-            s = pd.Series(range(100), name=col_name)
-            result = _classify_column(s)
-            assert result == "id_like", f"Expected id_like for column '{col_name}', got {result}"
+    @pytest.mark.parametrize("name,role", [
+        ("order_id", "identifier_candidate"), ("customer_key", "identifier_candidate"),
+        ("product_code", "code_candidate"), ("item_num", "undetermined"), ("ref_no", "undetermined"),
+    ])
+    def test_name_hints_do_not_override_numeric_type(self, name, role):
+        meta = _classify_column(pd.Series(range(100), name=name))
+        assert meta.inferred_role == role and meta.name_hint == name.split("_")[-1]
+        assert meta.value_family == "numeric" and meta.numeric_measurement
 
-    def test_high_cardinality_numeric_returns_id_like(self):
-        """Numeric column with > 60% unique values and > 50 distinct → id_like."""
-        s = pd.Series(range(200), name="unlabeled_id")
-        assert _classify_column(s) == "id_like"
+    @pytest.mark.parametrize("values", [range(200), [1, 2, 3] * 20])
+    def test_id_hint_is_independent_of_distinct_count(self, values):
+        meta = _classify_column(pd.Series(values, name="store_id"))
+        assert meta.inferred_role == "identifier_candidate"
+        assert meta.distinct_count == len(set(values))
 
-    def test_numeric_few_unique_returns_discrete(self):
-        """Numeric with < 20 unique values → numeric_discrete."""
-        s = pd.Series([1, 2, 3, 1, 2, 3, 1, 2] * 10, name="rating")
-        assert _classify_column(s) == "numeric_discrete"
+    @pytest.mark.parametrize("distinct", [3, 19, 20, 40])
+    def test_outlier_threshold_is_separate_from_role(self, distinct):
+        meta = _classify_column(pd.Series(list(range(distinct)) * 5, name="quantity"))
+        assert meta.inferred_role == "measure_candidate"
+        assert meta.distinct_count == distinct and meta.outlier_eligible == (distinct >= 20)
 
-    def test_numeric_many_unique_returns_continuous(self):
-        """Numeric with 20-50% unique values (below id_like threshold) → numeric_continuous.
+    @pytest.mark.parametrize("distinct", [4, 50, 200])
+    def test_distinct_text_does_not_imply_free_text(self, distinct):
+        meta = _classify_column(pd.Series([f"City_{i}" for i in range(distinct)] * 2, name="city"))
+        assert meta.value_family == "text" and meta.inferred_role == "undetermined"
+        assert meta.distinct_count == distinct and not meta.numeric_measurement
 
-        The id_like branch fires when cardinality_ratio > 0.6 AND unique_count > 50.
-        To stay in numeric_continuous: keep unique_count >= 20 but cardinality_ratio <= 0.6.
-        e.g. 40 distinct values spread across 200 rows → ratio = 0.2.
-        """
-        values = list(range(40)) * 5  # 40 unique values, 200 rows → ratio = 0.2
-        s = pd.Series(values, name="quantity")
-        assert _classify_column(s) == "numeric_continuous"
-
-    def test_categorical_low_cardinality(self):
-        """String column with < 15 unique values → categorical_low_cardinality."""
-        s = pd.Series(["North", "South", "East", "West"] * 25, name="region")
-        assert _classify_column(s) == "categorical_low_cardinality"
-
-    def test_free_text_high_cardinality(self):
-        """String column with > 100 unique values → free_text."""
-        s = pd.Series([f"Note about order {i}" for i in range(200)], name="description")
-        assert _classify_column(s) == "free_text"
-
-    def test_categorical_high_cardinality(self):
-        """String column with 15–100 unique values → categorical_high_cardinality."""
-        s = pd.Series([f"City_{i}" for i in range(50)] * 4, name="city")
-        assert _classify_column(s) == "categorical_high_cardinality"
-
-    def test_id_suffix_takes_priority_over_numeric_checks(self):
-        """Even if a numeric column has low cardinality, _id suffix wins."""
-        s = pd.Series([1, 2, 3] * 20, name="store_id")
-        assert _classify_column(s) == "id_like"
-
-    def test_empty_series_does_not_raise(self):
-        s = pd.Series([], dtype="float64", name="empty")
-        result = _classify_column(s)
-        assert isinstance(result, str)
+    def test_empty_series_has_no_observed_numeric_support(self):
+        meta = _classify_column(pd.Series([], dtype="float64", name="empty"))
+        assert meta.value_family == "empty" and meta.profile == "none"
 
 
-# ---------------------------------------------------------------------------
-# _detect_by_name
-# ---------------------------------------------------------------------------
-
-def _make_sheet(name: str, cols: list[tuple[str, str]]) -> SheetMetadata:
-    """Helper: build a SheetMetadata with specified (col_name, category) pairs."""
-    columns = [
-        ColumnMetadata(name=col_name, dtype="object", category=cat, sample_values=[])    # pyright: ignore[reportArgumentType]
-        for col_name, cat in cols
-    ]
-    return SheetMetadata(name=name, columns=columns, row_count=10)
+def _make_sheet(name: str, *columns: str) -> SheetMetadata:
+    """Exercise the candidate filter with actual discovery metadata."""
+    values = {"region": ["a", "b"] * 50, "notes": [f"note{i}" for i in range(100)]}
+    return SheetMetadata(name=name, columns=[
+        _classify_column(pd.Series(values.get(col, range(100)), name=col)) for col in columns
+    ], row_count=100, inspected_rows=100)
 
 
 class TestDetectByName:
     def test_shared_id_column_detected(self):
         sheets = {
-            "orders": _make_sheet("orders", [("customer_id", "id_like"), ("amount", "numeric_continuous")]),
-            "customers": _make_sheet("customers", [("customer_id", "id_like"), ("name", "free_text")]),
+            "orders": _make_sheet("orders", "customer_id", "amount"),
+            "customers": _make_sheet("customers", "customer_id", "name"),
         }
         rels = _detect_by_name(sheets)
         assert len(rels) == 1
@@ -163,8 +136,8 @@ class TestDetectByName:
 
     def test_id_suffix_boosts_confidence_to_09(self):
         sheets = {
-            "a": _make_sheet("a", [("order_id", "id_like")]),
-            "b": _make_sheet("b", [("order_id", "id_like")]),
+            "a": _make_sheet("a", "order_id"),
+            "b": _make_sheet("b", "order_id"),
         }
         rels = _detect_by_name(sheets)
         assert len(rels) == 1
@@ -172,46 +145,45 @@ class TestDetectByName:
 
     def test_non_id_suffix_confidence_07(self):
         sheets = {
-            "a": _make_sheet("a", [("region", "categorical_low_cardinality")]),
-            "b": _make_sheet("b", [("region", "categorical_low_cardinality")]),
+            "a": _make_sheet("a", "region"),
+            "b": _make_sheet("b", "region"),
         }
         rels = _detect_by_name(sheets)
         assert len(rels) == 1
         assert rels[0].confidence == 0.7
 
-    def test_numeric_continuous_column_not_joinable(self):
-        """numeric_continuous columns (e.g., 'amount') are not valid join keys."""
+    def test_high_distinct_amount_not_suggested(self):
         sheets = {
-            "a": _make_sheet("a", [("amount", "numeric_continuous")]),
-            "b": _make_sheet("b", [("amount", "numeric_continuous")]),
+            "a": _make_sheet("a", "amount"),
+            "b": _make_sheet("b", "amount"),
         }
         rels = _detect_by_name(sheets)
         assert len(rels) == 0
 
     def test_free_text_column_not_joinable(self):
         sheets = {
-            "a": _make_sheet("a", [("notes", "free_text")]),
-            "b": _make_sheet("b", [("notes", "free_text")]),
+            "a": _make_sheet("a", "notes"),
+            "b": _make_sheet("b", "notes"),
         }
         rels = _detect_by_name(sheets)
         assert len(rels) == 0
 
     def test_no_shared_columns_returns_empty(self):
         sheets = {
-            "a": _make_sheet("a", [("col_x", "id_like")]),
-            "b": _make_sheet("b", [("col_y", "id_like")]),
+            "a": _make_sheet("a", "col_x"),
+            "b": _make_sheet("b", "col_y"),
         }
         assert _detect_by_name(sheets) == []
 
     def test_single_sheet_returns_empty(self):
-        sheets = {"only": _make_sheet("only", [("id", "id_like")])}
+        sheets = {"only": _make_sheet("only", "id")}
         assert _detect_by_name(sheets) == []
 
     def test_case_insensitive_matching(self):
         """Column names are matched case-insensitively."""
         sheets = {
-            "a": _make_sheet("a", [("CustomerID", "id_like")]),
-            "b": _make_sheet("b", [("customerid", "id_like")]),
+            "a": _make_sheet("a", "CustomerID"),
+            "b": _make_sheet("b", "customerid"),
         }
         rels = _detect_by_name(sheets)
         assert len(rels) == 1
@@ -219,9 +191,9 @@ class TestDetectByName:
     def test_three_sheets_all_pairs_checked(self):
         """With 3 sheets sharing the same column, 3 relationships are detected."""
         sheets = {
-            "a": _make_sheet("a", [("item_id", "id_like")]),
-            "b": _make_sheet("b", [("item_id", "id_like")]),
-            "c": _make_sheet("c", [("item_id", "id_like")]),
+            "a": _make_sheet("a", "item_id"),
+            "b": _make_sheet("b", "item_id"),
+            "c": _make_sheet("c", "item_id"),
         }
         rels = _detect_by_name(sheets)
         assert len(rels) == 3  # pairs: (a,b), (a,c), (b,c)

@@ -496,9 +496,8 @@ class _NumericColumn:
         return _NumericColumn([self.values[i] for i in positions], self.floating)
 
 
-def _numeric_column(series, selection) -> _NumericColumn:
-    """Validate the source column once. Retain exact values only for selected positions."""
-    values = []
+def _scan_numeric(series, selection=None, values=None):
+    """Validate the entire input. Only calculations collect selected rational values."""
     kinds = set()
     large_integer = False
     for i, raw in enumerate(series):
@@ -511,12 +510,26 @@ def _numeric_column(series, selection) -> _NumericColumn:
                 raise MeasurementError("Decimal cannot mix with other numeric types within or across groups.")
             if observed == "integer" and abs(value) > 2**53:
                 large_integer = True
-        if selection is None or selection[i]:
+        if values is not None and (selection is None or selection[i]):
             values.append(None if observed is None else Fraction(value))
     floating = "float" in kinds
     if floating and large_integer:
         raise MeasurementError("Mixed integer/float measurements require integer magnitudes at most 2**53.")
-    return _NumericColumn(values, floating)
+    return kinds
+
+
+def supports_numeric_measurement(series) -> bool:
+    """Require at least one observation and the same input contract as calculate."""
+    try:
+        return bool(_scan_numeric(series))
+    except MeasurementError:
+        return False
+
+
+def _numeric_column(series, selection) -> _NumericColumn:
+    values = []
+    kinds = _scan_numeric(series, selection, values)
+    return _NumericColumn(values, "float" in kinds)
 
 
 def _published(value: Fraction, floating: bool) -> PublishedNumber:

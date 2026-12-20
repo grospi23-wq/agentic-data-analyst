@@ -113,10 +113,9 @@ async def _profile_sheet_async(
     correlations_enabled: bool = True,
 ) -> Tuple[str, ProfilerReport]:
     """Runs statistical profiling on a single dataframe in a thread pool."""
-    cols_to_drop = list(set(plan.id_like_columns + plan.excluded_from_profiling))
-    df_clean = df.drop(columns=[c for c in cols_to_drop if c in df.columns], errors="ignore")
     columns = (plan.correlation_columns or None) if correlations_enabled else []
-    report = await asyncio.to_thread(get_full_profile, df_clean, skip_discrete_outliers=True,
+    report = await asyncio.to_thread(get_full_profile, df, skip_discrete_outliers=True,
+                                     excluded_columns=plan.id_like_columns + plan.excluded_from_profiling,
                                      correlation_columns=columns)
     return plan.sheet_name, report
 
@@ -145,13 +144,7 @@ async def _shared_phase2_strategy(
         
         lean_mode = num_items > 10
         pruned_map = global_map.model_dump(exclude={"sheets": {"__all__": _PRIVATE_SHEET_FIELDS}})
-        for sheet_data in pruned_map["sheets"].values():
-            if lean_mode:
-                for col in sheet_data.get("columns", []):
-                    for k in list(col.keys()): 
-                        if k not in {"name", "dtype"}:
-                            del col[k]
-
+        # Lean mode compacts serialization without dropping semantic or precision evidence.
         input_text = pb.build_cdo_multisheet_prompt(
             pruned_map=pruned_map, 
             memory_context=memory_store.to_cdo_context_block(), 

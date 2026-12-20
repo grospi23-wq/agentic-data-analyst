@@ -291,6 +291,34 @@ population caveats. Physical membership alone establishes neither business meani
 Excel memory keys include the versioned population policy and manifest, isolating earlier
 schema-only history and different row selections.
 
+### Semantic column discovery
+
+Planning metadata keeps four questions separate.
+
+* `value_family` describes nonmissing observations. Numeric, Boolean, temporal, text, mixed,
+  other and empty are separate families. Storage dtype remains available.
+* `profile` describes exploratory input support. Numeric projections use the existing
+  statistics-only precision checks. Native Boolean columns support correlation only.
+  `outlier_eligible` also requires at least 20 distinct projected numbers under the default
+  profiler policy. Eligibility cannot guarantee a finite or meaningful statistic.
+  `numeric_measurement` requires an observed value and full input validation by the verified
+  numeric engine. For example, a precise Decimal or a Python integer outside native storage
+  can support verified arithmetic even when numerical profiling is unavailable.
+* `inferred_role` suggests a possible identifier, code or measure, or leaves the role
+  undetermined. `name_hint` uses case-insensitive final tokens separated by punctuation,
+  whitespace or camel case. ID and key hints include PK, FK, UUID and GUID. Code is a
+  separate hint. Num, no and number are ambiguous. Original labels are preserved.
+* `nonmissing_count` and `distinct_count` describe the inspected rows. For supported numeric
+  inputs, `unit_step` records +1 or −1 for at least three consecutive whole values in
+  nonmissing observation order. Distinctness and order never establish an identifier.
+
+Both strategy routes receive these signals without sample rows or values. Lean mode uses
+compact JSON. Compare `inspected_rows` with `row_count` because SQL discovery uses up to
+500 rows. Execution validates the actual inputs. Strategy exclusions apply to numerical
+profiles only. Missingness and its evidence cover every column of each profiled table.
+Established identifiers and nominal codes require appropriate key, grouping or coverage
+analysis. Arithmetic needs independent justification from units, grain and meaning.
+
 ### Relational joins and measurement grain
 
 Each Excel or SQL join requires ordered key columns, direction, join type, expected cardinality,

@@ -82,8 +82,9 @@ def build_cdo_multisheet_prompt(
     Constructs the input context for the CDO multi-sheet strategy agent,
     combining the current discovery map with historical memory.
     """
+    structure = json.dumps(pruned_map, separators=(",", ":")) if lean_mode else json.dumps(pruned_map, indent=2)
     return (
         f"DATASET STRUCTURE ({'Lean' if lean_mode else 'Full'} Context):\n"
-        f"{json.dumps(pruned_map, indent=2)}\n\n"
+        f"{structure}\n\n"
         f"{memory_context}"
     )
