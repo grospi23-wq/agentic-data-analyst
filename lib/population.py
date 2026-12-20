@@ -2,6 +2,7 @@
 
 from collections import defaultdict
 from decimal import Decimal
+from io import BytesIO
 from itertools import groupby
 from math import isfinite
 from numbers import Integral
@@ -9,7 +10,10 @@ from sys import float_info
 from typing import Literal
 
 import pandas as pd
+from openpyxl.reader.excel import ExcelReader
 from openpyxl.utils.cell import range_boundaries
+from openpyxl.xml.constants import SHEET_MAIN_NS
+from openpyxl.xml.functions import iterparse
 from pydantic import BaseModel, ConfigDict, computed_field, model_validator
 
 from lib.frame_integrity import frame_digest
@@ -17,6 +21,7 @@ from lib.frame_integrity import frame_digest
 RowRange = tuple[int, int]
 PopulationOverrides = dict[str, list[RowRange]]
 ROW_SCOPE = "Row counts do not establish distinct business entities."
+_EXCEL_TEXT_TYPES = {"s", "inlineStr"}
 
 
 class PopulationError(ValueError):
@@ -127,7 +132,7 @@ def _separate_footer(sheet, occupied, width, header, end):
     # Each occupied suffix row needs structural corroboration. An ordinary sparse
     # continuation anywhere in the tail invalidates the proposed truncation.
     tail = {r for r in occupied if r > end}
-    text_rows = {r for r in tail if set(occupied[r]) == {1} and occupied[r][1].data_type in {"s", "inlineStr"}}
+    text_rows = {r for r in tail if set(occupied[r]) == {1} and occupied[r][1].data_type in _EXCEL_TEXT_TYPES}
     if text_rows != tail:
         return False
     anchors = {m.min_row for m in sheet.merged_cells.ranges
@@ -143,11 +148,24 @@ def _separate_footer(sheet, occupied, width, header, end):
 def _declared_bounds(sheet):
     if len(sheet.tables) > 1:
         raise PopulationError("Multiple logical tables on one worksheet are unsupported.")
-    refs = {table.ref for table in sheet.tables.values()}
-    refs.update(t.autoFilter.ref for t in sheet.tables.values() if t.autoFilter and t.autoFilter.ref)
+    bounds = set()
+    total_row = None
     if sheet.auto_filter.ref:
-        refs.add(sheet.auto_filter.ref)
-    return {range_boundaries(ref) for ref in refs}
+        bounds.add(range_boundaries(sheet.auto_filter.ref))
+    for table in sheet.tables.values():
+        extent = range_boundaries(table.ref)
+        bounds.add(extent)
+        if table.autoFilter and table.autoFilter.ref:
+            bounds.add(range_boundaries(table.autoFilter.ref))
+        # A filter can cover the table body while the table itself includes a total.
+        # A visibility flag or a shorter filter alone does not declare a totals row.
+        left, top, right, end = extent
+        if (table.headerRowCount == 1 and table.totalsRowCount == 1 and table.totalsRowShown is not False
+                and top is not None and end is not None and end > top
+                and not any(m.min_row < end <= m.max_row for m in sheet.merged_cells.ranges)):
+            bounds.discard((left, top, right, end - 1))
+            total_row = end
+    return bounds, total_row
 
 
 def _resolve_header(sheet, occupied, bounds, override, last):
@@ -169,9 +187,12 @@ def _resolve_header(sheet, occupied, bounds, override, last):
     width = max(labels, default=0)
     if (not labels or set(labels) != set(range(1, width + 1))
             or any(m.min_row <= row <= m.max_row for m in sheet.merged_cells.ranges)
-            or len({c.value for c in labels.values()}) != width
-            or any(c.data_type in {"f", "e"} or not str(c.value).strip() for c in labels.values())):
+            or any(c.data_type in {"f", "e"} or c.value is None or not str(c.value).strip()
+                   for c in labels.values())
+            or len({c.value for c in labels.values()}) != width):
         raise PopulationError("A single, complete worksheet header is required; specify a supported header row.")
+    if len({str(c.value).strip() for c in labels.values()}) != width:
+        raise PopulationError("Worksheet header labels must be unique after conversion to text and trimming.")
     for table in sheet.tables.values():
         if table.headerRowCount == 0:
             raise PopulationError("Excel tables without a header are unsupported.")
@@ -188,7 +209,7 @@ def _resolve_header(sheet, occupied, bounds, override, last):
         titles = {m.min_row for m in sheet.merged_cells.ranges
                   if m.min_row == m.max_row < row and m.min_col == 1 and m.max_col == width}
         for r, cells in occupied.items():
-            if r < row and (r not in titles or set(cells) != {1} or cells[1].data_type not in {"s", "inlineStr"}):
+            if r < row and (r not in titles or set(cells) != {1} or cells[1].data_type not in _EXCEL_TEXT_TYPES):
                 raise PopulationError("Rows above the proposed header are ambiguous; specify the header explicitly.")
     return row, method
 
@@ -207,13 +228,13 @@ def _declared_end(bounds, occupied, width, header, last):
 
 def resolve_excel(sheet, override: list[RowRange] | None, header_override: int | None = None):
     # Sparse worksheet storage avoids traversing the formatted-but-empty Excel grid.
-    # A formula without a cached value still occupies a physical row.
+    # openpyxl can return None for stored empty text. Count it just as _excel_value does.
     occupied = defaultdict(dict)
     for cell in sheet._cells.values():
-        if cell.value is not None:
+        if cell.value is not None or cell.data_type == "e" or cell.data_type in _EXCEL_TEXT_TYPES:
             occupied[cell.row][cell.column] = cell
     last = max(occupied, default=1)
-    bounds = _declared_bounds(sheet)
+    bounds, total_row = _declared_bounds(sheet)
     header, header_method = _resolve_header(sheet, occupied, bounds, header_override, last)
     width = max((max(cells) for row, cells in occupied.items() if row >= header), default=0)
     included = ((header + 1, last),) if last > header else ()
@@ -239,6 +260,11 @@ def resolve_excel(sheet, override: list[RowRange] | None, header_override: int |
             limitation = "Rows beyond the declared range were retained; their business status is unresolved."
 
         if method in {"declared_range", "separated_footer"}:
+            if total_row == end:
+                exclusions = (Exclusion(rows=(end, end), reason="Declared Excel table totals row"), *exclusions)
+                end -= 1
+                included = ((header + 1, end),) if end > header else ()
+                limitation += " The declared table totals row was excluded."
             labels = {col: c.value for col, c in occupied[header].items()}
             for row in range(header + 1, end + 1):
                 cells = occupied.get(row, {})
@@ -249,15 +275,21 @@ def resolve_excel(sheet, override: list[RowRange] | None, header_override: int |
             if width > 1 and any(len(occupied.get(row, {})) == 1 for row in range(header + 1, end + 1)):
                 uncertain = True
                 limitation += " Sparse rows were retained; their business status is unresolved."
-            if any(t.totalsRowCount or t.totalsRowShown for t in sheet.tables.values()) or any(
-                c.data_type == "f" and str(c.value).upper().startswith(("=SUBTOTAL(", "=AGGREGATE("))
-                for row, cells in occupied.items() if header < row <= end for c in cells.values()
-            ):
-                uncertain = True
-                limitation += " Possible totals were retained."
             if any(m.max_row >= header and m.min_row <= end for m in sheet.merged_cells.ranges):
                 uncertain = True
                 limitation += " Merged cells within the declared range were retained."
+    formulas = [cell for a, b in included for row in range(a, b + 1)
+                for cell in occupied.get(row, {}).values() if cell.data_type == "f"]
+    if formulas:
+        limitation += " Formula results use cached values. Their freshness is unverified."
+    possible_totals = any(str(c.value).upper().startswith(("=SUBTOTAL(", "=AGGREGATE(")) for c in formulas)
+    for table in sheet.tables.values():
+        if table.totalsRowCount or table.totalsRowShown:
+            bottom = range_boundaries(table.ref)[3]
+            possible_totals |= any(a <= bottom <= b for a, b in included)
+    if possible_totals:
+        uncertain = True
+        limitation += " Possible totals were retained."
     if exclusions:
         # Cells present only on excluded rows must not introduce analytical columns.
         width = max((max(occupied[row]) for a, b in ((header, header), *included)
@@ -339,8 +371,51 @@ def numeric_profile_column(series, limitations=None):
     return series
 
 
-def parse_excel_population(workbook, name, population, width):
+def _verify_empty_formula_strings(snapshot, name, pending):
+    """Distinguish an explicit empty string cache from a missing value element."""
+    reader = ExcelReader(BytesIO(snapshot), keep_links=False)
+    with reader.archive as archive:
+        reader.read_manifest()
+        reader.read_workbook()
+        # Resolve the actual part by workbook relationship, never by sheet order.
+        part = next(rel.target for sheet, rel in reader.parser.find_sheets() if sheet.name == name)
+        ns = "{" + SHEET_MAIN_NS + "}"
+        with archive.open(part) as stream:
+            for _, element in iterparse(stream):
+                if element.tag == ns + "c":
+                    address = element.get("r")
+                    if (address in pending and element.get("t") == "str"
+                            and element.find(ns + "f") is not None and element.findtext(ns + "v") == ""):
+                        pending.remove(address)
+                        if not pending:
+                            return
+                    element.clear()
+                elif element.tag == ns + "row":
+                    element.clear()
+    raise PopulationError(f"Excel formula at {min(pending)} has no cached result. Recalculate and save the workbook.")
+
+
+def _excel_value(original, cached, pending):
+    if original is None:
+        return None
+    if cached is None:
+        raise PopulationError(f"Excel cell at {original.coordinate} is missing from the cached worksheet.")
+    if original.data_type == "e" or cached.data_type == "e":
+        raise PopulationError(f"Excel error cell at {original.coordinate}. Correct it or exclude the row explicitly.")
+    if cached.value is not None:
+        return cached.value
+    if original.data_type == "f":
+        if cached.data_type != "str":
+            raise PopulationError(f"Excel formula at {original.coordinate} has no cached result. "
+                                  "Recalculate and save the workbook.")
+        pending.add(original.coordinate)
+        return ""
+    return "" if cached.data_type in _EXCEL_TEXT_TYPES else None
+
+
+def parse_excel_population(workbook, structure, population, width, snapshot):
     """Import only selected rows, independently reading back their physical worksheet positions."""
+    name = structure.title
     sheet = workbook.book[name]
     # Annotate only the private in-memory, cached-value workbook. It is never saved.
     # Pandas parses the marker with the cells, including selected all-blank or formula-only rows.
@@ -351,20 +426,21 @@ def parse_excel_population(workbook, name, population, width):
         sheet.cell(row, marker_col, row)
     skip = list(range(header - 1)) + [row - 1 for e in population.exclusions for row in range(e.rows[0], e.rows[1] + 1)]
     # Bound physical input, including skipped rows between disjoint selections.
-    frame = workbook.parse(name, skiprows=skip, usecols=[*range(width), marker_col - 1],
-                           nrows=population.loaded_count, dtype=object, na_filter=False)
-    positions = frame.iloc[:, -1].tolist()
+    markers = workbook.parse(name, skiprows=skip, usecols=[marker_col - 1],
+                             nrows=population.loaded_count, dtype=object, na_filter=False)
+    positions = markers.iloc[:, 0].tolist()
     if ranges(positions) != population.included_ranges or len(positions) != population.included_count:
         raise PopulationError("Parsed worksheet positions differ from the population manifest.")
-    frame = frame.iloc[:, :-1].copy()
-    # Preserve lexical identifiers (including leading zeros and literal NA tokens).
-    # The parser exposes blanks as ""; distinguish those from stored zero-length text.
-    for number in range(len(frame.columns)):
-        series = frame.iloc[:, number].copy()
-        for offset in series.index[series.eq("")]:
-            cell = sheet._cells.get((positions[offset], number + 1))
-            if cell is None or cell.data_type not in {"s", "inlineStr"}:
-                series.at[offset] = None
-        frame.isetitem(number, source_column(series))
-    frame.index = pd.Index(positions, dtype="int64")
+
+    # Pandas can conflate False with 0 or turn errors into NaN even with dtype=object.
+    # Read native values at the independently reconciled positions instead.
+    labels = [str(structure.cell(header, col).value) for col in range(1, width + 1)]
+    frame = pd.DataFrame(index=pd.Index(positions, dtype="int64"), columns=labels, dtype=object)
+    pending = set()
+    for col, label in enumerate(labels, 1):
+        values = [_excel_value(structure._cells.get((row, col)), sheet._cells.get((row, col)), pending)
+                  for row in positions]
+        frame.isetitem(col - 1, source_column(pd.Series(values, dtype=object, name=label)))
+    if pending:
+        _verify_empty_formula_strings(snapshot, name, pending)
     return frame

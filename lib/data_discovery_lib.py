@@ -320,9 +320,11 @@ def load_file_discovery(
             with pd.ExcelFile(BytesIO(snapshot), engine="openpyxl", engine_kwargs={"read_only": False}) as workbook:
                 names = workbook.sheet_names
                 if target_sheet is not None:
+                    if target_sheet not in names:
+                        raise PopulationError("The requested Excel worksheet is unavailable.")
                     names = [target_sheet]
-                elif single_sheet and len(names) > 1:
-                    names = ["order_items"]
+                elif single_sheet and len(names) != 1:
+                    raise PopulationError("Single-sheet analysis requires an explicit target_sheet for this workbook.")
                 overrides = population_overrides or {}
                 headers = header_overrides or {}
                 if (overrides.keys() | headers.keys()) - set(names):
@@ -334,7 +336,7 @@ def load_file_discovery(
                     if name in headers and type(headers[name]) is not int:
                         raise PopulationError("A header override requires an integer worksheet row.")
                     pop, width = resolve_excel(structure[name], overrides.get(name), headers.get(name))
-                    dfs[name] = parse_excel_population(workbook, name, pop, width)
+                    dfs[name] = parse_excel_population(workbook, structure[name], pop, width, snapshot)
                     populations[name] = pop
         finally:
             structure.close()

@@ -1,7 +1,10 @@
 """Offline population resolution and publication regressions with synthetic workbooks."""
 
 import json
+from io import BytesIO
 from types import SimpleNamespace
+from xml.etree import ElementTree as ET
+from zipfile import ZipFile
 
 import pytest
 from pptx import Presentation
@@ -32,6 +35,28 @@ def workbook_path(tmp_path, setup):
     setup(book.active)
     path = tmp_path / "populations.xlsx"
     book.save(path)
+    return path
+
+
+def cache_formulas(path, results, part="xl/worksheets/sheet1.xml"):
+    """Add explicit OOXML cached results to synthetic formulas. None omits the value element."""
+    ns = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+    with ZipFile(BytesIO(path.read_bytes())) as original, ZipFile(path, "w") as output:
+        for info in original.infolist():
+            data = original.read(info)
+            if info.filename == part:
+                sheet = ET.fromstring(data)
+                for address, (kind, value) in results.items():
+                    cell = sheet.find(f".//{ns}c[@r='{address}']")
+                    assert cell is not None and cell.find(ns + "f") is not None
+                    cell.set("t", kind)
+                    old = cell.find(ns + "v")
+                    if old is not None:
+                        cell.remove(old)
+                    if value is not None:
+                        ET.SubElement(cell, ns + "v").text = value
+                data = ET.tostring(sheet)
+            output.writestr(info, data)
     return path
 
 
@@ -81,10 +106,15 @@ def test_uncorroborated_tail_is_retained(tmp_path, variant):
             sheet.auto_filter.ref = "A1:C90"
         else:
             sheet.cell(56, 2, "=SUM(C2:C3)")
-    discovery, frames = load_file_discovery(workbook_path(tmp_path, setup))
+    path = workbook_path(tmp_path, setup)
+    if variant == "formula":
+        cache_formulas(path, {"B56": ("n", "3")})
+    discovery, frames = load_file_discovery(path)
     pop = discovery.sheets["Sales"].population
     assert pop.excluded_count == 0 and pop.uncertain
     assert frames["Sales"].index.tolist() == list(range(2, pop.loaded_count + 2))
+    if variant == "formula":
+        assert frames["Sales"].at[56, "id"] == 3
 
 
 def test_internal_blank_duplicate_missing_identifier_and_repeated_header(tmp_path):
@@ -93,9 +123,11 @@ def test_internal_blank_duplicate_missing_identifier_and_repeated_header(tmp_pat
                     ["id", "title"], ["Total", "=SUBTOTAL(3,A2:A4)"]):
             sheet.append(row)
         sheet.auto_filter.ref = "A1:B6"
-    disc, frames = load_file_discovery(workbook_path(tmp_path, setup))
+    path = cache_formulas(workbook_path(tmp_path, setup), {"B6": ("n", "0")})
+    disc, frames = load_file_discovery(path)
     data = frames["Sales"]
     assert data.index.tolist() == [2, 3, 4, 5, 6]
+    assert data.at[6, "title"] == 0
     assert data.iloc[1].isna().all() and data.iloc[0].equals(data.iloc[2])
     pop = disc.sheets["Sales"].population
     assert pop.uncertain and "repeated headers" in pop.limitation and "totals" in pop.limitation

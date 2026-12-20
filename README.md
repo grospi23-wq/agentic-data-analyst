@@ -218,18 +218,49 @@ CSV options on Excel or SQL sources also fail. Errors omit field contents.
 
 ### Analytical row populations
 
+For Excel, the service routes a workbook with multiple worksheets to multi-sheet
+analysis unless you supply `target_sheet`. Direct single-sheet calls such as
+`execute_analysis_mission(path)` may omit the name only when there is one worksheet.
+An unavailable or ambiguous selection stops preflight.
+
 Discovery resolves worksheet membership before strategy, profiling, joins or measurements. A flat
 worksheet normally supplies headers in row 1. For a lower header, automatic resolution requires
 one agreed, full-width Excel table or AutoFilter starting in column A. Each preceding row must
 be blank or contain a single full-width merged text title. A header must be complete, unmerged
-and uniquely labelled. Multiple declared tables and conflicting header positions stop analysis.
+and uniquely labelled. Excel header values use the same string names in the frame, metadata,
+joins and measurements. Text keeps its spelling. Numbers and dates use the string form of
+the value read by openpyxl, independent of Excel display formatting. Labels must be nonblank
+and unique both as source values and after conversion to text and trimming surrounding
+whitespace. Trimming is for validation only. Formula and error headers are unsupported.
+Multiple declared tables and conflicting header positions stop analysis.
 Conflicting end rows with an ordinary first-row header retain the rows and disclose uncertainty.
 
 The manifest records the physical header row, selection method and preamble range. Loaded rows
 are counted from immediately below the header through the last physically populated row, including
-internal blanks and formulas without a cached result. Formatting alone does not
-extend the population. CSV counts logical data records. SQL uses all rows in the loaded
+internal blanks and formula cells, even if a result is unavailable. Explicitly stored empty
+text counts as a value (`""`), even when it is the only value in the last row. Formatting
+alone does not extend the population. CSV counts logical data records. SQL uses all rows in the loaded
 result. Their one-based ordinals are local to that load, not persistent entity identifiers.
+
+Excel values come from the saved workbook at independently checked row positions. The loader
+does not execute formulas. A selected error cell, formula error or missing formula result
+stops preflight with a cell address. Recalculate and save the workbook in a spreadsheet
+application, correct errors or explicitly select the intended rows. Excluded rows and
+unselected sheets do not contribute observations. Cached zero, false and text results retain
+their types. For a formula with a string cache (`t="str"`), an explicit empty `<v/>` stores
+the empty string. An absent value element or an empty numeric cache is an unknown result.
+Literal text such as `#N/A` remains text. Reports disclose use of saved formula results
+because their freshness cannot be verified.
+
+A table with one declared totals row (`totalsRowCount=1`) may have a matching AutoFilter
+ending one row earlier. The header and columns must coincide. Automatic selection excludes
+the total only when the full table boundary reconciles with the loaded rows or a separately
+identified footer. A contradictory visibility flag or a merge crossing the boundary prevents
+this deduction. The manifest counts the total as loaded and records its excluded physical
+row and reason. A visibility flag, label, formula or shortened filter alone cannot establish
+a total. Unresolved declarations keep the ordinary ambiguity rules. Explicit row selections
+take precedence, including when they retain a possible total. Review retained totals before
+aggregating to avoid double counting.
 
 An automatic footer exclusion requires a full-width, header-aligned table or AutoFilter range,
 agreement among declarations, a fully blank separator immediately after the range, and a distinct
