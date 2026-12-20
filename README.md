@@ -24,7 +24,7 @@ Standard LLM-based analysis often fails on real-world relational data because it
 ## 🏗️ Core Architectural Innovations
 
 ### 1. Deterministic Discovery & Join Planning
-The `data_discovery_lib` serves as a non-LLM preprocessing layer. It calculates value overlap and cardinality via statistical sampling to generate high-confidence join hints (e.g., `one_to_many`, `left join`). Strategy prompts receive schema, population and relationship metadata. Sample cells and sample rows stay local.
+The `data_discovery_lib` preprocessing layer reports observed key overlap, coverage and multiplicity for candidate joins. Strategy prompts receive schema, population and relationship metadata. Sample cells and sample rows stay local.
 
 ### 2. Persistent Memory & Schema Fingerprinting
 Utilizing `aiosqlite` and `memory_manager.py`, the system generates a stable SHA-256 hash of the dataset's structure. This allows the engine to:
@@ -313,8 +313,8 @@ Planning metadata keeps four questions separate.
   nonmissing observation order. Distinctness and order never establish an identifier.
 
 Both strategy routes receive these signals without sample rows or values. Lean mode uses
-compact JSON. Compare `inspected_rows` with `row_count` because SQL discovery uses up to
-500 rows. Execution validates the actual inputs. Strategy exclusions apply to numerical
+compact JSON. The standalone SQL preview inspects up to 500 rows per table. SQL missions
+derive metadata and candidates anew from the full loaded tables. Strategy exclusions apply to numerical
 profiles only. Missingness and its evidence cover every column of each profiled table.
 Established identifiers and nominal codes require appropriate key, grouping or coverage
 analysis. Arithmetic needs independent justification from units, grain and meaning.
@@ -369,11 +369,36 @@ and potential repetition of source measures. Only reconciled joins with at least
 an eligible, Critic-approved report can be written to memory. The SQLite format is unchanged;
 every stored configuration, including legacy records, needs a new contract and audit on reuse.
 Legacy single-name memory keys remain SQLite TEXT. Other ordered pairs use JSON encoded as a
-SQLite BLOB. This keeps even a literal column named like the serialized JSON distinct. Discovery
-uses shared names and bounded identifier-name hints such as `Depots.id` and `Loads.depot_code`,
-then checks sampled overlap. It considers the first eight identifier-like names per table and
-up to 64 cross-name candidates overall. The strategy can declare composite keys from the
-schema and analytical purpose. Discovery does not enumerate combinations or establish business meaning.
+SQLite BLOB. This keeps even a literal column named like the serialized JSON distinct.
+
+#### Relationship discovery
+
+Shared names qualify through naming or low-distinctness hints from either side. Discovery
+also considers related names such as `Depots.id` and `Loads.depot_code`. Matching ignores
+case unless labels collide within a table, in which case shared names must match exactly.
+The application retains the original labels. Identifier hints receive priority. A shared
+name or even full overlap cannot establish business meaning. Strategy can still specify
+composite keys. Discovery examines single keys only.
+
+For compatible key types, discovery counts each non-null key on both sides and reports
+positive overlap. `shared_keys` counts distinct matched keys. `matched_pairs` sums the products
+of the two key frequencies. Per-side counts report inspected rows, nulls, distinct keys,
+duplicated keys, matched rows, unmatched rows including nulls, and source rows repeated by
+multiple matches. No key values are sent to the planner. Partial SQL previews report
+`sampled` evidence and leave cardinality and join type unknown. Complete observations use
+all non-null keys for cardinality, even those outside the overlap.
+
+An inner hint requires complete one-to-one coverage in both directions. A conditional left
+hint places the repeating side on the left to preserve that population. The other side may
+lose rows or repeat measures. Partial one-to-one coverage and many-to-many matches require
+an independent decision. Execution checks the contract and resource limits again.
+
+Per discovery call, two name indexes each allow 10,000 pair comparisons. The shortlist
+allows 256 shared-name candidates and 64 cross-name candidates, using up to eight sorted
+identifier stems per table for cross-name matching. Each pair and the summary cache are
+bounded at two million input rows. The cumulative comparison budget is ten million input
+key observations, counting both sides again on reuse. Discovery reports truncation through
+`relationship_limitations`. Missing suggestions cannot establish absence of a relationship.
 
 ### Decimal numeric profiling
 

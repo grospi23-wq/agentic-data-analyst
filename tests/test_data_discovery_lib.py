@@ -6,7 +6,7 @@ Comprehensive tests for lib/data_discovery_lib.py.
 Coverage targets:
   - _classify_column     — families, hints, eligibility and structural facts
   - _detect_by_name      — shared-name relationship detection, joinability filter
-  - _verify_by_value_overlap — confidence boost, cardinality, join hint
+  - _verify_by_value_overlap — coverage, cardinality, join hint
   - run_dataset_discovery — CSV + Excel integration, column metadata correctness
   - get_semantic_sample  — empty DF, float rounding, row limits
 """
@@ -134,23 +134,23 @@ class TestDetectByName:
         assert len(rels) == 1
         assert rels[0].column_a == "customer_id" or rels[0].column_b == "customer_id"
 
-    def test_id_suffix_boosts_confidence_to_09(self):
+    def test_id_suffix_is_identifier_evidence(self):
         sheets = {
             "a": _make_sheet("a", "order_id"),
             "b": _make_sheet("b", "order_id"),
         }
         rels = _detect_by_name(sheets)
         assert len(rels) == 1
-        assert rels[0].confidence == 0.9
+        assert rels[0].name_basis == "identifier"
 
-    def test_non_id_suffix_confidence_07(self):
+    def test_shared_name_without_id_hint(self):
         sheets = {
             "a": _make_sheet("a", "region"),
             "b": _make_sheet("b", "region"),
         }
         rels = _detect_by_name(sheets)
         assert len(rels) == 1
-        assert rels[0].confidence == 0.7
+        assert rels[0].name_basis == "shared_name"
 
     def test_high_distinct_amount_not_suggested(self):
         sheets = {
@@ -209,7 +209,7 @@ class TestVerifyByValueOverlap:
         return ColumnRelationship(
             sheet_a=sheet_a, column_a=col_a,
             sheet_b=sheet_b, column_b=col_b,
-            confidence=0.9, detection_method="name_match",
+            detection_method="name_match",
         )
 
     def test_high_overlap_relationship_preserved(self):
@@ -224,8 +224,8 @@ class TestVerifyByValueOverlap:
         assert len(result) == 1
         assert result[0].detection_method == "combined"
 
-    def test_low_overlap_relationship_filtered(self):
-        """< 15% overlap → relationship discarded."""
+    def test_disjoint_relationship_filtered(self):
+        """No shared key means no observed relationship."""
         dfs = {
             "a": pd.DataFrame({"customer_id": range(1, 101)}),
             "b": pd.DataFrame({"customer_id": range(5000, 5100)}),  # no overlap
@@ -247,11 +247,11 @@ class TestVerifyByValueOverlap:
         rel = ColumnRelationship(
             sheet_a="customers", column_a="customer_id",
             sheet_b="orders", column_b="customer_id",
-            confidence=0.9, detection_method="name_match",
+            detection_method="name_match",
         )
         result = _verify_by_value_overlap(dfs, [rel])
-        if result:  # if overlap threshold met
-            assert result[0].cardinality == "one_to_many"
+        rel, = result
+        assert rel.cardinality == "one_to_many" and rel.left_sheet_hint == "orders"
 
     def test_many_to_many_cardinality_detected(self):
         """Neither column unique → many_to_many."""
@@ -262,43 +262,26 @@ class TestVerifyByValueOverlap:
         }
         rel = self._base_rel(sheet_a="a", sheet_b="b")
         result = _verify_by_value_overlap(dfs, [rel])
-        if result:
-            assert result[0].cardinality == "many_to_many"
+        rel, = result
+        assert rel.cardinality == "many_to_many" and rel.join_type_hint == "unknown"
 
-    def test_missing_sheet_passes_through(self):
-        """If a sheet is missing from dfs, the relationship passes through unchanged."""
-        dfs = {}  # no DFs loaded
-        rel = self._base_rel()
-        result = _verify_by_value_overlap(dfs, [rel])
-        assert len(result) == 1
-        assert result[0].detection_method == "name_match"  # not updated
+    def test_missing_sheet_cannot_supply_evidence(self):
+        assert _verify_by_value_overlap({}, [self._base_rel()]) == []
 
-    def test_confidence_boosted_for_good_overlap(self):
-        """High overlap should increase confidence above the base name-match score."""
+    def test_observed_overlap_counts(self):
         ids = list(range(1, 101))
         dfs = {
             "customers": pd.DataFrame({"customer_id": ids}),
             "orders": pd.DataFrame({"customer_id": ids * 2}),
         }
-        rel = self._base_rel()
-        result = _verify_by_value_overlap(dfs, [rel])
-        if result:
-            assert result[0].confidence >= rel.confidence
+        rel, = _verify_by_value_overlap(dfs, [self._base_rel()])
+        assert (rel.shared_keys, rel.matched_pairs) == (100, 200)
+        assert (rel.side_a.matched_rows, rel.side_b.matched_rows) == (200, 100)
+        assert "confidence" not in rel.model_dump()
 
-    def test_results_sorted_by_confidence_descending(self):
-        """Verified relationships are returned sorted by confidence (highest first)."""
-        ids = list(range(1, 51))
-        dfs = {
-            "a": pd.DataFrame({"col1": ids, "col2": [i % 5 for i in ids]}),
-            "b": pd.DataFrame({"col1": ids, "col2": [i % 5 for i in ids]}),
-        }
-        rels = [
-            ColumnRelationship(sheet_a="a", column_a="col1", sheet_b="b", column_b="col1", confidence=0.9, detection_method="name_match"),
-            ColumnRelationship(sheet_a="a", column_a="col2", sheet_b="b", column_b="col2", confidence=0.7, detection_method="name_match"),
-        ]
-        result = _verify_by_value_overlap(dfs, rels)
-        if len(result) >= 2:
-            assert result[0].confidence >= result[1].confidence
+    def test_identifier_hints_prioritized_over_low_distinctness(self):
+        sheets = {name: _make_sheet(name, "region", "user_id") for name in ("b", "a")}
+        assert [r.column_a for r in _detect_by_name(sheets)] == ["user_id", "region"]
 
 
 # ---------------------------------------------------------------------------
@@ -432,30 +415,13 @@ class TestGetSemanticSample:
 # ---------------------------------------------------------------------------
 
 class TestColumnRelationshipModel:
-    def test_confidence_below_zero_rejected(self):
-        with pytest.raises(Exception):
-            ColumnRelationship(
-                sheet_a="a", column_a="id", sheet_b="b", column_b="id",
-                confidence=-0.1,
-                detection_method="name_match",
-            )
-
-    def test_confidence_above_one_rejected(self):
-        with pytest.raises(Exception):
-            ColumnRelationship(
-                sheet_a="a", column_a="id", sheet_b="b", column_b="id",
-                confidence=1.1,
-                detection_method="name_match",
-            )
+    @pytest.mark.parametrize("invalid", [{"scope": "certain"}, {"matched_pairs": -1}, {"shared_keys": -1}])
+    def test_invalid_observation_rejected(self, invalid):
+        with pytest.raises(ValueError):
+            ColumnRelationship(sheet_a="a", column_a="id", sheet_b="b", column_b="id", **invalid)
 
     def test_valid_relationship_constructed(self):
-        rel = ColumnRelationship(
-            sheet_a="orders", column_a="customer_id",
-            sheet_b="customers", column_b="customer_id",
-            confidence=0.85,
-            detection_method="combined",
-            cardinality="one_to_many",
-            join_type_hint="inner",
-        )
-        assert rel.confidence == 0.85
-        assert rel.cardinality == "one_to_many"
+        rel = ColumnRelationship(sheet_a="orders", column_a="customer_id",
+                                 sheet_b="customers", column_b="customer_id")
+        assert rel.scope == "unverified" and rel.shared_keys is None
+        assert rel.cardinality == rel.join_type_hint == "unknown"

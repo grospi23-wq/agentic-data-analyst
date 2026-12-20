@@ -18,7 +18,7 @@ from urllib.parse import unquote, urlsplit
 from uuid import uuid4
 from pathlib import Path
 from types import MappingProxyType
-from typing import Dict, List, cast, Tuple
+from typing import Dict, cast, Tuple
 from generated_modules.data_profiler import ProfilerReport, get_full_profile
 from schema import (
     SheetAnalysisPlan, SpecialistType, AnalystDraft, MultiSheetStrategy, CriticReport,
@@ -48,28 +48,18 @@ from memory_schema import (
 from memory_manager import MemoryManager
 import prompt_builders as pb
 from lib.path_utils import resolve_file_path, resolve_sql_connection
-from lib.data_discovery_lib import load_file_discovery, read_sql_frame, run_sql_discovery, GlobalDiscoveryMap
+from lib.data_discovery_lib import load_file_discovery, load_sql_discovery, GlobalDiscoveryMap
 from lib.csv_ingestion import CsvMissingValues, CsvSchema
 from lib.joins import JoinBatch, JoinError, run_join_plan
-from lib.population import PopulationError, PopulationOverrides, frame_digest
+from lib.population import PopulationError, PopulationOverrides
 from lib.profile_payload import model_profile
 from lib.presentation import default_layout, resolve_layout, reviewed_sections
 from lib.report_compiler import CompilationError, compile_report, draft_catalog, unpublished_draft
 from lib.revision import apply_correction, correction_request, revision_diff
 from lib.validation import Attempt, EvidenceLedger, Metric, Review, TextIssue, check_claims, render_claims, retry_review_context
 from execution_backend import CodeExecutionBackend
-from sqlalchemy import text
 
 OUTPUT_DIR = Path("outputs")
-
-
-def _load_dataframes_from_sql_sync(engine, table_names: List[str]) -> Dict[str, pd.DataFrame]:
-    """Load all tables from SQL in one thread to avoid blocking the event loop."""
-    preparer = engine.dialect.identifier_preparer
-    return {
-        n: read_sql_frame(engine, text(f"SELECT * FROM {preparer.quote(n)}"))
-        for n in table_names
-    }
 
 
 # ---------------------------------------------------------------------------
@@ -455,11 +445,7 @@ def _load_sql_source(source: str) -> tuple[GlobalDiscoveryMap, dict[str, pd.Data
                 in_memory = database == ":memory:" or engine.url.query.get("mode") == "memory"
             if not in_memory and not Path(database).is_file():
                 raise DataAvailabilityError("The SQLite source file is unavailable.")
-        discovery = run_sql_discovery(engine, "SQL database")
-        dfs = _load_dataframes_from_sql_sync(engine, list(discovery.sheets))
-        for name, frame in dfs.items():
-            discovery.sheets[name]._frame_digest = frame_digest(frame)
-        return discovery, dfs
+        return load_sql_discovery(engine, "SQL database")
     finally:
         engine.dispose()
 

@@ -169,7 +169,18 @@ class JoinBatch:
     fingerprints: dict[str, str]
 
 
-def _key_type(series):
+def join_plan_cells(rows, left, right, common_key_count, roles):
+    return max(1, rows) * (len(left.columns) + len(right.columns) - common_key_count + roles + 2)
+
+
+def key_cardinality(left_duplicates: bool, right_duplicates: bool) -> Cardinality:
+    """Classify both non-null key populations, including keys outside the overlap."""
+    if left_duplicates:
+        return "many_to_many" if right_duplicates else "many_to_one"
+    return "one_to_many" if right_duplicates else "one_to_one"
+
+
+def join_key_type(series):
     non_null = series.dropna()
     kind = pd.api.types.infer_dtype(non_null.to_numpy(dtype=object), skipna=False)
     if len(non_null) and kind not in {"integer", "string", "floating", "boolean", "bytes", "decimal",
@@ -308,14 +319,13 @@ def _predict(frames, c):
     if (len(left) + len(right)) * len(pairs) > MAX_PLAN_CELLS:
         raise JoinError("Join key components exceed the application resource bound.")
     for pair in pairs:
-        ak, bk = _key_type(left[pair.left]), _key_type(right[pair.right])
+        ak, bk = join_key_type(left[pair.left]), join_key_type(right[pair.right])
         if ak and bk and ak != bk:
             raise JoinError("Incompatible join key types; identifiers were not converted.")
     a = _key_vector(left, [p.left for p in pairs])
     b = _key_vector(right, [p.right for p in pairs])
     ac, bc = Counter(a.dropna().tolist()), Counter(b.dropna().tolist())
-    actual = ("many" if any(n > 1 for n in ac.values()) else "one") + "_to_" + (
-              "many" if any(n > 1 for n in bc.values()) else "one")
+    actual = key_cardinality(any(n > 1 for n in ac.values()), any(n > 1 for n in bc.values()))
     matched_pairs = sum(n * bc.get(k, 0) for k, n in ac.items())
     la, lc = _side(a, ac, bc, c.join_type != "inner")
     ra, rc = _side(b, bc, ac, c.join_type == "outer")
@@ -343,7 +353,7 @@ def _execute(frames, roots, prediction, keys, lc, rc, remaining_cells, observed)
         if c.output_grain == role + "_row" and (other_only or audit.max_copies > 1):
             raise JoinError("The join would violate its declared output grain.")
     roles = sum(len(roots[name]) if name in roots else 1 for name in (c.left_sheet, c.right_sheet))
-    cells = max(1, predicted) * (len(left.columns) + len(right.columns) - len(common_keys) + roles + 2)
+    cells = join_plan_cells(predicted, left, right, len(common_keys), roles)
     if (predicted > MAX_OUTPUT_ROWS or cells > remaining_cells or roles > MAX_LINEAGE_ROLES
             or (c.max_output_rows is not None and predicted > c.max_output_rows)):
         raise JoinError("Predicted join expansion exceeds the plan or application resource bound.")

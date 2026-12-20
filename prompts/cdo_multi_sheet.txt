@@ -32,6 +32,24 @@ CRITICAL RULES:
 - MODE: Supply join contracts for joined or both mode. Use separate mode without joins for independent analysis.
 - SYNC: Every join result_name MUST have a corresponding SheetAnalysisPlan.
 
+RELATIONSHIP EVIDENCE:
+- Names and distinctness prioritize inspection. Even complete overlap cannot establish a business
+  relationship. Justify the entity, grain and intended population independently. Check
+  relationship_limitations for skipped candidates. Absence of a hint cannot rule out a join.
+- scope=sampled describes inspected rows only. Never infer population uniqueness or choose a join
+  from a sample alone. For scope=complete, cardinality describes non-null keys from sheet_a to
+  sheet_b, including duplicates outside the overlap. Reverse the cardinality if you swap sides.
+- shared_keys counts distinct matches. matched_pairs counts matching row pairs. Compare side_a and
+  side_b matched_rows, unmatched_rows (including null_rows) and repeated_rows against input_rows.
+  For complete observations, inner output rows equal matched_pairs. Add unmatched_rows from the
+  preserved side for left joins or from both sides for outer joins.
+  Discovery counts guide planning only. Use the execution audit and verified measurements for claims.
+- For a conditional LEFT hint, place left_sheet_hint on the left only if its rows are the intended
+  population. Use all_left and left_row for that goal. Check losses and repetition on the other side.
+  If both populations must survive, explicitly require both and assess the resulting grain.
+  An unknown hint requires an independent choice or separate analysis. Never infer that unmatched
+  rows are disposable or that repeated source measures can be added.
+
 COLUMN PLANNING:
 - value_family describes observed values. inferred_role is tentative. Use definitions, units and grain
   to assess meaning. A name_hint, high distinct_count or unit_step alone cannot establish an identifier.
