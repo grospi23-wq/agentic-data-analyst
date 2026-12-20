@@ -296,11 +296,17 @@ schema-only history and different row selections.
 Planning metadata keeps four questions separate.
 
 * `value_family` describes nonmissing observations. Numeric, Boolean, temporal, text, mixed,
-  other and empty are separate families. Storage dtype remains available.
-* `profile` describes exploratory input support. Numeric projections use the existing
-  statistics-only precision checks. Native Boolean columns support correlation only.
-  `outlier_eligible` also requires at least 20 distinct projected numbers under the default
-  profiler policy. Eligibility cannot guarantee a finite or meaningful statistic.
+  other and empty are separate families. Storage dtype remains available. Nullable Boolean
+  columns from Excel and SQL retain pandas nullable `boolean` storage rather than falling back
+  to `object`.
+* `profile` describes exploratory numeric profiling support (`numeric` or `none`). Numeric
+  eligibility aligns with verified numeric rules: finite real numbers only, with Boolean,
+  temporal, complex, empty and non-finite columns excluded (`none`). Quiet `Decimal("NaN")` is
+  treated as missing consistently across discovery, profiling and measurements.
+  `outlier_eligible` requires mathematically non-trivial Tukey 1.5×IQR support (at least 4
+  valid observations and 2 distinct values, i.e., non-constant) rather than an arbitrary
+  cardinality cutoff.
+  Eligibility cannot guarantee a meaningful business statistic.
   `numeric_measurement` requires an observed value and full input validation by the verified
   numeric engine. For example, a precise Decimal or a Python integer outside native storage
   can support verified arithmetic even when numerical profiling is unavailable.
@@ -400,33 +406,36 @@ bounded at two million input rows. The cumulative comparison budget is ten milli
 key observations, counting both sides again on reuse. Discovery reports truncation through
 `relationship_limitations`. Missing suggestions cannot establish absence of a relationship.
 
-### Decimal numeric profiling
+### Exploratory profiling and precision
 
-SQL driver Decimal values remain intact in source frames, join keys, fingerprints and evidence.
-For correlations and outlier statistics only, a temporary binary64 projection accepts finite
-Decimals and ordinary missing cells. Each projected value must round-trip through its shortest
-decimal display. A value projected to an integer must also equal that binary64 integer exactly.
-For nonzero magnitudes the supported interval is from the fourth root of the smallest normal
-binary64 value to the fourth root of its largest value divided by four times the square root of
-the row count. This conservative range leaves room for products of sums of squared deviations.
-These checks limit precision loss. All resulting statistics are approximate, including when the
-inputs are exactly representable. A scalar round-trip alone does not preserve the relative
-spacing of near-constant values. For each requested Pearson pair involving a supported Decimal
-column, the profiler selects rows present on both sides. It subtracts each column's paired
-minimum and divides by its paired range using 40 significant decimal digits before converting
-the offsets to binary64. Pearson correlation is invariant under these positive changes of
-scale. The scaled inputs are used only for correlation. Quartiles and outlier samples retain
-their original units, and missing counts come from the input frame.
+SQL driver Decimal values and native 64-bit integers remain intact in source frames, join keys,
+fingerprints and evidence. The profiler reuses the verified Tukey quartile/fence primitives
+(`lib/descriptive_statistics.py`) over valid non-missing observations:
 
-Pairs with fewer than two shared observations, a constant paired input, or a non-finite paired
-value have no reported Decimal correlation. The profiler also omits non-finite coefficients and
-coefficients outside `[-1, 1]`. The reviewed limitations identify the pair and reason for each
-omission. Decimal/text and other mixed Decimal columns, out-of-range
-values and non-finite Decimals receive an explicit omission reason. Signaling Decimal NaN
-stops import because the frame library cannot consistently represent its missingness.
-The profile, Critic-reviewed report and published limitations carry the applicable precision
-notice. The scalar sum method below operates directly on original Decimal values and can
-establish an exact total. The meaning of the column and its currency require source context.
+* **Outliers:** Quartiles, strict 1.5×IQR fences (`v < Q1 − 1.5 IQR` or `v > Q3 + 1.5 IQR`),
+  outlier counts and denominators (`outlier_count / valid_count`) match `measure_table`
+  exactly across integers (including values beyond ±2^53), finite floats, mixed integer/float
+  columns and supported Decimals. Quartiles preserve their native scale without fixed
+  two-decimal truncation, and `OutlierReport` rejects `NaN`/`Inf`. Explicit
+  `outlier_columns` / `target_columns_for_outliers` requests are respected directly, while
+  default profiling skips columns where Tukey 1.5×IQR cannot flag outliers (`< 4` valid values
+  or constant).
+* **Pearson correlations:** Boolean, temporal, complex, empty and non-finite columns are
+  excluded. Well-conditioned complete native float/safe-integer pairs use fast vectorized
+  computation; Decimal, large-integer (`|x| > 2^53`), near-constant integer or float,
+  missing-value and extreme-magnitude (`1e160`, `1e-165`) pairs subtract the paired minimum in
+  exact precision before scaling into `[0, 1]` and evaluating `statistics.correlation`. Tiny
+  ULP rounding overshoot (`<= 16 * float_info.epsilon` past `±1`) falls back to the verified
+  exact rational `signed_squared_pearson` + `square_root` engine rather than blindly clamping,
+  while larger out-of-bounds or non-finite results are omitted with explicit reasons. `SheetAnalysisPlan.run_correlation_matrix=False`
+  opts a sheet out of correlations while preserving missingness and outlier profiling.
+* **Explicit omissions and join lineage:** Non-finite columns, out-of-range or non-round-tripping
+  Decimals, mixed Decimals, integers exceeding native 64-bit storage and incompatible requested
+  columns produce explicit `numeric_limitations` entries instead of silent coercion or misleading
+  values. Quiet `Decimal("NaN")` is treated as missing; signaling `Decimal("sNaN")` stops import.
+  When profiling a joined table, source columns whose `JoinAudit` lineage has repeated rows
+  (`repeated_rows > 0`) are automatically omitted from numerical profiling with an explicit
+  fan-out limitation, while missingness continues to cover every column of the table.
 
 ### Validation and publication
 

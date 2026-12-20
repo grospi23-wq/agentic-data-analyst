@@ -203,6 +203,9 @@ class SheetAnalysisPlan(BaseModel):
     excluded_from_profiling: List[str]
     correlation_columns: List[str]
     primary_focus: str
+    run_correlation_matrix: bool = True
+    run_outlier_detection: bool = True
+    target_columns_for_outliers: List[str] | None = None
 
 
 class MultiSheetStrategy(BaseModel):

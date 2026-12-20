@@ -12,7 +12,9 @@ DECISIONS:
    - Set specialist_type to the best match. This drives analyst specialization downstream.
 
 2. MODE: "separate" (unrelated), "joined" (core relation), or "both".
-3. PER-SHEET: Identify IDs to exclude and set correlation_columns and primary_focus.
+3. PER-SHEET: Identify IDs to exclude, set primary_focus, and configure profiling explicitly:
+   set run_correlation_matrix=false to opt out of correlations (or specify correlation_columns),
+   and set run_outlier_detection=false or target_columns_for_outliers when scoping outlier checks.
 4. JOINS: Define left/right_sheet, result_name, and join_type. Supply either on_column for a single shared
    name or an ordered key_pairs list of {"left": "left_column", "right": "right_column"} objects.
    Use one pair for differently named identifiers. For a composite key, use all required components
@@ -57,10 +59,14 @@ COLUMN PLANNING:
   codes and numbered fields available for contextual review. Never average identifiers or nominal codes.
 - Put contextually established identifiers in id_like_columns and exclude them from numerical profiling.
   Missingness still covers every column. Keep exact labels for grouping, predicates and joins.
-- profile=numeric permits exploratory correlations. Request outliers only when outlier_eligible and
-  meaningful. correlation_only permits Boolean correlation with justified encoding. none skips numerical
-  profiling. numeric_measurement separately indicates support for verified numeric input. Check precision
-  and coverage for each result. Counts and missingness do not require numeric_measurement.
+- profile=numeric permits exploratory outliers and correlations. Request outliers only when outlier_eligible
+  (at least 4 valid observations and 2 distinct values) and meaningful; set run_correlation_matrix=false to
+  opt out of correlations on a sheet. profile=none (including Booleans, temporal columns and non-finite or
+  out-of-range inputs) skips numerical profiling; use event_rate or grouped comparisons for Booleans.
+  On joined tables, source columns repeated by join fan-out are automatically omitted from numerical profiling
+  to avoid distorted outliers and correlations; profile the original source table instead.
+  numeric_measurement separately indicates support for verified numeric input. Check precision and coverage
+  for each result. Counts and missingness do not require numeric_measurement.
 - When inspected_rows is smaller than row_count, these signals cover a sample. Validate on full data.
 
 ANALYTICAL FEASIBILITY:

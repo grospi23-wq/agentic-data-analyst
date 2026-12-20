@@ -99,11 +99,19 @@ class TestClassifyColumn:
         assert meta.inferred_role == "identifier_candidate"
         assert meta.distinct_count == len(set(values))
 
-    @pytest.mark.parametrize("distinct", [3, 19, 20, 40])
-    def test_outlier_threshold_is_separate_from_role(self, distinct):
-        meta = _classify_column(pd.Series(list(range(distinct)) * 5, name="quantity"))
+    @pytest.mark.parametrize("values,expected_distinct,expected_eligible", [
+        ([5, 5, 5, 5, 5], 1, False),          # constant
+        ([10, 10, 10, 100], 2, True),         # legitimate 2-distinct Tukey outlier (n >= 4)
+        ([1, 2, 3], 3, False),                # n < 4 (Tukey IQR cannot flag outliers)
+        ([1, 2, 3, 100], 4, True),            # n >= 4 and non-constant
+        (list(range(3)) * 5, 3, True),        # low-distinct non-constant measure (no arbitrary 20 cutoff)
+        (list(range(19)) * 2, 19, True),      # 19 distinct values
+        (list(range(40)), 40, True),          # 40 distinct values
+    ])
+    def test_outlier_eligibility_is_principled_and_separate_from_role(self, values, expected_distinct, expected_eligible):
+        meta = _classify_column(pd.Series(values, name="quantity"))
         assert meta.inferred_role == "measure_candidate"
-        assert meta.distinct_count == distinct and meta.outlier_eligible == (distinct >= 20)
+        assert meta.distinct_count == expected_distinct and meta.outlier_eligible == expected_eligible
 
     @pytest.mark.parametrize("distinct", [4, 50, 200])
     def test_distinct_text_does_not_imply_free_text(self, distinct):

@@ -50,7 +50,7 @@ import prompt_builders as pb
 from lib.path_utils import resolve_file_path, resolve_sql_connection
 from lib.data_discovery_lib import load_file_discovery, load_sql_discovery, GlobalDiscoveryMap
 from lib.csv_ingestion import CsvMissingValues, CsvSchema
-from lib.joins import JoinBatch, JoinError, run_join_plan
+from lib.joins import JoinAudit, JoinBatch, JoinError, run_join_plan
 from lib.population import PopulationError, PopulationOverrides
 from lib.profile_payload import model_profile
 from lib.presentation import default_layout, resolve_layout, reviewed_sections
@@ -97,16 +97,34 @@ def _validate_candidate(attempt: Attempt, draft: AnalystDraft, frames: dict[str,
     attempt.issues = tuple(sorted(issues, key=lambda issue: isinstance(issue, TextIssue)))
 
 
+def _repeated_columns(audit: JoinAudit | None) -> set[str]:
+    if audit is None:
+        return set()
+    return {
+        col.output_column
+        for root in audit.lineage
+        if root.repeated_rows
+        for col in root.columns
+    }
+
+
 async def _profile_sheet_async(
     df: pd.DataFrame, 
     plan: SheetAnalysisPlan,
     correlations_enabled: bool = True,
+    audit: JoinAudit | None = None,
 ) -> Tuple[str, ProfilerReport]:
     """Runs statistical profiling on a single dataframe in a thread pool."""
-    columns = (plan.correlation_columns or None) if correlations_enabled else []
-    report = await asyncio.to_thread(get_full_profile, df, skip_discrete_outliers=True,
-                                     excluded_columns=plan.id_like_columns + plan.excluded_from_profiling,
-                                     correlation_columns=columns)
+    enabled = correlations_enabled and plan.run_correlation_matrix
+    columns = (plan.correlation_columns or None) if enabled else []
+    outliers = plan.target_columns_for_outliers if plan.run_outlier_detection else []
+    report = await asyncio.to_thread(
+        get_full_profile, df, skip_discrete_outliers=True,
+        outlier_columns=outliers,
+        excluded_columns=plan.id_like_columns + plan.excluded_from_profiling,
+        correlation_columns=columns,
+        repeated_columns=_repeated_columns(audit),
+    )
     return plan.sheet_name, report
 
 
@@ -178,16 +196,18 @@ async def _shared_phase4_profiling(
     dfs: Dict[str, pd.DataFrame], 
     strategy: MultiSheetStrategy, 
     mission_label: str = "Mission",
-    bridge: UIBridge | None = None
+    bridge: UIBridge | None = None,
+    join_audits: Dict[str, JoinAudit] | None = None,
 ) -> Dict[str, ProfilerReport]: 
     """Shared Phase 4: Parallel profiling of all active datasets."""
     if bridge:
         await bridge.emit(4, "Profiling", "running", f"Starting parallel profiling for {mission_label}")
 
+    audits = join_audits or {}
     with logfire.span(f"Phase 4: Parallel Profiling ({mission_label})"):
         active_plans = [p for p in strategy.per_sheet_plans if p.should_profile]
         tasks = [
-            _profile_sheet_async(dfs[p.sheet_name], p) 
+            _profile_sheet_async(dfs[p.sheet_name], p, True, audits.get(p.sheet_name)) 
             for p in active_plans if p.sheet_name in dfs
         ]
         
@@ -456,6 +476,9 @@ def _single_strategy(sheet: str, strategy: AnalysisStrategy) -> MultiSheetStrate
         id_like_columns=strategy.id_like_columns,
         excluded_from_profiling=strategy.excluded_from_profiling,
         correlation_columns=strategy.correlation_columns if strategy.run_correlation_matrix else [],
+        run_correlation_matrix=strategy.run_correlation_matrix,
+        run_outlier_detection=strategy.run_outlier_detection,
+        target_columns_for_outliers=strategy.target_columns_for_outliers if strategy.run_outlier_detection else [],
     )
     return MultiSheetStrategy(
         analysis_mode="separate", business_hypothesis=strategy.business_hypothesis,
@@ -478,11 +501,9 @@ async def _single_analysis(
         await bridge.emit(2, "Strategy", "done", "Strategy defined.")
     _, profile = await _profile_sheet_async(deps.dfs[meta.name], strategy.per_sheet_plans[0],
                                             original.run_correlation_matrix)
-    profile.numeric_limitations.extend(meta.numeric_limitations)
-    if original.run_outlier_detection:
-        profile.outliers = [item for item in profile.outliers if item.column in original.target_columns_for_outliers]
-    else:
-        profile.outliers = []
+    for note in meta.numeric_limitations:
+        if note not in profile.numeric_limitations:
+            profile.numeric_limitations.append(note)
     profiles = {meta.name: profile}
     result["profile_results"] = profiles
     return await _shared_phase5_synthesis(deps, profiles, strategy, result["route"], bridge)
@@ -512,7 +533,7 @@ async def _relational_analysis(
             derived = {name: a.actual_rows for name, a in batch.audits.items()}
             await _check_data_access(deps, expected | derived, deps.evidence.source_fingerprints)
             result["join_audits"] = batch.audits.copy()
-        profiles = await _shared_phase4_profiling(deps.dfs, strategy, label, bridge)
+        profiles = await _shared_phase4_profiling(deps.dfs, strategy, label, bridge, deps.evidence.join_audits)
         result["profile_results"] = profiles
         attempt = await _shared_phase5_synthesis(deps, profiles, strategy, label, bridge)
         await _shared_phase5_5_persist_memory(schema_hash, attempt, manager, store, label)

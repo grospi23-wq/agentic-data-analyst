@@ -92,8 +92,9 @@ def test_ambiguous_names_and_sequences_remain_available(name):
     ([2**70, 2**70+1], object, "numeric", "none", True),
     ([2**53, 1.25], object, "numeric", "numeric", True),
     ([2**53+1, 1.25], object, "numeric", "none", False),
-    ([1, float("inf")], None, "numeric", "numeric", False),
-    ([True, None, False], "boolean", "boolean", "correlation_only", False),
+    ([1, float("inf")], None, "numeric", "none", False),
+    ([True, None, False], "boolean", "boolean", "none", False),
+    ([Decimal("1.25"), Decimal("NaN"), Decimal("2.5")], object, "numeric", "numeric", True),
     ([True, 2], object, "mixed", "none", False),
     (["1", "2"], "str", "text", "none", False),
     ([pd.Timestamp("2025-01-01")], None, "temporal", "none", False),
@@ -200,7 +201,7 @@ def test_profiler_contract_with_temporal_boolean_and_precision_boundaries():
     assert {c.name for c in meta.columns if c.outlier_eligible} == {r.column for r in report.outliers} == {
         "decimal", "mixed"}
     assert {c.name for c in meta.columns if c.profile != "none"} == set(report.correlations) == {
-        "decimal", "mixed", "flag"}
+        "decimal", "mixed"}
     assert {c.name for c in meta.columns if c.numeric_measurement} == {"decimal", "precise", "mixed", "huge"}
     assert set(report.missing_data.column_stats) == set(frame)
 

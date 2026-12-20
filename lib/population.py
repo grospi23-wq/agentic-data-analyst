@@ -310,6 +310,8 @@ def source_column(series: pd.Series):
     if any(isinstance(x, Decimal) and x.is_snan() for x in series):
         raise PopulationError(f"{series.name}: signaling Decimal NaN has no supported missing-value semantics.")
     kind = pd.api.types.infer_dtype(series, skipna=True)
+    if kind == "boolean" and series.isna().any():
+        return pd.array(series, dtype="boolean")
     if kind == "integer" and series.isna().any():
         integers = series.dropna()
         if integers.min() >= 0 and integers.max() >= 2**63:
@@ -331,12 +333,16 @@ def numeric_profile_column(series, limitations=None):
     if any(isinstance(x, Decimal) for x in series):
         converted = []
         reason = None
+        valid_count = 0
         # Correlation implementations may multiply two sums of squared deviations.
         max_magnitude = float_info.max ** 0.25 / (4 * max(1, len(series)) ** 0.5)
         for value in series:
             if isinstance(value, Decimal):
                 if value.is_snan():
                     raise PopulationError(f"{series.name}: signaling Decimal NaN has no supported missing-value semantics.")
+                if value.is_qnan():
+                    converted.append(float("nan"))
+                    continue
                 if not value.is_finite():
                     reason = "non-finite Decimal"
                     break
@@ -351,11 +357,14 @@ def numeric_profile_column(series, limitations=None):
                     reason = "magnitude outside the supported range for binary64 statistics"
                     break
                 converted.append(number)
+                valid_count += 1
             elif pd.api.types.is_scalar(value) and pd.isna(value):
                 converted.append(float("nan"))
             else:
                 reason = "mixed Decimal and other value types"
                 break
+        if not reason and valid_count == 0:
+            return series
         if limitations is not None:
             note = (f"Decimal numeric statistics omitted ({reason})." if reason else
                     "Decimal statistics use approximate binary64 arithmetic.")
@@ -363,7 +372,12 @@ def numeric_profile_column(series, limitations=None):
         if reason:
             return series
         return pd.Series(converted, dtype="float64", name=series.name, index=series.index)
-    if pd.api.types.infer_dtype(series) == "mixed-integer-float":
+    if pd.api.types.infer_dtype(series, skipna=True) == "mixed-integer-float":
+        if any(not isinstance(x, Integral) and not isfinite(float(x))
+               for x in series if not (pd.api.types.is_scalar(x) and pd.isna(x))):
+            if limitations is not None:
+                limitations.append(f"{series.name}: numeric statistics omitted (non-finite numeric observations).")
+            return series
         if all(abs(int(x)) <= 2**53 for x in series if isinstance(x, Integral)):
             return pd.to_numeric(series)
         if limitations is not None:

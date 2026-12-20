@@ -23,7 +23,7 @@ from openpyxl import load_workbook
 from pydantic import BaseModel, Field, PrivateAttr
 from sqlalchemy import inspect, text
 
-from generated_modules.data_profiler import MIN_OUTLIER_DISTINCT
+from generated_modules.data_profiler import assess_profile_column
 from lib.csv_ingestion import CsvMissingValues, CsvSchema, read_csv_frame
 from lib.joins import (
     MAX_INPUT_ROWS, MAX_OUTPUT_ROWS, MAX_PLAN_CELLS, Cardinality, JoinError, join_key_type,
@@ -31,7 +31,7 @@ from lib.joins import (
 )
 from lib.measurements import supports_numeric_measurement
 from lib.population import (
-    Population, PopulationError, PopulationOverrides, frame_digest, numeric_profile_column,
+    Population, PopulationError, PopulationOverrides, frame_digest,
     parse_excel_population, resolve_excel, source_column,
 )
 
@@ -43,7 +43,7 @@ class ColumnMetadata(BaseModel):
     name: str
     dtype: str
     value_family: ValueFamily
-    profile: Literal["numeric", "correlation_only", "none"]
+    profile: Literal["numeric", "none"]
     outlier_eligible: bool
     numeric_measurement: bool
     inferred_role: Literal["identifier_candidate", "code_candidate", "measure_candidate", "undetermined"]
@@ -196,16 +196,12 @@ def _classify_column(series: pd.Series) -> ColumnMetadata:
 
     # Keep the two numerical contracts independent. Neither implies business meaning.
     measurable = family == "numeric" and supports_numeric_measurement(series)
-    projected = numeric_profile_column(series)
-    profile = "none"
-    if family == "numeric" and pd.api.types.is_numeric_dtype(projected):
-        profile = "numeric"
-    elif family == "boolean" and pd.api.types.is_bool_dtype(projected):
-        profile = "correlation_only"
+    assessment = assess_profile_column(series)
+    profile: Literal["numeric", "none"] = "numeric" if (family == "numeric" and assessment.eligible) else "none"
     return ColumnMetadata(
         name=name, dtype=str(series.dtype), value_family=family, inferred_role=role, name_hint=hint,
         profile=profile, numeric_measurement=measurable,
-        outlier_eligible=profile == "numeric" and projected.nunique() >= MIN_OUTLIER_DISTINCT,
+        outlier_eligible=profile == "numeric" and assessment.outlier_eligible,
         nonmissing_count=len(present), distinct_count=_distinct_count(present, family),
         unit_step=_unit_step(present) if measurable else None,
         sample_values=present.head(3).apply(str).tolist(),

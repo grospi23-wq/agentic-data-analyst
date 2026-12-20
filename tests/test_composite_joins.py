@@ -155,7 +155,7 @@ def test_exact_decimal_keys_remain_distinct_beyond_float_precision():
     ([Decimal("1e9999"), None], "overflow"),
     ([Decimal("1e-9999"), None], "underflow"),
     ([Decimal("1e-100"), None], "magnitude"),
-    ([Decimal("NaN"), Decimal("1")], "non-finite"),
+    ([Decimal("Infinity"), Decimal("1")], "non-finite"),
     ([Decimal("-Infinity"), Decimal("2")], "non-finite"),
     ([Decimal("1.5"), "1.5"], "mixed"),
 ])
@@ -230,6 +230,7 @@ async def test_composite_mission_publishes_reviewed_limitations(tmp_path, runtim
                     expected_cardinality="one_to_many", output_grain="right_row", result_name="Combined")
     strategy.joins_to_execute = [contract]
     if route == "sql":
+        strategy.per_sheet_plans.append(strategy.per_sheet_plans[0].model_copy(update={"sheet_name": "Orders"}))
         path = tmp_path / "ledger.sqlite"
         with sqlite3.connect(path) as db:
             db.execute("CREATE TABLE Orders(code TEXT, year INTEGER, fee DECIMAL_TEXT, exact_fee DECIMAL_TEXT)")
@@ -261,10 +262,13 @@ async def test_composite_mission_publishes_reviewed_limitations(tmp_path, runtim
     assert reviewed["join_limitations"] == audit.limitations()
     if route == "sql":
         notes = reviewed["numeric_limitations"]
-        assert any("Combined.fee" in note and "approximate" in note for note in notes)
-        assert any("Combined.exact_fee" in note and "precision" in note for note in notes)
-        assert any("levy" in note and "constant on the paired observations" in note for note in notes)
+        assert any("Orders.fee" in note and "approximate" in note for note in notes)
+        assert any("Orders.exact_fee" in note and "precision" in note for note in notes)
+        assert any("Orders.levy" in note and "constant on the paired observations" in note for note in notes)
+        assert any("Combined.fee" in note and "fan-out" in note for note in notes)
+        assert "fee" not in result["profile_results"]["Combined"].correlations
         assert "levy" not in result["profile_results"]["Combined"].correlations
+        assert "levy" not in result["profile_results"]["Orders"].correlations
         # Reassemble body text in case a limitation spans two slides.
         bodies = []
         for page in Presentation(result["pptx_path"]).slides:

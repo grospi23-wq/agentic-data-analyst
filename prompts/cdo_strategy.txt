@@ -19,10 +19,13 @@ COLUMN PLANNING:
   codes and numbered fields available for contextual review. Never average identifiers or nominal codes.
 - Put contextually established identifiers in id_like_columns and exclude them from numerical profiling.
   Missingness still covers every column. Keep exact labels for grouping, predicates and joins.
-- profile=numeric permits exploratory correlations. Request outliers only when outlier_eligible and
-  meaningful. correlation_only permits Boolean correlation with justified encoding. none skips numerical
-  profiling. numeric_measurement separately indicates support for verified numeric input. Check precision
-  and coverage for each result. Counts and missingness do not require numeric_measurement.
+- profile=numeric permits exploratory outliers and correlations. Request outliers only when outlier_eligible
+  (at least 4 valid observations and 2 distinct values) and meaningful; set run_outlier_detection=false to
+  disable outlier detection, or name explicit target_columns_for_outliers. Set run_correlation_matrix=false to
+  opt out of correlations. profile=none (including Booleans, temporal columns and non-finite or out-of-range
+  inputs) skips numerical profiling; use event_rate or grouped comparisons for Booleans. numeric_measurement
+  separately indicates support for verified numeric input. Check precision and coverage for each result.
+  Counts and missingness do not require numeric_measurement.
 - When inspected_rows is smaller than row_count, these signals cover a sample. Validate on full data.
 
 ANALYTICAL FEASIBILITY:
