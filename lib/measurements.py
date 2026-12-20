@@ -1,5 +1,6 @@
 """Bounded scalar measurement specifications and deterministic, read-only evaluation."""
 
+from dataclasses import dataclass
 from datetime import date
 from decimal import Context, Decimal, ROUND_HALF_EVEN, localcontext
 from fractions import Fraction
@@ -15,7 +16,7 @@ import pandas as pd
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from lib.joins import JoinAudit
-from lib.descriptive_statistics import pearson, univariate
+from lib.descriptive_statistics import signed_squared_pearson, square_root, univariate
 
 
 NumberText = Annotated[str, Field(min_length=1, max_length=1100, pattern=r"^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$")]
@@ -28,6 +29,7 @@ STATS = {"variance_population", "variance_sample", "std_population", "std_sample
          "iqr", "outlier_count", "outlier_rate", "pearson"}
 ORDERED = {"lt": operator.lt, "le": operator.le, "gt": operator.gt, "ge": operator.ge}
 DIGIT_LIMIT = 512
+INTEGER_FLOAT = {"integer", "float"}
 
 
 class MeasurementError(ValueError):
@@ -206,7 +208,9 @@ class MeasurementOptions(Frozen):
         elif any(v is not None for v in (*operands, self.missing_policy, self.ratio_scale)):
             raise ValueError("Ratio fields apply only to a ratio of sums.")
         if self.grouping:
-            if self.method in STATS:
+            if self.method == "pearson" and self.grouping.comparison:
+                raise ValueError("Grouped Pearson coefficients support ranking only.")
+            if self.method in STATS and self.method != "pearson":
                 raise ValueError("Request statistical summaries for a single filtered population.")
             if self.grouping.view != "rank" and self.method not in {
                 "row_count", "filtered_count", "event_count", "missing_count", "nonmissing_count", "sum"
@@ -365,11 +369,17 @@ def native(value):
     raise MeasurementError("Unsupported observation type.")
 
 
+def _compatible(left, right):
+    return left == right or (left in INTEGER_FLOAT and right in INTEGER_FLOAT)
+
+
 def outcomes(frame, predicate):
     series = frame[predicate.column]
     if predicate.op in {"is_missing", "not_missing"}:
         missing = series.isna()
         return (missing if predicate.op == "is_missing" else ~missing).tolist()
+    # Compare Python scalars directly, including for membership. Python compares
+    # int and float without rounding a large integer to the nearest binary64.
     values = {v.native() for v in predicate.operands}
     operand = next(iter(values))
     kind = predicate.operands[0].kind
@@ -383,14 +393,14 @@ def outcomes(frame, predicate):
         declared = "float"
     elif isinstance(dtype, pd.StringDtype):
         declared = "text"
-    if declared is not None and declared != kind:
+    if declared is not None and not _compatible(declared, kind):
         raise MeasurementError("Predicate operands must match the declared column type.")
     answers = []
     for raw in series:
         observed, value = native(raw)
         if observed is None:
             answer = None
-        elif observed != kind:
+        elif not _compatible(observed, kind):
             raise MeasurementError("Predicate operands must match the observed column type.")
         elif predicate.op in ORDERED:
             answer = ORDERED[predicate.op](value, operand)
@@ -445,8 +455,8 @@ def calculate(spec: MeasurementSpec, frame: pd.DataFrame, audit: JoinAudit | Non
     columns = {p.column for p in spec.filters}
     if spec.event is not None:
         columns.add(spec.event.column)
-    columns.update(c for c in (spec.column, spec.second_column, spec.numerator_column, spec.denominator_column)
-                   if c is not None)
+    inputs = (spec.column, spec.second_column, spec.numerator_column, spec.denominator_column)
+    columns.update(c for c in inputs if c is not None)
     if spec.grouping:
         columns.update(spec.grouping.columns)
     if any(c not in frame or not isinstance(frame.columns.get_loc(c), Integral) for c in columns):
@@ -470,36 +480,45 @@ def calculate(spec: MeasurementSpec, frame: pd.DataFrame, audit: JoinAudit | Non
         selected = frame.loc[selection]
     if spec.event is not None:
         outcomes(frame, spec.event)  # Validate predicate types even outside the selected cohort.
+    numeric = {}
+    if spec.method in NUMERIC | STATS | {"ratio_of_sums"}:
+        numeric = {c: _numeric_column(frame[c], selection) for c in dict.fromkeys(inputs) if c is not None}
     if spec.grouping:
         from lib.grouped_measurements import grouped_result
-        return grouped_result(spec, selected, len(frame), filter_unknown)
-    return _scalar_result(spec, selected, len(frame), filter_unknown)[0]
+        return grouped_result(spec, selected, len(frame), filter_unknown, numeric)
+    return _scalar_result(spec, selected, len(frame), filter_unknown, numeric)[0]
 
 
-def numeric_observation(raw):
-    """Narrow each canonical numeric value together with its source family."""
-    kind, value = native(raw)
-    if kind is None:
-        return None
-    if isinstance(value, bool) or not isinstance(value, (Decimal, int, float)):
-        raise MeasurementError("Numeric statistics require one homogeneous numeric type.")
-    return kind, value
+@dataclass(frozen=True)
+class _NumericColumn:
+    values: list[Fraction | None]
+    floating: bool
+
+    def take(self, positions):
+        return _NumericColumn([self.values[i] for i in positions], self.floating)
 
 
-def _numeric_column(series):
+def _numeric_column(series, selection) -> _NumericColumn:
+    """Validate the source column once. Retain exact values only for selected positions."""
     values = []
-    kind = None
-    for raw in series:
-        observation = numeric_observation(raw)
-        if observation is None:
-            values.append(None)
-            continue
-        observed, value = observation
-        if kind is not None and observed != kind:
-            raise MeasurementError("Numeric statistics require one homogeneous numeric type.")
-        kind = observed
-        values.append(Fraction(value))
-    return values, kind
+    kinds = set()
+    large_integer = False
+    for i, raw in enumerate(series):
+        observed, value = native(raw)
+        if observed is not None:
+            if observed not in INTEGER_FLOAT and observed != "decimal":
+                raise MeasurementError("Numeric statistics require integer, float or Decimal observations.")
+            kinds.add(observed)
+            if "decimal" in kinds and len(kinds) > 1:
+                raise MeasurementError("Decimal cannot mix with other numeric types within or across groups.")
+            if observed == "integer" and abs(value) > 2**53:
+                large_integer = True
+        if selection is None or selection[i]:
+            values.append(None if observed is None else Fraction(value))
+    floating = "float" in kinds
+    if floating and large_integer:
+        raise MeasurementError("Mixed integer/float measurements require integer magnitudes at most 2**53.")
+    return _NumericColumn(values, floating)
 
 
 def _published(value: Fraction, floating: bool) -> PublishedNumber:
@@ -507,13 +526,13 @@ def _published(value: Fraction, floating: bool) -> PublishedNumber:
     return PublishedNumber(value=text, precision=precision)
 
 
-def _ratio_result(spec, selected, source_rows, filter_unknown):
+def _ratio_result(spec, selected, source_rows, filter_unknown, numeric):
     """Accumulate both operands on exactly the same rows before any rounding."""
-    xs, x_kind = _numeric_column(selected[spec.numerator_column])
-    ys, y_kind = _numeric_column(selected[spec.denominator_column])
+    xs = numeric[spec.numerator_column]
+    ys = numeric[spec.denominator_column]
     numerator = denominator = Fraction()
     valid = missing_x = missing_y = missing_both = zeros = negatives = 0
-    for x, y in zip(xs, ys, strict=True):
+    for x, y in zip(xs.values, ys.values, strict=True):
         if x is None or y is None:
             missing_x += x is None
             missing_y += y is None
@@ -526,8 +545,8 @@ def _ratio_result(spec, selected, source_rows, filter_unknown):
         valid += 1
     unknown = len(selected) - valid
     support = RatioSupport(
-        numerator_sum=_published(numerator, x_kind == "float") if valid else None,
-        denominator_sum=_published(denominator, y_kind == "float") if valid else None,
+        numerator_sum=_published(numerator, xs.floating) if valid else None,
+        denominator_sum=_published(denominator, ys.floating) if valid else None,
         missing_numerator=missing_x, missing_denominator=missing_y, missing_both=missing_both,
         zero_denominators=zeros, negative_denominators=negatives,
     )
@@ -542,16 +561,16 @@ def _ratio_result(spec, selected, source_rows, filter_unknown):
         reason = "The denominator sum is zero."
     scale = 100 if spec.ratio_scale == "percent" else 1
     q = None if reason else scale * numerator / denominator
-    value, precision = (None, "undefined") if q is None else numeric_text(q, "float" in (x_kind, y_kind))
+    value, precision = (None, "undefined") if q is None else numeric_text(q, xs.floating or ys.floating)
     return MeasurementResult(source_rows=source_rows, eligible=len(selected), filter_unknown=filter_unknown,
                              valid=valid, unknown=unknown, numerator=None, denominator=None, ratio=support,
                              value=value, precision=precision, unit=spec.ratio_scale, limitation=reason), q
 
 
-def _scalar_result(spec, selected, source_rows, filter_unknown):
-    """Return the published result and its unrounded rational for group comparisons."""
+def _scalar_result(spec, selected, source_rows, filter_unknown, numeric):
+    """Return the published result and its exact ranking key (signed square for Pearson)."""
     if spec.method == "ratio_of_sums":
-        return _ratio_result(spec, selected, source_rows, filter_unknown)
+        return _ratio_result(spec, selected, source_rows, filter_unknown, numeric)
     eligible = len(selected)
     valid = eligible
     unknown = 0
@@ -583,17 +602,19 @@ def _scalar_result(spec, selected, source_rows, filter_unknown):
                 reason = "Unknown event outcomes prevent an all-eligible rate."
     else:
         unit = "source column units"
-        numbers, kind = _numeric_column(selected[spec.column])
-        floating = kind == "float"
+        numbers = numeric[spec.column]
+        floating = numbers.floating
         if spec.method == "pearson":
-            ys, other_kind = _numeric_column(selected[spec.second_column])
-            floating |= other_kind == "float"
-            pairs = [(x, y) for x, y in zip(numbers, ys) if x is not None and y is not None]
+            ys = numeric[spec.second_column]
+            floating |= ys.floating
+            pairs = [(x, y) for x, y in zip(numbers.values, ys.values, strict=True) if x is not None and y is not None]
             valid, unknown = len(pairs), eligible - len(pairs)
             unit = "correlation coefficient"
-            q, rounded_root, reason = pearson([x for x, _ in pairs], [y for _, y in pairs], 17 if floating else 34)
+            q, reason = signed_squared_pearson([x for x, _ in pairs], [y for _, y in pairs])
         else:
-            observations = [v for v in numbers if v is not None]
+            observations = [v for v in numbers.values if v is not None]
+            if spec.grouping and spec.grouping.view != "rank" and any(v < 0 for v in observations):
+                raise MeasurementError("Contributions require nonnegative source amounts.")
             valid, unknown = len(observations), eligible - len(observations)
             q, rounded_root, reason = univariate(spec.method, observations, 17 if floating else 34)
             if spec.method.startswith("variance_"):
@@ -608,9 +629,13 @@ def _scalar_result(spec, selected, source_rows, filter_unknown):
             q = Fraction(100 * num, den)
         else:
             reason = "The denominator is zero."
+    rank_key = q
+    if spec.method == "pearson" and q is not None:
+        magnitude, rounded_root = square_root(abs(q), 17 if floating else 34)
+        q = -magnitude if q < 0 else magnitude
     value, precision = (None, "undefined") if q is None else numeric_text(q, floating)
     if rounded_root and not floating:
         precision = "rounded (34 significant digits)"
     return MeasurementResult(source_rows=source_rows, eligible=eligible, filter_unknown=filter_unknown,
                              valid=valid, unknown=unknown, numerator=num, denominator=den, value=value,
-                             precision=precision, unit=unit, limitation=reason), q
+                             precision=precision, unit=unit, limitation=reason), rank_key

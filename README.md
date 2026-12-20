@@ -302,8 +302,11 @@ numeric strings preserve precision through JSON, review and publication.
 
 * Basic methods are row_count, filtered_count, missing_count, nonmissing_count, missing_percent,
   event_count, event_rate, sum, mean, median, min and max. Filters are an AND of up to eight
-  predicates. Comparisons use typed text, boolean, integer, decimal or float operands, with
-  no cross-family conversion. Membership accepts up to sixteen homogeneous literals.
+  predicates. Comparisons use typed text, boolean, integer, decimal or float operands.
+  Integer and float operands work on integer, float and mixed integer/float columns.
+  Comparisons use the stored binary value of a float and preserve every integer digit,
+  even beyond ±2^53. Other types require a matching operand type. Membership accepts
+  up to sixteen literals of a single type.
   Ordered comparisons require numbers. Only explicit missingness predicates match missing
   values. An unknown conjunction excludes the row and is counted separately; false dominates unknown.
 * The result records source and eligible rows, valid and missing/unknown observations, and
@@ -311,11 +314,18 @@ numeric strings preserve precision through JSON, review and publication.
   counts count observed positives. Known-outcome rates divide positives by known outcomes;
   all-eligible rates require every eligible outcome to be known. Rates are percentages.
   Empty counts are zero. Zero denominators and numeric summaries without valid values are undefined.
-* Numeric summaries use one homogeneous numeric family among eligible nonmissing observations.
-  Integer and Decimal input use exact rational arithmetic. Even medians average the middle two.
-  Terminating results retain all digits; nonterminating results use 34 significant decimal
-  digits, round-half-even. Float results use the exact binary input values internally and
-  report 17 significant decimal digits, round-half-even, marked as floating-input measurements.
+* Each numeric input column supports integers, floats, a mixture of the two, or Decimal
+  values alone. Booleans and text are never numeric observations. Validation covers the
+  full source column before filtering, grouping or dropping incomplete pairs. A mixed
+  column with an integer magnitude above 2^53 is rejected for summaries, even if that
+  integer happens to fit binary64. Pure integer columns retain their full precision.
+  These rules leave source values, typed group keys and strict join keys unchanged.
+* Arithmetic uses exact fractions of the stored integers, Decimals and binary floats.
+  Even medians average the middle two. For integer and Decimal input, terminating results
+  retain all digits and nonterminating results use 34 significant decimal digits, half-even.
+  A nonmissing float anywhere in a numeric input column marks the result as floating
+  input, even for an integer-only subgroup. These results use 17 significant decimal
+  digits, half-even. Counts and rates based on counts retain their own precision rules.
   NaN is missing. Numeric summaries and typed comparisons reject infinite inputs.
   Signaling Decimal NaNs are unsupported.
   Integer/Decimal inputs support up to 512 digits with bounded decimal exponents; result
@@ -370,8 +380,8 @@ group uses the **same rows for both sums**. Choose both policies explicitly.
   numerator and denominator stay null.
 * `ratio_scale="ratio"` divides the numerator sum by the denominator sum. `percent` multiplies
   that quotient by 100. For pairs (1, 2) and (4, 18) the result is 5/20 or 25%.
-  Each column requires a homogeneous numeric family across the included groups. The two
-  families may differ. Both sums, ranks and comparisons use unrounded rational values.
+  Each paired sum carries its own column's precision. Either column can give the ratio
+  floating-input precision. Both sums, ranks and comparisons use unrounded rational values.
 * At least one complete pair and a strictly positive denominator sum are required in
   **every** group, including omitted ranks. A negative paired denominator makes the result
   undefined even if the total is positive. Zero denominator rows retain their numerators.
@@ -389,8 +399,9 @@ group uses the **same rows for both sums**. Choose both policies explicitly.
 
 For a frequency distribution, measure `row_count` with a grouping. For example, use
 `{"method":"row_count","grouping":{"columns":["route"],"missing":"include","limit":5}}`.
-The same grouping supports counts, event rates, ratios of sums and basic numeric summaries. Specify one
-to three ordered grouping columns. Keys preserve type and missingness. Calendar dates and
+The same grouping supports counts, event rates, ratios of sums, basic numeric summaries
+and Pearson rankings. Specify one to three ordered grouping columns. Keys preserve type
+and missingness. Calendar dates and
 timestamps retain their grain; aware timestamps normalize to UTC. Null group keys form
 observed groups under `include`. Under `exclude`, any missing component excludes that row
 from every group and the share denominator. The report counts affected rows under both policies.
@@ -402,6 +413,11 @@ Competition ranks skip positions after exact ties. Canonical typed keys determin
 break display ties. `limit` selects 1–20 rows (default 7) and the result counts omitted groups.
 An absent population or an undefined group prevents a verified ranking. Distinct business
 entities are never inferred. Use original tables for fan-out-sensitive source measures.
+
+Grouped Pearson supports ranking only. The exact signed square `r * abs(r)` preserves
+coefficient order and ties before square-root rounding. Each group needs at least two
+complete pairs and variation in both columns. Differences and relative changes between
+correlations are outside the rational group comparison contract.
 
 One undefined result can satisfy a mandatory measurement as a limitation. An unfiltered
 `ratio_of_sums` ranking with `complete_pairs` must have no explicit comparison, missing
@@ -441,7 +457,7 @@ are outside the verified comparison contract.
 These methods describe the selected observations. Sampling representativeness, statistical
 significance and causation require additional evidence. The verified methods do not estimate
 p-values. Raw units and their business meaning require source context. Missing observations
-are counted, and each numeric input column must have a supported homogeneous family.
+are counted, and the same full-column numeric compatibility and precision rules apply.
 All centering, interpolation, fence comparisons and group ordering use rational arithmetic.
 Rational square roots use integer square tests. Irrational roots are rounded by comparing
 squared candidate midpoints with the exact rational, once, half-even at 34 significant digits

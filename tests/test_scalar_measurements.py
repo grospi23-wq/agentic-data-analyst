@@ -67,6 +67,7 @@ def pred(column, op, kind=None, *values):
     ("median", [Decimal("0.0001"), Decimal("0.0002")], "0.00015"),
     ("mean", [-2, -1], "-1.5"),
     ("mean", [1, 0, 0], "0."+"3"*34),
+    ("sum", [1.0, 2], "3"),
     ("sum", [1e16, 1.0, -1e16], "1"),
 ])
 async def test_numeric_references(method, data, expected):
@@ -143,7 +144,7 @@ async def test_incompatible_and_ambiguous_requests(opts, status):
 
 
 @pytest.mark.parametrize("values", [[float("inf")], [Decimal("-Infinity")], [Decimal("1.5"), 1],
-                                     [1.0, 2], [True, False], [Decimal("1e513")]])
+                                     [1.0, Decimal("2")], [True, False], [Decimal("1e513")]])
 async def test_unsupported_numeric_inputs(values):
     row = await measure(context(pd.DataFrame({"v":pd.Series(values, dtype=object)})), "sum", column="v")
     assert row["status"] == "failed" and row["claim"] is None

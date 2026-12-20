@@ -7,8 +7,8 @@ import numpy as np
 import pandas as pd
 
 from lib.measurements import (
-    CalendarKey, GroupedResult, GroupRow, MeasurementError, NUMERIC, Operand,
-    _published, _scalar_result, native, numeric_observation, plain,
+    CalendarKey, GroupedResult, GroupRow, MeasurementError, Operand,
+    _published, _scalar_result, native, plain,
 )
 
 
@@ -43,7 +43,7 @@ def _compare(operation, baseline, target, unit):
     return delta, "percentage points" if unit == "percent" else unit
 
 
-def grouped_result(spec, selected, source_rows, filter_unknown):
+def grouped_result(spec, selected, source_rows, filter_unknown, numeric):
     grouping = spec.grouping
     partitions = defaultdict(list)
     missing_rows = 0
@@ -60,32 +60,18 @@ def grouped_result(spec, selected, source_rows, filter_unknown):
     reason = None if partitions else "The grouped population is empty."
     ratio_issues = set()
     shares = grouping.view != "rank"
-    floating = False
-    numeric_columns = (spec.column,) if spec.method in NUMERIC else ()
-    if spec.method == "ratio_of_sums":
-        numeric_columns = (spec.numerator_column, spec.denominator_column)
-    families = {column: set() for column in numeric_columns}
+    floating = any(column.floating for column in numeric.values())
     for key, positions in partitions.items():
         group = selected.iloc[positions]
-        for column, kinds in families.items():
-            for raw in group[column]:
-                observation = numeric_observation(raw)
-                if observation is not None:
-                    kind, value = observation
-                    kinds.add(kind)
-                    if shares and spec.method == "sum" and value < 0:
-                        raise MeasurementError("Contributions require nonnegative source amounts.")
-        measure, exact = _scalar_result(spec, group, len(group), 0)
+        inputs = {name: column.take(positions) for name, column in numeric.items()}
+        measure, exact = _scalar_result(spec, group, len(group), 0, inputs)
         valid += measure.valid
         unknown += measure.unknown
-        floating |= measure.precision.startswith("binary")
         if exact is None:
             reason = "A group has an undefined measure; ranking the full population is unavailable."
             if measure.ratio and measure.limitation:
                 ratio_issues.add(measure.limitation)
         rows.append((key, measure, exact))
-    if any(len(kinds) > 1 for kinds in families.values()):
-        raise MeasurementError("Grouped numeric measures require a homogeneous type across groups.")
     if reason and ratio_issues:
         reason += " " + " ".join(sorted(ratio_issues))
     # Canonical typed keys break exact ties, independently of input order.

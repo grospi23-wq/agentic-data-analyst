@@ -32,19 +32,19 @@ def centered(values):
     return [v - mean for v in values]
 
 
-def pearson(xs, ys, precision):
+def signed_squared_pearson(xs, ys):
+    """Return r * abs(r), an exact rational that orders coefficients before rounding."""
     if len(xs) < 2:
-        return None, False, "Pearson correlation requires at least two paired observations."
+        return None, "Pearson correlation requires at least two paired observations."
     x, y = centered(xs), centered(ys)
     ss = sum(v*v for v in x) * sum(v*v for v in y)
     if not ss:
-        return None, False, "Pearson correlation is undefined for a constant paired column."
+        return None, "Pearson correlation is undefined for a constant paired column."
     cross = sum(a*b for a, b in zip(x, y))
     squared = cross * cross / ss
     if squared > 1:
         raise ArithmeticError("Invalid exact Pearson coefficient.")
-    magnitude, rounded = square_root(squared, precision)
-    return (-magnitude if cross < 0 else magnitude), rounded, None
+    return (-squared if cross < 0 else squared), None
 
 
 def univariate(method, values, precision):
