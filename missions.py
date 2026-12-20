@@ -49,6 +49,7 @@ from memory_manager import MemoryManager
 import prompt_builders as pb
 from lib.path_utils import resolve_file_path, resolve_sql_connection
 from lib.data_discovery_lib import load_file_discovery, read_sql_frame, run_sql_discovery, GlobalDiscoveryMap
+from lib.csv_ingestion import CsvMissingValues, CsvSchema
 from lib.joins import JoinBatch, JoinError, run_join_plan
 from lib.population import PopulationError, PopulationOverrides, frame_digest
 from lib.profile_payload import model_profile
@@ -498,6 +499,7 @@ async def _single_analysis(
         await bridge.emit(2, "Strategy", "done", "Strategy defined.")
     _, profile = await _profile_sheet_async(deps.dfs[meta.name], strategy.per_sheet_plans[0],
                                             original.run_correlation_matrix)
+    profile.numeric_limitations.extend(meta.numeric_limitations)
     if original.run_outlier_detection:
         profile.outliers = [item for item in profile.outliers if item.column in original.target_columns_for_outliers]
     else:
@@ -540,7 +542,8 @@ async def _relational_analysis(
 
 async def _mission(route: MissionRoute, source: str, target_sheet: str | None, bridge: UIBridge | None,
                    population_overrides: PopulationOverrides | None = None,
-                   header_overrides: dict[str, int] | None = None) -> MissionResult:
+                   header_overrides: dict[str, int] | None = None, *,
+                   csv_schema: CsvSchema | None = None, csv_missing_values: CsvMissingValues | None = None) -> MissionResult:
     result = mission_result(route)
     try:
         backend = get_execution_backend()
@@ -559,7 +562,8 @@ async def _mission(route: MissionRoute, source: str, target_sheet: str | None, b
                 raise DataAvailabilityError("A readable CSV or XLSX source file is required.")
             discovery, dfs = await asyncio.to_thread(
                 load_file_discovery, path, target_sheet, single_sheet=route == "single-sheet",
-                population_overrides=population_overrides, header_overrides=header_overrides
+                population_overrides=population_overrides, header_overrides=header_overrides,
+                csv_schema=csv_schema, csv_missing_values=csv_missing_values
             )
             title, filename = f"{path.stem} Analysis", f"output_{path.stem}_multi.pptx"
             if route == "single-sheet":
@@ -650,8 +654,10 @@ async def _mission(route: MissionRoute, source: str, target_sheet: str | None, b
 
 async def execute_analysis_mission(file_path: str, target_sheet: str | None = None, bridge: UIBridge | None = None, *,
                                    population_overrides: PopulationOverrides | None = None,
-                                   header_overrides: dict[str, int] | None = None) -> MissionResult:
-    return await _mission("single-sheet", file_path, target_sheet, bridge, population_overrides, header_overrides)
+                                   header_overrides: dict[str, int] | None = None, csv_schema: CsvSchema | None = None,
+                                   csv_missing_values: CsvMissingValues | None = None) -> MissionResult:
+    return await _mission("single-sheet", file_path, target_sheet, bridge, population_overrides, header_overrides,
+                          csv_schema=csv_schema, csv_missing_values=csv_missing_values)
 
 
 async def execute_multi_sheet_mission(file_path: str, bridge: UIBridge | None = None, *,

@@ -14,6 +14,7 @@ from io import BytesIO
 
 import pandas as pd
 from openpyxl import load_workbook
+from lib.csv_ingestion import CsvMissingValues, CsvSchema, read_csv_frame
 from lib.population import (
     Population, PopulationError, PopulationOverrides, frame_digest, numeric_profile_column,
     parse_excel_population, resolve_excel, source_column,
@@ -46,6 +47,7 @@ class SheetMetadata(BaseModel):
     columns: List[ColumnMetadata]
     row_count: int
     population: Population | None = None
+    numeric_limitations: list[str] = Field(default_factory=list, exclude_if=lambda notes: not notes)
     _frame_digest: str | None = PrivateAttr(default=None)
     sample_rows: str = Field(default="", description="Markdown representation of a data sample")
 
@@ -117,7 +119,7 @@ def _classify_column(series: pd.Series) -> ColumnCategory:
         
     return "categorical_high_cardinality"
 
-def _create_sheet_metadata(df: pd.DataFrame, sheet_name: str) -> SheetMetadata:
+def _create_sheet_metadata(df: pd.DataFrame, sheet_name: str, *, csv_source: bool = False) -> SheetMetadata:
     """Create metadata for a single sheet or CSV file."""
     columns = []
     for col in df.columns:
@@ -135,7 +137,7 @@ def _create_sheet_metadata(df: pd.DataFrame, sheet_name: str) -> SheetMetadata:
         name=sheet_name,
         columns=columns,
         row_count=len(df),
-        sample_rows=get_semantic_sample(df, n_rows=5)
+        sample_rows=get_semantic_sample(df, n_rows=5, preserve_values=csv_source)
     )
 def _identifier_stem(name: str, table: str) -> str | None:
     """Use naming conventions only to shortlist candidates; keep the actual labels intact."""
@@ -287,7 +289,8 @@ def _verify_by_value_overlap(
 
     return sorted(verified, key=lambda r: r.confidence, reverse=True)
     
-def run_dataset_discovery(file_path: str | Path) -> GlobalDiscoveryMap:
+def run_dataset_discovery(file_path: str | Path, *, csv_schema: CsvSchema | None = None,
+                          csv_missing_values: CsvMissingValues | None = None) -> GlobalDiscoveryMap:
     """
     Run dataset discovery for a single source (CSV or Excel workbook).
 
@@ -295,17 +298,20 @@ def run_dataset_discovery(file_path: str | Path) -> GlobalDiscoveryMap:
         A `GlobalDiscoveryMap` containing per-sheet metadata and (when applicable)
         cross-sheet relationship hints for the Strategy layer.
     """
-    discovery, _ = load_file_discovery(file_path)
+    discovery, _ = load_file_discovery(file_path, csv_schema=csv_schema, csv_missing_values=csv_missing_values)
     return discovery
 
 
 def load_file_discovery(
     file_path: str | Path, target_sheet: str | None = None, *, single_sheet: bool = False,
-    population_overrides: PopulationOverrides | None = None, header_overrides: dict[str, int] | None = None
+    population_overrides: PopulationOverrides | None = None, header_overrides: dict[str, int] | None = None,
+    csv_schema: CsvSchema | None = None, csv_missing_values: CsvMissingValues | None = None
 ) -> tuple[GlobalDiscoveryMap, dict[str, pd.DataFrame]]:
     """Load the mission frames once and derive discovery from those same frames."""
     file_path = Path(file_path)
     populations = {}
+    if file_path.suffix.lower() != ".csv" and (csv_schema is not None or csv_missing_values is not None):
+        raise PopulationError("CSV policies apply only to CSV files.")
     if file_path.suffix.lower() == ".xlsx":
         # Both structural and cached-value views must describe the same file snapshot.
         snapshot = file_path.read_bytes()
@@ -336,10 +342,13 @@ def load_file_discovery(
     else:
         if population_overrides or header_overrides:
             raise PopulationError("Population overrides apply to Excel worksheets only.")
-        dfs = {file_path.stem: pd.read_csv(file_path)}
+        frame, limitations = read_csv_frame(file_path, csv_schema, csv_missing_values)
+        dfs = {file_path.stem: frame}
         source_type = "csv"
         populations[file_path.stem] = Population.loaded("csv", len(dfs[file_path.stem]))
-    sheets_meta = {name: _create_sheet_metadata(df, name) for name, df in dfs.items()}
+    sheets_meta = {name: _create_sheet_metadata(df, name, csv_source=source_type == "csv") for name, df in dfs.items()}
+    if source_type == "csv":
+        sheets_meta[file_path.stem].numeric_limitations = limitations
     for name, meta in sheets_meta.items():
         meta.population = populations[name]
         meta._frame_digest = frame_digest(dfs[name])
@@ -367,7 +376,7 @@ def load_file_discovery(
         suggested_joins=join_suggestions
     ), dfs
 
-def get_semantic_sample(df: pd.DataFrame, n_rows: int = 5) -> str:
+def get_semantic_sample(df: pd.DataFrame, n_rows: int = 5, *, preserve_values: bool = False) -> str:
     """
     Generates a token-efficient Markdown sample of the dataframe.
     Optimized for LLM semantic understanding of cross-sheet relationships.
@@ -379,6 +388,10 @@ def get_semantic_sample(df: pd.DataFrame, n_rows: int = 5) -> str:
     # random_state ensures consistent results across agent calls.
     sample_size = min(n_rows, len(df))
     sample_df = df.sample(n=sample_size, random_state=42).copy()
+    if preserve_values:
+        # Tabulate otherwise reinterprets text and can overflow on bounded Python integers.
+        text = sample_df.map(str, na_action="ignore").astype(object).where(sample_df.notna(), None)
+        return text.to_markdown(index=False, disable_numparse=True)
 
     # 2. Token optimization: round floats to reduce numeric noise while preserving intent.
     for col in sample_df.select_dtypes(include=['float']).columns:

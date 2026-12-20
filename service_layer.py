@@ -7,6 +7,7 @@ Scans Project, WSL, and Windows (Desktop/Documents/Downloads) dynamically.
 
 
 import pandas as pd
+from lib.csv_ingestion import CsvMissingValues, CsvSchema
 from lib.population import PopulationOverrides
 from lib.ui_bridge import UIBridge
 from schema import MissionResult, MissionRoute, mission_result
@@ -92,9 +93,13 @@ def _resolve_source_path(source: str) -> Path:
 
 async def run_analysis_pipeline(
     source: str, target_sheet: str | None = None, is_sql: bool = False, bridge: UIBridge | None = None,
-    *, population_overrides: PopulationOverrides | None = None, header_overrides: dict[str, int] | None = None
+    *, population_overrides: PopulationOverrides | None = None, header_overrides: dict[str, int] | None = None,
+    csv_schema: CsvSchema | None = None, csv_missing_values: CsvMissingValues | None = None
 ) -> MissionResult:
+    csv_options = csv_schema is not None or csv_missing_values is not None
     if is_sql:
+        if csv_options:
+            return mission_result("sql", "CSV policies apply only to CSV files.")
         if population_overrides or header_overrides:
             return mission_result("sql", "Population overrides apply to Excel worksheets only.")
         return await execute_sql_mission(source, bridge=bridge)
@@ -105,6 +110,8 @@ async def run_analysis_pipeline(
         _enforce_size_guard(path)
         if path.suffix.lower() == ".csv":
             target_sheet = path.stem
+        elif csv_options:
+            return mission_result(route, "CSV policies apply only to CSV files.")
         elif path.suffix.lower() != ".xlsx":
             return mission_result(route, "A CSV or XLSX source file is required.")
         elif not target_sheet:
@@ -121,6 +128,10 @@ async def run_analysis_pipeline(
     options = {"population_overrides": population_overrides} if population_overrides is not None else {}
     if header_overrides is not None:
         options["header_overrides"] = header_overrides
+    if csv_schema is not None:
+        options["csv_schema"] = csv_schema
+    if csv_missing_values is not None:
+        options["csv_missing_values"] = csv_missing_values
     if target_sheet:
         return await execute_analysis_mission(str(path), target_sheet=target_sheet, bridge=bridge, **options)
     return await execute_multi_sheet_mission(str(path), bridge=bridge, **options)

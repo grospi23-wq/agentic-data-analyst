@@ -130,6 +130,92 @@ To evolve this engine into a scalable SaaS product, the following architectural 
 * **Cloud-Native Data Connectors:** Expanding beyond local files to direct API integrations with **Google Sheets, Notion, and BigQuery**, allowing for real-time analysis of live business data.
 * **Human-in-the-Loop (HITL) Checkpoints:** Adding an optional step where users can approve the "Join Map" generated during the Discovery Phase before the Analyst agent begins expensive computation.
 
+### CSV source integrity
+
+The service reads a CSV as one table named after the file stem. It uses Python's
+`csv.reader` with UTF-8 (optional BOM), comma separators, double quotes, doubled
+quotes for escaping, and LF, CRLF or CR line endings. Quoted fields can contain
+commas and line breaks. Embedded line endings and Unicode text are preserved.
+The first logical record must supply one nonblank header per column. Header names
+are case-sensitive and kept verbatim. Names that coincide after trimming surrounding
+whitespace are rejected. Malformed quoting, invalid UTF-8, fields beyond the Python
+CSV parser's size limit and nonblank records of the wrong width stop loading.
+
+Every subsequent logical record contributes one ordered row. A blank line outside
+quotes supplies one empty field per column. In a one-column file, `x\n1\n\n2\n`
+therefore has three data records. A final line terminator adds no row. A quoted
+empty field is also empty. Both are missing by default. Literal `NA`, `N/A`,
+`NULL`, `None` and `NaN` remain text. Spaces are significant.
+
+#### Type inference and precision
+
+The reader considers every nonmissing field in a column before assigning types.
+Quoting controls CSV syntax only. Automatic numeric input uses ASCII digits, an
+optional leading minus and an unpadded integer part. Fractions need digits on
+both sides of the point. Scientific notation needs a decimal point or a signed
+exponent, so `1.2e3` and `1e-3` are numeric while `1E3` stays text. Exponents
+use at most four digits. A leading plus, padded integers, `-0`, whitespace,
+underscores, Unicode digits, nonfinite tokens, dates and boolean words keep the
+column textual. For example, `001` and `1` stay distinct in the same column.
+
+* Integers remain exact, including nullable signed and unsigned 64-bit values.
+  Larger integers use Python objects. The verified integer limit is 512 digits.
+  Mixed integers and floats retain their individual types. Strict joins reject
+  mixed keys. Verified summaries reject mixed columns with integer magnitudes
+  above 2^53. Numeric predicates still compare these values directly.
+* Fractional and scientific inputs must pass the verified Decimal bounds and
+  produce a finite binary64 with `Decimal(str(float(value))) == Decimal(value)`.
+  This checks shortest-decimal display compatibility. For example, `0.1` passes
+  but has an approximate binary representation. If the input is mathematically
+  integral, the float must also store that integer exactly, even for decimal
+  or scientific spellings such as `1000000000000000100.0` or `1.0000000000000001e18`.
+  Both examples would change by 28 in binary64. Verified summaries disclose
+  floating input and use 17 significant digits, including integer-only subgroups.
+* One incompatible field keeps the entire column's nonmissing strings intact.
+  For plausible numeric input, including precision loss, overflow and underflow,
+  discovery records a `numeric_limitations` entry on the sheet. The single-sheet
+  profile carries it into evidence, Critic review and the published limitations.
+  Exact integers outside native storage can still be measured despite profiling
+  limitations. Whole-column validation takes additional time and memory.
+
+#### Explicit CSV policies
+
+Use keyword arguments on `run_analysis_pipeline`, `execute_analysis_mission`,
+`load_file_discovery` or `run_dataset_discovery`. For example, to inspect the
+actual values locally before running analysis, use the discovery API.
+
+```python
+from lib.data_discovery_lib import load_file_discovery
+from service_layer import run_analysis_pipeline
+
+options = {
+    "csv_schema": {"version": "text", "price": "decimal", "quantity": "integer", "rate": "float"},
+    "csv_missing_values": {"price": ["", "N/A"], "version": []},
+}
+discovery, frames = load_file_discovery("Sales.csv", **options)
+# In an async application, use the same options for the analysis.
+# result = await run_analysis_pipeline("Sales.csv", **options)
+```
+
+Keys must match actual headers. Each missing-token list **replaces** the default
+`[""]` for that column before typing. Matching is exact and case-sensitive.
+An empty list retains empty strings. Unspecified columns keep automatic inference.
+
+* `text` preserves each nonmissing token. Use it for numeric-looking identifiers,
+  version strings, or any significant formatting such as trailing zeros.
+* `integer` requires signed or unsigned ASCII integer syntax. Explicit numeric
+  declarations allow a leading plus and zero padding. They discard that formatting.
+* `float` accepts integer, decimal and scientific forms, including bare exponents.
+  It enforces the same finite display and exact integer checks as automatic
+  float conversion. An unsafe value stops loading instead of falling back to text.
+* `decimal` accepts the same forms and stores homogeneous exact `Decimal` values.
+  Choose it for money or high-precision fractional input. Decimal bounds allow
+  up to 512 coefficient digits, an absolute stored exponent up to 512 and an
+  adjusted exponent below 512. Numeric literals are limited to 1,024 characters.
+
+Explicit conversion errors stop loading. Unknown columns, invalid policies and
+CSV options on Excel or SQL sources also fail. Errors omit field contents.
+
 ### Analytical row populations
 
 Discovery resolves worksheet membership before strategy, profiling, joins or measurements. A flat
@@ -142,7 +228,7 @@ Conflicting end rows with an ordinary first-row header retain the rows and discl
 The manifest records the physical header row, selection method and preamble range. Loaded rows
 are counted from immediately below the header through the last physically populated row, including
 internal blanks and formulas without a cached result. Formatting alone does not
-extend the population. CSV uses the ordinary parser's loaded rows. SQL uses all rows in the loaded
+extend the population. CSV counts logical data records. SQL uses all rows in the loaded
 result. Their one-based ordinals are local to that load, not persistent entity identifiers.
 
 An automatic footer exclusion requires a full-width, header-aligned table or AutoFilter range,

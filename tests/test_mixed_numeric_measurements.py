@@ -47,11 +47,9 @@ def loaded(request, tmp_path):
                 csv.writer(f).writerows([header, *ROWS])
         discovery, frames = load_file_discovery(path)
     frame = frames["Records"]
-    if request.param == "csv":
-        assert frame.x.dtype == frame.y.dtype == "float64"
-    else:
-        assert [type(x) for x in frame.x] == [int, int, int, float, type(None)]
-        assert [type(y) for y in frame.y] == [int, int, float, float, int]
+    assert frame.x.dtype == frame.y.dtype == object
+    assert [type(x) for x in frame.x] == [int, int, int, float, type(None)]
+    assert [type(y) for y in frame.y] == [int, int, float, float, int]
     meta = discovery.sheets["Records"]
     ctx = context(frame)
     ctx.deps.evidence.populations["Records"] = meta.population
@@ -129,13 +127,19 @@ def test_measurement_preserves_join_key_contract(loaded):
     frame = loaded.frames["Records"]
     assert stat(frame, "sum", column="x").value == "9.5"
     tables = {"Invoices": frame, "Payments": pd.DataFrame({"x": [2.0]})}
-    if frame.x.dtype == object:
-        with pytest.raises(JoinError, match="mixed join key types"):
-            run_join_plan(tables, [contract(on_column="x")])
-        assert "Combined" not in tables
-    else:
+    with pytest.raises(JoinError, match="mixed join key types"):
         run_join_plan(tables, [contract(on_column="x")])
-        assert tables["Combined"].x.tolist() == [2.0]
+    assert "Combined" not in tables
+
+
+def test_declared_csv_float_key_is_joinable(tmp_path):
+    path = tmp_path / "Invoices.csv"
+    path.write_text("x\n2\n2.5\n", encoding="utf-8")
+    _, tables = load_file_discovery(path, csv_schema={"x": "float"})
+    assert tables["Invoices"].x.dtype == "float64"
+    tables["Payments"] = pd.DataFrame({"x": [2.0]})
+    run_join_plan(tables, [contract(on_column="x")])
+    assert tables["Combined"].x.tolist() == [2.0]
 
 
 @pytest.mark.parametrize("sign", [-1, 1])

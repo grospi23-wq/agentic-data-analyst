@@ -16,6 +16,7 @@ import pandas as pd
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from lib.joins import JoinAudit
+from lib.numeric_literals import DIGIT_LIMIT, decimal_in_bounds, display_float
 from lib.descriptive_statistics import signed_squared_pearson, square_root, univariate
 
 
@@ -28,7 +29,6 @@ NUMERIC = {"sum", "mean", "median", "min", "max"}
 STATS = {"variance_population", "variance_sample", "std_population", "std_sample", "q1", "q3",
          "iqr", "outlier_count", "outlier_rate", "pearson"}
 ORDERED = {"lt": operator.lt, "le": operator.le, "gt": operator.gt, "ge": operator.ge}
-DIGIT_LIMIT = 512
 INTEGER_FLOAT = {"integer", "float"}
 
 
@@ -41,9 +41,7 @@ class Frozen(BaseModel):
 
 
 def bounded_decimal(value):
-    digits = value.as_tuple().digits
-    if (not value.is_finite() or len(digits) > DIGIT_LIMIT or abs(value.as_tuple().exponent) > DIGIT_LIMIT
-            or value.adjusted() >= DIGIT_LIMIT):
+    if not decimal_in_bounds(value):
         raise MeasurementError("A decimal value exceeds the supported finite precision range.")
     return value
 
@@ -73,8 +71,8 @@ class Operand(Frozen):
             dec = bounded_decimal(Decimal(value))
             if kind == "decimal":
                 return plain(dec)
-            number = float(dec)
-            if not math.isfinite(number) or Decimal(str(number)) != dec:
+            number = display_float(dec)
+            if number is None:
                 raise ValueError("Float operands must round-trip through their binary64 display.")
             return repr(number) if number else "0.0"
         if kind == "boolean" and value not in {"false", "true"}:
