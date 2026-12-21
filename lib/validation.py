@@ -18,10 +18,45 @@ from lib.joins import JoinAudit
 from lib.measurements import GroupedResult, GroupRow, MeasurementError, MeasurementResult, MeasurementSpec, ScalarClaim, calculate, count_and_population
 from lib.population import Population, ROW_SCOPE, frame_digest
 from generated_modules.data_profiler import ProfilerReport
-from schema import AggregateClaim, AnalystOutput, ChartSpec, CriticReport
+from schema import AggregateClaim, AnalyticalObligation, AnalystOutput, ChartSpec, CriticReport, DraftObligation
 
 Metric = str
 REFERENCE = re.compile(r"\[\[([1-9][0-9]{0,5})\]\]")
+_NOT_APPLICABLE = {"", "n/a", "na", "none", "not applicable"}
+
+
+def obligations_for(
+    primary_questions: tuple[str, ...] | list[str],
+    business_hypothesis: str = "",
+    cross_sheet_hypothesis: str = "",
+    analysis_mode: str = "",
+) -> tuple[AnalyticalObligation, ...]:
+    """Derive deterministic, stable analytical obligations from the original CDO strategy."""
+    items: list[AnalyticalObligation] = []
+    if business_hypothesis.strip():
+        items.append(AnalyticalObligation(
+            obligation_id="H_business",
+            kind="business_hypothesis",
+            prompt=business_hypothesis.strip(),
+        ))
+    cross = cross_sheet_hypothesis.strip()
+    if analysis_mode != "separate" and cross.casefold() not in _NOT_APPLICABLE:
+        items.append(AnalyticalObligation(
+            obligation_id="H_cross_sheet",
+            kind="cross_sheet_hypothesis",
+            prompt=cross,
+        ))
+    q_index = 1
+    for question in primary_questions:
+        text = question.strip()
+        if text:
+            items.append(AnalyticalObligation(
+                obligation_id=f"Q{q_index}",
+                kind="primary_question",
+                prompt=text,
+            ))
+            q_index += 1
+    return tuple(items)
 
 
 class TextIssue(StrEnum):
@@ -273,9 +308,12 @@ def retry_review_context(previous: "Attempt", current: "Attempt") -> dict:
     context["historical_profiler_evidence_to_current_id"] = mapping
     if ref_mapping:
         context["historical_profiler_report_ref_to_current_ref"] = ref_mapping
+    prior_draft_obligations = getattr(previous, "draft_obligations", ())
+    if prior_draft_obligations and (previous.report is None or not previous.report.obligations):
+        context["historical_draft_obligations"] = [ob.model_dump() for ob in prior_draft_obligations]
     context["omitted_identical_to_current"] = omitted
     context["historical_context_notice"] = (
-        "Historical evidence IDs, historical_report_refs and mapping keys are not valid for citation. "
+        "Historical evidence IDs, historical_report_refs, historical_draft_obligations refs and mapping keys are not valid for citation. "
         "Mapping values identify current profiler evidence IDs and citable current report_refs. "
         "Cite only report_refs from the current evidence catalog or issue new measurements.")
     return context
@@ -502,7 +540,8 @@ def immutable_blocker(
 
 
 def check_claims(report: AnalystOutput, ledger: EvidenceLedger, frames: dict[str, pd.DataFrame],
-                 required_measurements: set[Metric], *, compiled: bool = True) -> list[str]:
+                 required_measurements: set[Metric], *, compiled: bool = True,
+                 obligations: tuple[AnalyticalObligation, ...] = ()) -> list[str]:
     """Recompute against the source frames, never against the analyst's mutable namespace."""
     issues = _reconciled_frame_issues(ledger, frames)
     if compiled and not report.claims:
@@ -517,11 +556,67 @@ def check_claims(report: AnalystOutput, ledger: EvidenceLedger, frames: dict[str
         narrative_refs = {int(i) for i in REFERENCE.findall(report.final_report_markdown)}
         if narrative_refs != set(range(1, len(report.claims) + 1)):
             issues.append(TextIssue.COVERAGE)
-        for text in (report.final_report_markdown, report.hypothesis_validation, *report.material_limitations):
+        checked_texts = (
+            report.final_report_markdown,
+            report.hypothesis_validation,
+            *report.material_limitations,
+            *(item.summary for item in report.obligations),
+        )
+        for text in checked_texts:
             remainder = REFERENCE.sub("", text)
             if re.search(r"\d|\[\[|\]\]", remainder) or any(int(i) > len(report.claims) for i in REFERENCE.findall(text)):
                 issues.append(TextIssue.LITERALS)
                 break
+
+        expected_by_id = {ob.obligation_id: ob for ob in obligations}
+        if obligations:
+            seen_ids: set[str] = set()
+            contract_mismatch = False
+            for item in report.obligations:
+                ob = expected_by_id.get(item.obligation_id)
+                if ob is None or item.obligation_id in seen_ids or item.kind != ob.kind or item.prompt != ob.prompt:
+                    contract_mismatch = True
+                seen_ids.add(item.obligation_id)
+            missing_ids = [ob.obligation_id for ob in obligations if ob.obligation_id not in seen_ids]
+            if missing_ids:
+                issues.append(f"Missing analytical obligation accounting for: {', '.join(missing_ids)}.")
+            if contract_mismatch:
+                issues.append("Analytical obligation accounting does not match the original CDO obligations.")
+        elif report.obligations:
+            issues.append("Analytical obligation accounting does not match the original CDO obligations.")
+
+        for item in report.obligations:
+            if item.obligation_id not in expected_by_id:
+                continue
+            label_id = expected_by_id[item.obligation_id].obligation_id
+            if not item.summary.strip():
+                issues.append(f"Analytical obligation {label_id} is missing a summary.")
+            if (len(set(item.claim_refs)) != len(item.claim_refs)
+                    or any(ref < 1 or ref > len(report.claims) for ref in item.claim_refs)):
+                issues.append(f"Analytical obligation {label_id} references invalid or duplicate claims.")
+            else:
+                summary_refs = {int(i) for i in REFERENCE.findall(item.summary)}
+                if not summary_refs.issubset(item.claim_refs):
+                    issues.append(
+                        f"Analytical obligation {label_id} summary cites claims absent from its claim_refs."
+                    )
+                if any(
+                    (rec := ledger.records.get(report.claims[ref - 1].evidence_id)) is not None
+                    and rec.source == "measurement"
+                    and not rec.required
+                    for ref in item.claim_refs
+                ):
+                    issues.append(
+                        f"Analytical obligation {label_id} cites an optional measurement (required=false); "
+                        "measure obligation evidence with required=true."
+                    )
+            if item.status == "unresolved":
+                issues.append(f"Analytical obligation {label_id} is unresolved.")
+            elif item.status == "infeasible":
+                issues.append(
+                    f"Analytical obligation {label_id} is reported infeasible; "
+                    "all original CDO obligations must be resolved for publication."
+                )
 
     measured = ledger.required_records()
     recomputed: dict[MeasurementSpec, MeasurementResult | GroupedResult | None] = {}
@@ -620,10 +715,21 @@ class Attempt:
     issues: tuple[str, ...] | None = None
     error: str | None = None
     selected_evidence: tuple[str, ...] = ()
+    draft_obligations: tuple[DraftObligation, ...] = ()
     revisions: list[dict] = field(default_factory=list)
     primary_questions: tuple[str, ...] = ()
     business_hypothesis: str = ""
     cross_sheet_hypothesis: str = ""
+    analysis_mode: str = ""
+
+    @property
+    def obligations(self) -> tuple[AnalyticalObligation, ...]:
+        return obligations_for(
+            self.primary_questions,
+            self.business_hypothesis,
+            self.cross_sheet_hypothesis,
+            self.analysis_mode,
+        )
 
     def review_payload(self) -> dict:
         charts = []
@@ -638,6 +744,7 @@ class Attempt:
             "primary_questions": self.primary_questions,
             "business_hypothesis": self.business_hypothesis,
             "cross_sheet_hypothesis": self.cross_sheet_hypothesis,
+            "obligations": [ob.model_dump() for ob in self.obligations],
             "selected_evidence": self.selected_evidence,
             "revisions": self.revisions,
             "report": self.report.model_dump(mode="json") if self.report else None,
@@ -674,6 +781,12 @@ class Attempt:
             return "Mandatory numeric limitations differ from the profile or required measurements."
         if self.report.population_limitations != self.evidence.population_limitations():
             return "Mandatory population limitations differ from the current source population."
+        expected_obligations = [(ob.obligation_id, ob.kind, ob.prompt) for ob in self.obligations]
+        actual_obligations = [(item.obligation_id, item.kind, item.prompt) for item in self.report.obligations]
+        if actual_obligations != expected_obligations:
+            return "Analytical obligation accounting differs from the original CDO obligations."
+        if any(item.status != "answered" for item in self.report.obligations):
+            return "All original CDO obligations must be answered for publication."
         return None
 
     def publication_blocker(self) -> str | None:

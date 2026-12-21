@@ -88,15 +88,17 @@ def _validate_candidate(attempt: Attempt, draft: AnalystDraft, frames: dict[str,
                         required: set[Metric], missing_profile: bool) -> None:
     """Compile and independently verify every candidate against the same trusted frames."""
     attempt.selected_evidence = tuple(draft.selected_evidence)
+    attempt.draft_obligations = tuple(draft.obligations)
     issues: list[str] = []
     compiled = True
     try:
-        attempt.report = compile_report(draft, attempt.evidence)
+        attempt.report = compile_report(draft, attempt.evidence, attempt.obligations)
     except CompilationError as exc:
         compiled = False
         issues.append(str(exc))
         attempt.report = unpublished_draft(draft, attempt.evidence)
-    issues.extend(check_claims(attempt.report, attempt.evidence, frames, required, compiled=compiled))
+    issues.extend(check_claims(attempt.report, attempt.evidence, frames, required, compiled=compiled,
+                               obligations=attempt.obligations))
     if missing_profile:
         issues.append("A requested table profile is unavailable.")
     terminal = immutable_blocker(attempt.evidence, frames, required, missing_profile)
@@ -304,7 +306,8 @@ async def _shared_phase5_synthesis(
     missing_profile = any(plan.should_profile and plan.sheet_name not in profiles for plan in strategy.per_sheet_plans)
     pre_attempt = Attempt(primary_questions=tuple(strategy.primary_questions),
                           business_hypothesis=strategy.business_hypothesis,
-                          cross_sheet_hypothesis=strategy.cross_sheet_hypothesis)
+                          cross_sheet_hypothesis=strategy.cross_sheet_hypothesis,
+                          analysis_mode=strategy.analysis_mode)
     pre_attempt.evidence.join_audits = deps.evidence.join_audits.copy()
     pre_attempt.evidence.populations = deps.evidence.populations.copy()
     pre_attempt.evidence.source_fingerprints = deps.evidence.source_fingerprints.copy()
@@ -319,7 +322,8 @@ async def _shared_phase5_synthesis(
     for number in range(1, 5):
         attempt = Attempt(primary_questions=tuple(strategy.primary_questions),
                           business_hypothesis=strategy.business_hypothesis,
-                          cross_sheet_hypothesis=strategy.cross_sheet_hypothesis)
+                          cross_sheet_hypothesis=strategy.cross_sheet_hypothesis,
+                          analysis_mode=strategy.analysis_mode)
         if previous is not None:
             attempt.evidence.invalid_requests = previous.evidence.invalid_requests.copy()
             attempt.revisions = previous.revisions.copy()
@@ -336,6 +340,7 @@ async def _shared_phase5_synthesis(
                                           join_audits=attempt.evidence.join_audits.copy())
         attempt.evidence.add_profiles(combined_reports, deps.dfs)
         prompt = initial + "\nSource row populations: " + json.dumps(attempt.review_payload()["populations"])
+        prompt += "\nRequired analytical obligations: " + json.dumps(attempt.review_payload()["obligations"])
         if attempt.evidence.join_audits:
             prompt += ("\nUse population=joined_rows for aggregates over join outputs. "
                        "Compute source-grain measures on the original table. Purpose is a planning assertion. "

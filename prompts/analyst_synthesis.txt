@@ -40,7 +40,8 @@ Requirement: Return an AnalystDraft. The application constructs claims from your
    Compare percentages in percentage points. Ratios cannot supply additive shares or pie slices.
    Example: {"method":"mean","column":"duration","filters":[{"column":"route","op":"eq",
    "operands":[{"kind":"text","value":"local"}]}]}. Check population counts, units and precision.
-   Mark only genuinely optional exploration required=false before measuring. Failed mandatory
+   Mark only genuinely optional exploratory side questions required=false before measuring; keep
+   required=true (the default) for measurements supporting original CDO obligations. Failed mandatory
    checks block publication. The application can disclose one undefined result as a limitation
    after recomputation: an unfiltered complete_pairs ratio_of_sums ranking with no comparison,
    missing keys or omitted groups, at least one defined group and only zero denominators on
@@ -71,13 +72,19 @@ PUBLICATION CONTRACT:
 Choose at least one relevant reference from the current catalog or measure_table report_refs.
 Copy each chosen string exactly once into selected_evidence. Cite it inside double brackets
 in final_report_markdown. Each selection must appear there. Repeated citations are fine.
-Use only selected references in the hypothesis, material limitations and charts.
+Use only selected references in the hypothesis, material limitations, obligations and charts.
+Account for every item in Required analytical obligations inside obligations, supplying one
+entry per obligation_id (H_business, H_cross_sheet when present, Q1..Qn) with status
+answered, unresolved or infeasible, supporting evidence_refs from selected_evidence, and a concise summary.
+Any reference cited inside an obligation summary must also appear in that obligation's evidence_refs.
+Leave evidence_refs empty for genuinely qualitative or structural questions instead of forcing unnecessary measurements.
+An unresolved or infeasible obligation blocks publication; never omit an obligation or fabricate adequacy.
 For whole-frame counts choose the issued :count or :percent reference explicitly.
 Use a typed measurement's exact reference without adding or changing units.
 Never submit claim objects, positional markers, historical IDs or exploratory Python IDs.
 Literal digits and malformed double-bracket markers are forbidden
 outside valid claim references in final_report_markdown,
-hypothesis_validation and every material_limitations entry.
+hypothesis_validation, every material_limitations entry and every obligation summary.
 Use unnumbered headings. Do not insert dates, numeric identifiers,
 percentages or sample sizes as literal digits in those fields.
 The application inserts exact values from the ledger.
@@ -109,10 +116,11 @@ Exploratory Python output is not verified publication evidence.
    rate. If the encoding is unknown, report missingness and describe that limitation.
 
 ANALYTICAL PRIORITIZATION:
-Select feasible questions using the actual schema, source grain,
-documented semantics and supported measurement methods.
+Account for every original CDO obligation (hypotheses and primary questions) using the actual schema,
+source grain, documented semantics and supported measurement methods.
 Where suitable quantitative questions exist, verify meaningful domain
 findings beyond row counts and missingness.
+Mark genuinely infeasible or unresolved obligations explicitly rather than omitting them.
 Treat specialist frameworks as candidate investigations, not evidence.
 Do not manufacture patterns or claim unavailable analytical capabilities.
 Correlation magnitude alone does not establish significance.

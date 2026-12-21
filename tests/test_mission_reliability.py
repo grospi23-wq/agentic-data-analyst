@@ -18,7 +18,7 @@ from execution_backend import AsyncSandbox, LocalExecBackend
 from memory_manager import MemoryManager
 from lib.report_compiler import evidence_ref
 from schema import (
-    AnalysisStrategy, AnalystDraft, DraftChart, CriticReport, JoinInstruction, MultiSheetStrategy,
+    AnalysisStrategy, AnalystDraft, DraftChart, DraftObligation, CriticReport, JoinInstruction, MultiSheetStrategy,
     SheetAnalysisPlan, SpecialistType, mission_result,
 )
 from service_layer import run_analysis_pipeline
@@ -77,11 +77,30 @@ def sources(tmp_path):
             "multi": str(multi), "sql": f"sqlite:///{db}"}
 
 
-def draft_for(ref, text="Measurement", *, chart=None, series="measure"):
+def obligations_for_prompt(prompt: str, refs: list[str] | tuple[str, ...] = ()) -> list[DraftObligation]:
+    marker = "\nRequired analytical obligations: "
+    if marker not in prompt:
+        return []
+    line = prompt.split(marker, 1)[1].splitlines()[0]
+    import json
+    return [
+        DraftObligation(
+            obligation_id=ob["obligation_id"],
+            status="answered",
+            evidence_refs=list(refs),
+            summary="Addressed in reviewed analysis.",
+        )
+        for ob in json.loads(line)
+    ]
+
+
+def draft_for(ref, text="Measurement", *, chart=None, series="measure", obligations=None):
+    extra = {"obligations": list(obligations)} if obligations is not None else {}
     return AnalystDraft(
         selected_evidence=[ref], final_report_markdown=f"{text} [[{ref}]]",
         hypothesis_validation="Descriptive only.", validation_notes=["Review assertion."],
         charts=[DraftChart(chart_type=chart, evidence_refs=[ref], group_series=series)] if chart else [],
+        **extra,
     )
 
 
@@ -89,8 +108,8 @@ def corrupt_compiled(monkeypatch, change):
     """Exercise independent validation even though agents cannot submit raw claims anymore."""
     compile_report = missions.compile_report
 
-    def corrupt(draft, ledger):
-        report = compile_report(draft, ledger)
+    def corrupt(draft, ledger, *args, **kwargs):
+        report = compile_report(draft, ledger, *args, **kwargs)
         change(report)
         return report
 
@@ -142,6 +161,27 @@ def runtime(tmp_path, monkeypatch):
         return SimpleNamespace(output=output)
 
     mocks[2].side_effect = supported_report
+    runtime_state = SimpleNamespace(auto_obligations=True)
+    analyst_mock = mocks[2]
+
+    async def dispatch_analyst(*args, **kwargs):
+        res = await analyst_mock(*args, **kwargs)
+        output = getattr(res, "output", None)
+        if (
+            runtime_state.auto_obligations
+            and isinstance(output, AnalystDraft)
+            and "obligations" not in output.model_fields_set
+            and output.selected_evidence
+            and args
+            and isinstance(args[0], str)
+        ):
+            items = obligations_for_prompt(args[0], output.selected_evidence[:1])
+            if items:
+                output = output.model_copy(update={"obligations": items})
+                res = SimpleNamespace(output=output)
+        return res
+
+    monkeypatch.setattr(missions.analyst_agent, "run", dispatch_analyst)
     correction = AsyncMock(side_effect=AssertionError("Unexpected correction request."))
     monkeypatch.setattr(missions, "correction_agent", SimpleNamespace(run=correction))
     mocks.append(correction)
@@ -150,9 +190,13 @@ def runtime(tmp_path, monkeypatch):
     # Spy on the real presentation stage; the implementation still runs.
     presentation = AsyncMock(wraps=missions._shared_phase6_formatting)
     monkeypatch.setattr(missions, "_shared_phase6_formatting", presentation)
-    yield SimpleNamespace(single=mocks[0], multi=mocks[1], analyst=mocks[2], critic=mocks[3],
-                          correction=correction, validate=validate, presentation=presentation,
-                          agents=mocks, memory=memory_path)
+    runtime_ns = SimpleNamespace(
+        single=mocks[0], multi=mocks[1], analyst=mocks[2], critic=mocks[3],
+        correction=correction, validate=validate, presentation=presentation,
+        agents=mocks, memory=memory_path, auto_obligations=True,
+    )
+    runtime_state = runtime_ns
+    yield runtime_ns
     cloud.assert_not_called()
 
 

@@ -60,6 +60,8 @@ class CriticalFinding(BaseModel):
         "redundancy",
         "weak_signal_overstatement",
         "missing_limitations",
+        "omitted_obligation",
+        "inadequate_obligation_evidence",
     ]
     affected_insight: str
     reason: str
@@ -145,10 +147,46 @@ class DraftChart(BaseModel):
     group_series: Literal["measure", "share", "cumulative"] = "measure"
 
 
+ObligationKind = Literal["business_hypothesis", "cross_sheet_hypothesis", "primary_question"]
+ObligationStatus = Literal["answered", "unresolved", "infeasible"]
+
+
+class AnalyticalObligation(BaseModel):
+    """Application-owned immutable definition of one original CDO analytical obligation."""
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    obligation_id: str = Field(min_length=1)
+    kind: ObligationKind
+    prompt: str = Field(min_length=1)
+
+
+class DraftObligation(BaseModel):
+    """Model-authored accounting for one original CDO obligation."""
+    model_config = ConfigDict(extra="forbid", strict=True)
+    obligation_id: str = Field(min_length=1)
+    status: ObligationStatus
+    evidence_refs: list[str] = Field(default_factory=list)
+    summary: str = Field(min_length=1)
+
+
+class ObligationResponse(BaseModel):
+    """Application-compiled obligation disposition bound to original prompt and verified claims."""
+    model_config = ConfigDict(extra="forbid")
+    obligation_id: str = Field(min_length=1)
+    kind: ObligationKind
+    prompt: str = Field(min_length=1)
+    status: ObligationStatus
+    claim_refs: list[Annotated[int, Field(strict=True, ge=1)]] = Field(default_factory=list)
+    summary: str = Field(min_length=1)
+
+
 class AnalystDraft(BaseModel):
     """Model-authored fields. Only the application can construct an AnalystOutput."""
     model_config = ConfigDict(extra="forbid", strict=True)
     selected_evidence: list[str] = Field(description="Distinct current report_refs cited in the narrative.")
+    obligations: list[DraftObligation] = Field(
+        default_factory=list,
+        description="One entry per original CDO obligation_id, distinguishing answered, unresolved, and infeasible.",
+    )
     unsupported_claims: list[str] = Field(default_factory=list)
     material_limitations: list[str] = Field(default_factory=list)
     validation_notes: list[str]
@@ -173,6 +211,10 @@ class DraftCorrection(BaseModel):
 
 class AnalystOutput(BaseModel):
     claims: list[AggregateClaim | ScalarClaim] = Field(default_factory=list)
+    obligations: list[ObligationResponse] = Field(
+        default_factory=list,
+        description="Application-compiled accounting for every original CDO obligation.",
+    )
     unsupported_claims: list[str] = Field(default_factory=list, description="Unresolved material claims or required checks.")
 
     join_limitations: list[str] = Field(default_factory=list, description="Application-owned joined-row scope.")

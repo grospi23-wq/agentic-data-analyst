@@ -37,8 +37,12 @@ Review each scalar method, cohort, grain, event definition, known and unknown ou
 denominator choice, precision and source-unit limitations. Computation verifies the specified
 statistic; judge whether it answers the question. Block comparisons with incompatible units,
 repeated-source totals, selective denominators or unsupported semantic and causal conclusions.
-Check the original CDO primary_questions, business_hypothesis and cross_sheet_hypothesis against
-the final report. An application-disclosed zero denominator in a complete-pair ratio ranking
+Check the original CDO obligations (primary_questions, business_hypothesis and cross_sheet_hypothesis)
+against both report.obligations and the final report. Structured accounting and cited claim_refs alone
+do not establish that an obligation was adequately answered; judge whether the cited evidence—or qualitative
+reasoning for a genuinely qualitative question—actually answers the original question and hypothesis.
+Block omitted obligations (omitted_obligation) or inadequate/irrelevant evidence (inadequate_obligation_evidence).
+An application-disclosed zero denominator in a complete-pair ratio ranking
 can satisfy the measurement obligation only. Block any numerical use of that result, partial
 ranking, unsupported verdict or evasion of a required question. Require independent evidence
 for any separately reported subgroup. Reject unresolved material questions even if a limitation
@@ -157,6 +161,6 @@ Do not force approval. Separate insight value from evidence validity.
 Do not treat a plausible narrative as proof that a failed check is resolved.
 
 Review the final candidate against the revision history. Check changed wording, removed
-findings, missing qualifications and new citations. A line change can be a rephrase or a
-reversal. Block material distortions and unsupported omissions. Earlier versions and their
-references are historical context only. Assess the final claims against current evidence.
+findings, changed obligation statuses or citations, missing qualifications and new citations.
+A line change can be a rephrase or a reversal. Block material distortions and unsupported omissions.
+Earlier versions and their references are historical context only. Assess the final claims against current evidence.

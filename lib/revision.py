@@ -15,8 +15,12 @@ def _digest(draft: AnalystDraft) -> str:
 
 
 def _blocks(draft: AnalystDraft) -> dict[str, str]:
-    return {"report": draft.final_report_markdown, "hypothesis": draft.hypothesis_validation,
-            **{f"limit-{i}": line for i, line in enumerate(draft.material_limitations)}}
+    return {
+        "report": draft.final_report_markdown,
+        "hypothesis": draft.hypothesis_validation,
+        **{f"limit-{i}": line for i, line in enumerate(draft.material_limitations)},
+        **{f"obligation-{i}": item.summary for i, item in enumerate(draft.obligations)},
+    }
 
 
 def correction_request(draft: AnalystDraft, report: AnalystOutput) -> dict:
@@ -62,6 +66,10 @@ def apply_correction(draft: AnalystDraft, request: dict, correction: DraftCorrec
         "final_report_markdown": "".join(blocks["report"]),
         "hypothesis_validation": "".join(blocks["hypothesis"]),
         "material_limitations": ["".join(blocks[f"limit-{i}"]) for i in range(len(draft.material_limitations))],
+        "obligations": [
+            item.model_copy(update={"summary": "".join(blocks[f"obligation-{i}"])})
+            for i, item in enumerate(draft.obligations)
+        ],
     })
 
 
@@ -84,6 +92,15 @@ def revision_diff(before: AnalystDraft, after: AnalystDraft,
             "citations": [ids.get(r, r) for r in DRAFT_MARKER.findall(draft.final_report_markdown)],
             "hypothesis": [normalize(draft.hypothesis_validation)],
             "limitations": [normalize(s) for s in draft.material_limitations],
+            "obligations": [
+                json.dumps([
+                    o.obligation_id,
+                    o.status,
+                    [ids.get(r, r) for r in o.evidence_refs],
+                    normalize(o.summary),
+                ])
+                for o in draft.obligations
+            ],
             "charts": [json.dumps([c.chart_type, c.group_series, [ids.get(r, r) for r in c.evidence_refs]])
                        for c in draft.charts],
             "unsupported_claims": draft.unsupported_claims,

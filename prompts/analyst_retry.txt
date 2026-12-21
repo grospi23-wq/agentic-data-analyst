@@ -7,8 +7,10 @@ For missing group-key, ratio missing-data/scale, joined-table population or even
 from the allowed corrections in the request history. Lossless singleton wrappers or native typed operand literals may also
 need canonical formatting. Keep that choice on every subsequent attempt. Report other unresolved required checks.
 Resolve each application check failure under the publication contract. Preserve supported
-findings using current evidence. Review calculations, selected_evidence, markers and chart evidence_refs together.
-Keep unresolved mandatory checks in unsupported_claims.
+findings and complete accounting for every original obligation_id in obligations using current evidence.
+Optional exploratory findings (required=false) may be revised or withdrawn when appropriate.
+Review calculations, selected_evidence, obligations, markers and chart evidence_refs together.
+Keep unresolved mandatory checks in unsupported_claims and mark unresolved or infeasible obligations accordingly.
 
 Previous decision and diagnostics:
 {revision_instructions}

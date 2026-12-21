@@ -6,7 +6,9 @@ import re
 
 from lib.measurements import ScalarClaim, count_and_population
 from lib.validation import Evidence, EvidenceLedger
-from schema import AggregateClaim, AnalystDraft, AnalystOutput, ChartSpec
+from schema import (
+    AggregateClaim, AnalyticalObligation, AnalystDraft, AnalystOutput, ChartSpec, ObligationResponse,
+)
 
 
 class CompilationError(ValueError):
@@ -65,7 +67,11 @@ def _claim(ref: str, key: str, ledger: EvidenceLedger) -> AggregateClaim | Scala
 DRAFT_MARKER = re.compile(r"(?<!\[)\[\[([^\[\]]+)\]\](?!\])")
 
 
-def compile_report(draft: AnalystDraft, ledger: EvidenceLedger) -> AnalystOutput:
+def compile_report(
+    draft: AnalystDraft,
+    ledger: EvidenceLedger,
+    obligations: tuple[AnalyticalObligation, ...] = (),
+) -> AnalystOutput:
     """Resolve only selected current references. Independent source verification follows."""
     index: dict[str, str] = {}
     aliases: set[str] = set()
@@ -99,11 +105,42 @@ def compile_report(draft: AnalystDraft, ledger: EvidenceLedger) -> AnalystOutput
             raise CompilationError(f"Malformed evidence marker in {field}.")
         return DRAFT_MARKER.sub(lambda match: f"[[{position(match[1], field)}]]", text)
 
+    expected_obligations = {ob.obligation_id: ob for ob in obligations}
+    compiled_by_id: dict[str, ObligationResponse] = {}
+    for item in draft.obligations:
+        ob = expected_obligations.get(item.obligation_id)
+        if ob is None:
+            raise CompilationError("An obligation response uses an unknown obligation_id.")
+        if ob.obligation_id in compiled_by_id:
+            raise CompilationError(f"Duplicate obligation accounting for {ob.obligation_id}.")
+        if len(set(item.evidence_refs)) != len(item.evidence_refs):
+            raise CompilationError(f"Evidence references for obligation {ob.obligation_id} must be distinct.")
+        claim_refs = [position(ref, f"obligation {ob.obligation_id} evidence_refs") for ref in item.evidence_refs]
+        summary = resolve(item.summary, f"obligation {ob.obligation_id} summary")
+        declared_refs = set(item.evidence_refs)
+        if any(cited not in declared_refs for cited in DRAFT_MARKER.findall(item.summary)):
+            raise CompilationError(
+                f"Summary for obligation {ob.obligation_id} cites evidence absent from its evidence_refs."
+            )
+        compiled_by_id[ob.obligation_id] = ObligationResponse(
+            obligation_id=ob.obligation_id,
+            kind=ob.kind,
+            prompt=ob.prompt,
+            status=item.status,
+            claim_refs=claim_refs,
+            summary=summary,
+        )
+    compiled_obligations = [
+        compiled_by_id[ob.obligation_id]
+        for ob in obligations
+        if ob.obligation_id in compiled_by_id
+    ]
+
     charts = [ChartSpec(chart_type=chart.chart_type, title="", group_series=chart.group_series,
                         claim_refs=[position(ref, "chart evidence_refs") for ref in chart.evidence_refs])
               for chart in draft.charts]
     return AnalystOutput(
-        claims=claims, charts=charts,
+        claims=claims, obligations=compiled_obligations, charts=charts,
         final_report_markdown=resolve(draft.final_report_markdown, "final_report_markdown"),
         hypothesis_validation=resolve(draft.hypothesis_validation, "hypothesis_validation"),
         material_limitations=[resolve(text, "material_limitations") for text in draft.material_limitations],

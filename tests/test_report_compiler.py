@@ -203,9 +203,9 @@ async def test_valid_draft_is_compiled_once_and_bound_to_critic(sources, runtime
     calls = []
     original = missions.compile_report
 
-    def compile_once(draft, ledger):
+    def compile_once(draft, ledger, *args, **kwargs):
         calls.append(draft.model_dump())
-        return original(draft, ledger)
+        return original(draft, ledger, *args, **kwargs)
 
     monkeypatch.setattr(missions, "compile_report", compile_once)
 
