@@ -40,8 +40,31 @@ The system automatically classifies the dataset into domains such as RETAIL, FIN
 ### 5. Native PowerPoint Rendering via DTOs
 The application resolves the section order into a `PresentationSpec` using reviewed content. It renders native, editable PowerPoint objects with `python-pptx` and checks the saved file before publication.
 
-### 6. Universal Path Resolver (WSL/Windows Bridge)
-To eliminate manual path configuration, the engine implements a dynamic resolver that scans both WSL and Windows host environments. It automatically locates datasets in common landing zones like `Downloads`, `Desktop`, and `Documents`, ensuring a "plug-and-play" experience for the user.
+### 6. Source paths and analyst memory
+An exact local path wins. Use `./sales.csv` or an absolute path to require a particular
+location. Directory-qualified paths never fall back to a different directory.
+On WSL, Windows separators and drive paths such as `C:\Users\Pat\Downloads\sales.csv`
+are supported. An existing literal filename containing a backslash takes precedence.
+
+For a missing bare filename, lookup is literal and case-insensitive. It covers the
+working directory, project root, their `data` folders, and `Downloads`, `Desktop` and
+`Documents` under the local home. Set `WSL_USER` to a single Windows profile name
+to include those three folders under `/mnt/c/Users/<name>`. Explicit paths work
+without this setting. Working-directory searches skip the Windows profiles tree
+when launched at or above `/mnt/c/Users`. Multiple matches require an explicit path.
+For SQLite URLs, use standard SQLAlchemy syntax. For a filename containing `?`,
+pass the literal path to `execute_sql_mission` or use a percent-encoded SQLite
+`file:` URI with `uri=true`. Repeated or invalid SQLite URI modes fail preflight.
+
+Multi-sheet and SQL missions keep using `analyst_memory.db` in the launch directory
+by default. Set `ANALYST_MEMORY_DB` to a separate filesystem path to override it.
+An explicit `MemoryManager(db_path)` takes precedence. Changing the location leaves
+existing history in place. A source overlapping memory or SQLite journal, WAL or
+shared-memory files fails preflight, including through symlinks and hard links.
+
+Join pruning is manual. `await manager.prune_stale_joins(schema_hash, older_than_days=365)`
+requires a positive integer and removes only joins strictly older than that many
+elapsed 24-hour periods. Records with unreadable or timezone-free timestamps are retained.
 
 ## 🤖 The Multi-Agent Pipeline
 The analysis uses the appropriate CDO, the Analyst, an optional text correction and the independent Critic before deterministic presentation generation.

@@ -130,7 +130,7 @@ def get_execution_backend() -> CodeExecutionBackend:
 
 def load_prompt(name: str) -> str:
     """Load a system prompt template from the prompts/ directory."""
-    return Path(f"prompts/{name}.txt").read_text(encoding="utf-8").strip()
+    return (Path(__file__).resolve().parent / "prompts" / f"{name}.txt").read_text(encoding="utf-8").strip()
 
 
 api_key = os.getenv("OPENROUTER_API_KEY")

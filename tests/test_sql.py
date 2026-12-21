@@ -1,28 +1,21 @@
-import asyncio
-import logfire
+"""Opt-in provider smoke test. Both databases and rendered artifacts are disposable."""
+
+import sqlite3
+
 import pytest
+
 from missions import execute_sql_mission
 
-pytestmark = pytest.mark.integration
 
-# Optional: Configure logfire to see the live trace
-logfire.configure()
+@pytest.mark.integration
+async def test_sql_mission_smoke(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("ANALYST_MEMORY_DB", str(tmp_path / "memory.db"))
+    source = tmp_path / "sales.db"
+    with sqlite3.connect(source) as db:
+        db.execute("CREATE TABLE sales (region TEXT, revenue INTEGER)")
+        db.executemany("INSERT INTO sales VALUES (?, ?)", [("East", 5), ("West", 8), ("East", 3)])
 
-@pytest.mark.asyncio
-async def test_sql_mission_smoke():
-    print("🚀 Starting SQL Mission Test on 'analyst_memory.db'...")
-    
-    # We pass the relative path to our SQLite file
-    result = await execute_sql_mission("analyst_memory.db")
-    
-    if result:
-        print("\n" + "━"*40)
-        print("✅ TEST SUCCESSFUL!")
-        print(f"📊 Critic Score: {result.get('critic_score')}")
-        print(f"💾 PPTX Created: {result.get('pptx_path')}")
-        print("━"*40)
-    else:
-        pytest.fail("SQL mission did not return a result. Check the model provider configuration.")
-
-if __name__ == "__main__":
-    asyncio.run(test_sql_mission_smoke())
+    result = await execute_sql_mission(str(source))
+    assert result["preflight"] == "passed"
+    assert result["analysis_status"] == "completed", result["reason"]

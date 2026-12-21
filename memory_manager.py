@@ -18,8 +18,9 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import AsyncIterator, List, Optional
 
@@ -31,6 +32,26 @@ logger = logging.getLogger(__name__)
 
 # Default path — override by passing db_path to MemoryManager()
 DEFAULT_DB_PATH = Path("analyst_memory.db")
+
+
+class MemorySourceConflict(ValueError):
+    """The mission cannot safely use its input as writable memory."""
+
+
+def _file_identities(path: Path, *, sqlite: bool) -> set[Path | tuple[int, int]]:
+    # SQLite can truncate or unlink its journal even when creating a brand new DB.
+    # Reserve sidecar names before creation, and compare existing files by inode too.
+    main = path.resolve()
+    identities: set[Path | tuple[int, int]] = set()
+    for suffix in (("", "-journal", "-wal", "-shm") if sqlite else ("",)):
+        candidate = main.with_name(main.name + suffix)
+        identities.add(candidate.resolve())
+        try:
+            info = candidate.stat()
+        except FileNotFoundError:
+            continue
+        identities.add((info.st_dev, info.st_ino))
+    return identities
 
 # ---------------------------------------------------------------------------
 # DDL
@@ -106,9 +127,25 @@ class MemoryManager:
     await manager.close()
     """
 
-    def __init__(self, db_path: Path = DEFAULT_DB_PATH) -> None:
-        self._db_path = db_path
+    def __init__(self, db_path: Path | None = None) -> None:
+        if db_path is None:
+            db_path = Path(os.getenv("ANALYST_MEMORY_DB") or DEFAULT_DB_PATH)
+        # Pin the working directory at selection time, including for the legacy default.
+        self._db_path = Path(db_path) if str(db_path) == ":memory:" else Path(db_path).absolute()
+        self._source_files: set[Path | tuple[int, int]] = set()
         self._conn: Optional[aiosqlite.Connection] = None
+
+    def protect_source(self, source: Path, *, sqlite: bool = False) -> None:
+        """Remember the original file identity even if its path is later renamed."""
+        self._source_files = _file_identities(source, sqlite=sqlite)
+        self._check_source()
+
+    def _check_source(self) -> None:
+        if not self._source_files or str(self._db_path) == ":memory:":
+            return
+        if self._source_files & _file_identities(self._db_path, sqlite=True):
+            raise MemorySourceConflict("Source and analyst memory overlap on the same file. "
+                                       "Choose a separate source or set ANALYST_MEMORY_DB.")
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -116,6 +153,7 @@ class MemoryManager:
 
     async def init(self) -> None:
         """Open the connection and run DDL (idempotent)."""
+        self._check_source()
         self._conn = await aiosqlite.connect(str(self._db_path))
         self._conn.row_factory = aiosqlite.Row
         await self._conn.executescript(_DDL)
@@ -332,18 +370,34 @@ class MemoryManager:
         Remove join records not seen in `older_than_days` days.
         Returns the number of rows deleted.
         """
-        conn = self._require_conn()
-        cutoff = datetime.now(timezone.utc).replace(
-            year=datetime.now(timezone.utc).year - (older_than_days // 365)
-        ).isoformat()
+        if type(older_than_days) is not int or older_than_days <= 0:
+            raise ValueError("Retention must be a positive integer number of days.")
+        try:
+            cutoff = datetime.now(timezone.utc) - timedelta(days=older_than_days)
+        except OverflowError as exc:
+            raise ValueError("Retention exceeds the supported date range.") from exc
 
-        cur = await conn.execute(
-            "DELETE FROM join_records WHERE schema_hash = ? AND last_seen_at < ?",
-            (schema_hash, cutoff),
-        )
-        deleted = cur.rowcount
-        
-        # Explicitly commit the transaction
+        # Compare instants, not ISO strings with possibly different UTC offsets.
+        # Leave unknown ages intact and never delete a row refreshed since selection.
+        conn = self._require_conn()
+        stale = []
+        async with conn.execute(
+            "SELECT rowid, last_seen_at FROM join_records WHERE schema_hash = ?", (schema_hash,)
+        ) as rows:
+            async for rowid, timestamp in rows:
+                try:
+                    seen = _parse_dt(timestamp)
+                except (TypeError, ValueError):
+                    continue
+                if seen.tzinfo is not None and seen < cutoff:
+                    stale.append((schema_hash, rowid, timestamp))
+        if not stale:
+            return 0
+        async with conn.executemany(
+            "DELETE FROM join_records WHERE schema_hash = ? AND rowid = ? AND last_seen_at = ?",
+            stale,
+        ) as cur:
+            deleted = cur.rowcount
         await conn.commit()
 
         logger.info("Pruned %d stale join records for hash=%s", deleted, schema_hash)

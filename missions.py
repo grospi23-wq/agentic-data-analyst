@@ -14,7 +14,6 @@ import pandas as pd
 import numpy as np
 from pydantic_ai.usage import UsageLimits
 from tempfile import TemporaryDirectory
-from urllib.parse import unquote, urlsplit
 from uuid import uuid4
 from pathlib import Path
 from types import MappingProxyType
@@ -45,9 +44,9 @@ from memory_schema import (
     QualityWarning,
     generate_schema_hash,
 )
-from memory_manager import MemoryManager
+from memory_manager import MemoryManager, MemorySourceConflict
 import prompt_builders as pb
-from lib.path_utils import resolve_file_path, resolve_sql_connection
+from lib.path_utils import SourcePathError, resolve_file_path, resolve_sql_connection, sqlite_source_path
 from lib.data_discovery_lib import load_file_discovery, load_sql_discovery, GlobalDiscoveryMap
 from lib.csv_ingestion import CsvMissingValues, CsvSchema
 from lib.joins import JoinAudit, JoinBatch, JoinError, run_join_plan
@@ -72,13 +71,11 @@ OUTPUT_DIR = Path("outputs")
 
 def _load_specialist_prompt(specialist_type: SpecialistType) -> str:
     """Loads the specific domain prompt or falls back to GENERAL."""
-    specialist_path = Path(f"prompts/specialists/{specialist_type.value}.txt")
-    
-    if specialist_path.exists():
-        return specialist_path.read_text(encoding="utf-8").strip()
-
-    logfire.warn("No specialist prompt for '{t}' — falling back to GENERAL", t=specialist_type.value)
-    return Path("prompts/specialists/GENERAL.txt").read_text(encoding="utf-8").strip()
+    try:
+        return load_prompt(f"specialists/{specialist_type.value}")
+    except FileNotFoundError:
+        logfire.warn("No specialist prompt for '{t}' — falling back to GENERAL", t=specialist_type.value)
+        return load_prompt("specialists/GENERAL")
 
 
 _ANALYST_RETRY_TEMPLATE = load_prompt("analyst_retry")
@@ -550,17 +547,15 @@ async def _check_data_access(deps: AnalystDeps, expected: dict[str, int], digest
         raise DataAvailabilityError("Backend tables, row membership, counts or calculation output did not match.")
 
 
-def _load_sql_source(source: str) -> tuple[GlobalDiscoveryMap, dict[str, pd.DataFrame]]:
+def _load_sql_source(source: str, manager: MemoryManager | None = None) -> tuple[GlobalDiscoveryMap, dict[str, pd.DataFrame]]:
     engine, _ = resolve_sql_connection(source)
     try:
-        database = engine.url.database
-        if engine.dialect.name == "sqlite" and database and database != ":memory:":
-            in_memory = False
-            if engine.url.query.get("uri") in {"1", "true", "True"} and database.startswith("file:"):
-                database = unquote(urlsplit(database).path)
-                in_memory = database == ":memory:" or engine.url.query.get("mode") == "memory"
-            if not in_memory and not Path(database).is_file():
+        database = sqlite_source_path(engine)
+        if database is not None:
+            if not database.is_file():
                 raise DataAvailabilityError("The SQLite source file is unavailable.")
+            if manager is not None:
+                manager.protect_source(database, sqlite=True)
         return load_sql_discovery(engine, "SQL database")
     finally:
         engine.dispose()
@@ -607,11 +602,11 @@ async def _single_analysis(
 
 async def _relational_analysis(
     discovery: GlobalDiscoveryMap, deps: AnalystDeps, expected: dict[str, int],
-    result: MissionResult, bridge: UIBridge | None,
+    result: MissionResult, bridge: UIBridge | None, manager: MemoryManager,
 ) -> Attempt:
     label = result["route"]
     schema_hash = generate_schema_hash(discovery.model_dump())
-    async with MemoryManager().session() as manager:
+    async with manager.session():
         store = await manager.load(schema_hash)
         strategy = await _shared_phase2_strategy(
             discovery, store, AgentDeps(memory_store=store, schema_hash=schema_hash), label, bridge
@@ -636,7 +631,7 @@ async def _relational_analysis(
     return attempt
 
 
-async def _mission(route: MissionRoute, source: str, target_sheet: str | None, bridge: UIBridge | None,
+async def _mission(route: MissionRoute, source: str | Path, target_sheet: str | None, bridge: UIBridge | None,
                    population_overrides: PopulationOverrides | None = None,
                    header_overrides: dict[str, int] | None = None, *,
                    csv_schema: CsvSchema | None = None, csv_missing_values: CsvMissingValues | None = None) -> MissionResult:
@@ -649,13 +644,17 @@ async def _mission(route: MissionRoute, source: str, target_sheet: str | None, b
         if bridge:
             await bridge.emit(1, "Preflight", "running", detail)
         result["preflight"] = "failed"
+        manager = None if route == "single-sheet" else MemoryManager()
         if route == "sql":
-            discovery, dfs = await asyncio.to_thread(_load_sql_source, source)
+            discovery, dfs = await asyncio.to_thread(_load_sql_source, str(source), manager)
             title, filename = "Database analysis", "output_sql.pptx"
         else:
-            path = resolve_file_path(source)
+            # The service already selected and size-checked its absolute Path.
+            path = source if isinstance(source, Path) and source.is_absolute() else resolve_file_path(str(source))
             if not path.is_file() or path.suffix.lower() not in {".csv", ".xlsx"}:
                 raise DataAvailabilityError("A readable CSV or XLSX source file is required.")
+            if manager is not None:
+                manager.protect_source(path)
             discovery, dfs = await asyncio.to_thread(
                 load_file_discovery, path, target_sheet, single_sheet=route == "single-sheet",
                 population_overrides=population_overrides, header_overrides=header_overrides,
@@ -694,7 +693,8 @@ async def _mission(route: MissionRoute, source: str, target_sheet: str | None, b
         if route == "single-sheet":
             attempt = await _single_analysis(discovery, deps, result, bridge)
         else:
-            attempt = await _relational_analysis(discovery, deps, expected, result, bridge)
+            assert manager is not None
+            attempt = await _relational_analysis(discovery, deps, expected, result, bridge, manager)
 
         result["revision_history"] = attempt.revisions
         artifact = None
@@ -736,7 +736,7 @@ async def _mission(route: MissionRoute, source: str, target_sheet: str | None, b
         result["validation_status"] = "failed"
     except BackendConfigurationError as exc:
         result["reason"] = str(exc)
-    except (DataAvailabilityError, PopulationError) as exc:
+    except (DataAvailabilityError, PopulationError, MemorySourceConflict, SourcePathError) as exc:
         result["preflight"] = "failed"
         result["reason"] = str(exc)
     except Exception:
@@ -749,7 +749,7 @@ async def _mission(route: MissionRoute, source: str, target_sheet: str | None, b
     return result
 
 
-async def execute_analysis_mission(file_path: str, target_sheet: str | None = None, bridge: UIBridge | None = None, *,
+async def execute_analysis_mission(file_path: str | Path, target_sheet: str | None = None, bridge: UIBridge | None = None, *,
                                    population_overrides: PopulationOverrides | None = None,
                                    header_overrides: dict[str, int] | None = None, csv_schema: CsvSchema | None = None,
                                    csv_missing_values: CsvMissingValues | None = None) -> MissionResult:
@@ -757,7 +757,7 @@ async def execute_analysis_mission(file_path: str, target_sheet: str | None = No
                           csv_schema=csv_schema, csv_missing_values=csv_missing_values)
 
 
-async def execute_multi_sheet_mission(file_path: str, bridge: UIBridge | None = None, *,
+async def execute_multi_sheet_mission(file_path: str | Path, bridge: UIBridge | None = None, *,
                                       population_overrides: PopulationOverrides | None = None,
                                       header_overrides: dict[str, int] | None = None) -> MissionResult:
     return await _mission("multi-sheet", file_path, None, bridge, population_overrides, header_overrides)
