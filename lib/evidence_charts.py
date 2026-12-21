@@ -1,4 +1,5 @@
 """Resolve chart references and bound native workbook representations."""
+import calendar
 from decimal import Context, Decimal, ROUND_HALF_EVEN, localcontext
 from fractions import Fraction
 import json
@@ -29,16 +30,23 @@ def _uniform_axis(keys):
     if len(keys) <= 2:
         return True
     if keys[0].kind not in {"date", "datetime"}:
-        numbers = [Fraction(k.native()) for k in keys]
-        return len({b-a for a, b in zip(numbers, numbers[1:])}) == 1
+        # Use canonical decimal-display strings so binary64 float steps (e.g. 0.1, 0.2, 0.3) stay uniform.
+        numbers = [Fraction(k.value) for k in keys]
+        return len({b - a for a, b in zip(numbers, numbers[1:])}) == 1
     values = [k.native() for k in keys]
-    gaps = [b-a for a, b in zip(values, values[1:])]
+    gaps = [b - a for a, b in zip(values, values[1:])]
     if len(set(gaps)) == 1:
         return True
+    months = [v.year * 12 + v.month for v in values]
+    month_gaps = {b - a for a, b in zip(months, months[1:])}
+    if len(month_gaps) != 1 or next(iter(month_gaps)) <= 0:
+        return False
     if len({v.isoformat()[7:] for v in values}) == 1:
-        months = [v.year * 12 + v.month for v in values]
-        return len({b-a for a, b in zip(months, months[1:])}) == 1
-    return False
+        return True
+    return (
+        len({v.isoformat()[10:] for v in values}) == 1
+        and all(v.day == calendar.monthrange(v.year, v.month)[1] for v in values)
+    )
 
 
 def _group_series(chart, claim):

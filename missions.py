@@ -485,6 +485,7 @@ async def _shared_phase6_formatting(
     if attempt.publication_blocker() or report is None or critic is None:
         return None
         
+    stage = "layout"
     try:
         sections = reviewed_sections(report, critic)
         layout = default_layout(sections)
@@ -495,20 +496,23 @@ async def _shared_phase6_formatting(
                                 analysis_mode=strategy.analysis_mode)
         from pptx_renderer import render_pptx, validate_rendered_pptx
 
+        stage = "render"
         OUTPUT_DIR.mkdir(exist_ok=True)
         with TemporaryDirectory(dir=OUTPUT_DIR) as staging:
             candidate = Path(staging) / "presentation.pptx"
             rendered = render_pptx(spec.model_copy(deep=True), str(candidate))
             if Path(rendered).resolve() != candidate.resolve() or not candidate.is_file():
                 return None
+            stage = "validate"
             validate_rendered_pptx(candidate, spec)
             if attempt.review != review or attempt.publication_blocker():
                 return None
+            stage = "publish"
             destination = OUTPUT_DIR / f"{Path(filename).stem}_{uuid4().hex}.pptx"
             candidate.replace(destination)
             return str(destination)
-    except Exception:
-        logfire.error("Presentation generation failed")
+    except Exception as exc:
+        logfire.error("Presentation generation failed", stage=stage, error_type=type(exc).__name__)
         return None
 
 
