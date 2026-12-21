@@ -1,7 +1,7 @@
 """Attempt-local aggregate evidence and the shared publication decision."""
 
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 import hashlib
@@ -21,8 +21,181 @@ from generated_modules.data_profiler import ProfilerReport
 from schema import AggregateClaim, AnalyticalObligation, AnalystOutput, ChartSpec, CriticReport, DraftObligation
 
 Metric = str
-REFERENCE = re.compile(r"\[\[([1-9][0-9]{0,5})\]\]")
+REFERENCE = re.compile(r"(?<!\[)\[\[([1-9][0-9]{0,5})\]\](?!\])")
+RAW_EVIDENCE_TOKEN = re.compile(r"(?<![A-Za-z0-9_])ev:[A-Za-z0-9]{8,}(?::[A-Za-z]+)?", re.IGNORECASE)
+_ROLE_BOUND_ID = re.compile(r"\b(table|column|obligation|category)[ \t]+`([^`\r\n]+)`(?!`)", re.IGNORECASE)
+_FENCE_LINE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})")
+_DISALLOWED_ID_CHARS = re.compile(r"[%$€£¥<>=+:]|\d[.,/]\d|\s-\d|\[\[|\]\]")
 _NOT_APPLICABLE = {"", "n/a", "na", "none", "not applicable"}
+
+
+@dataclass(frozen=True)
+class GroundedIdentifiers:
+    """Role-partitioned grounded non-numeric identifiers containing digits."""
+    tables: frozenset[str] = frozenset()
+    columns: frozenset[str] = frozenset()
+    obligations: frozenset[str] = frozenset()
+    categories: frozenset[str] = frozenset()
+
+    def by_role(self, role: str) -> frozenset[str]:
+        return {
+            "table": self.tables,
+            "column": self.columns,
+            "obligation": self.obligations,
+            "category": self.categories,
+        }.get(role.lower(), frozenset())
+
+    def as_dict(self) -> dict[str, list[str]]:
+        return {
+            name: sorted(values)
+            for name, values in (
+                ("table", self.tables),
+                ("column", self.columns),
+                ("obligation", self.obligations),
+                ("category", self.categories),
+            )
+            if values
+        }
+
+    def __bool__(self) -> bool:
+        return bool(self.tables or self.columns or self.obligations or self.categories)
+
+
+def _is_safe_digit_identifier(token: str) -> bool:
+    """Conservatively permit only non-numeric identifier shapes with no standalone digit words."""
+    if (
+        not token
+        or len(token) > 64
+        or token != token.strip()
+        or token.splitlines() != [token]
+        or not token[0].isalpha()
+        or re.search(r"\d", token) is None
+        or _DISALLOWED_ID_CHARS.search(token) is not None
+        or RAW_EVIDENCE_TOKEN.search(token) is not None
+    ):
+        return False
+    words = token.split()
+    if len(words) > 3:
+        return False
+    # Every digit-bearing word must begin with a letter (rejects standalone numbers such as "Revenue was 500").
+    return all(word[0].isalpha() for word in words if re.search(r"\d", word))
+
+
+def grounded_digit_identifiers(
+    report: AnalystOutput | None = None,
+    frames: Mapping[str, pd.DataFrame] | None = None,
+    obligations: tuple[AnalyticalObligation, ...] | list[AnalyticalObligation] = (),
+) -> GroundedIdentifiers:
+    """Collect role-bound, grounded non-numeric identifiers from obligations, schema, and observed groups."""
+    ob_ids: set[str] = set()
+    tables: set[str] = set()
+    columns: set[str] = set()
+    categories: set[str] = set()
+
+    for ob in obligations:
+        if _is_safe_digit_identifier(ob.obligation_id):
+            ob_ids.add(ob.obligation_id)
+
+    if frames is not None:
+        for table_name, frame in frames.items():
+            t = str(table_name)
+            if _is_safe_digit_identifier(t):
+                tables.add(t)
+            for col in frame.columns:
+                c = str(col)
+                if _is_safe_digit_identifier(c):
+                    columns.add(c)
+    elif report is not None:
+        for claim in report.claims:
+            if isinstance(claim, ScalarClaim):
+                t_name = claim.spec.table
+                col_names = [
+                    claim.spec.column, claim.spec.second_column,
+                    claim.spec.numerator_column, claim.spec.denominator_column,
+                    *(p.column for p in claim.spec.filters),
+                    *([] if claim.spec.event is None else [claim.spec.event.column]),
+                    *(claim.spec.grouping.columns if claim.spec.grouping else ()),
+                ]
+            else:
+                t_name = claim.table
+                col_names = [claim.missing_column]
+            if _is_safe_digit_identifier(t_name):
+                tables.add(t_name)
+            for col_name in col_names:
+                if col_name is not None and _is_safe_digit_identifier(col_name):
+                    columns.add(col_name)
+
+    # Authorize ONLY observed text group keys from verified, defined grouped results —
+    # never analyst-supplied filter, event, or comparison operands.
+    if report is not None:
+        for claim in report.claims:
+            if not (isinstance(claim, ScalarClaim) and isinstance(claim.result, GroupedResult) and claim.result.defined):
+                continue
+            for row in (*claim.result.groups, *claim.result.comparison_groups):
+                if row.measure.eligible <= 0:
+                    continue
+                for part in row.key:
+                    if part is not None and part.kind == "text" and _is_safe_digit_identifier(part.value):
+                        categories.add(part.value)
+
+    return GroundedIdentifiers(
+        tables=frozenset(tables),
+        columns=frozenset(columns),
+        obligations=frozenset(ob_ids),
+        categories=frozenset(categories),
+    )
+
+
+def strip_grounded_identifiers(text: str, grounded: GroundedIdentifiers) -> str:
+    """Remove only explicit role-bound single-backtick identifiers matching their exact grounded role."""
+    if not grounded or "`" not in text:
+        return text
+    return _ROLE_BOUND_ID.sub(
+        lambda match: " " if match[2] in grounded.by_role(match[1]) else match[0],
+        text,
+    )
+
+
+def _iter_fenced_lines(text: str) -> Iterator[tuple[int, str, bool]]:
+    """Yield (line_index, line, in_fence) tracking CommonMark ``` / ~~~ fenced code blocks."""
+    fence_char: str | None = None
+    fence_len = 0
+    for idx, line in enumerate(text.splitlines()):
+        match = _FENCE_LINE.match(line)
+        if fence_char is None:
+            if match:
+                marker = match.group(1)
+                if marker[0] == "~" or "`" not in line[match.end():]:
+                    fence_char, fence_len = marker[0], len(marker)
+                    yield idx, line, True
+                    continue
+            yield idx, line, False
+        else:
+            yield idx, line, True
+            if (
+                match
+                and match.group(1)[0] == fence_char
+                and len(match.group(1)) >= fence_len
+                and not line[match.end():].strip()
+            ):
+                fence_char, fence_len = None, 0
+
+
+def disallowed_literal_digit_lines(
+    text: str,
+    marker_pattern: re.Pattern[str],
+    grounded: GroundedIdentifiers = GroundedIdentifiers(),
+) -> list[tuple[int, str]]:
+    """Shared line-aware literal-digit detector for check_claims and correction_request."""
+    bad: list[tuple[int, str]] = []
+    for idx, line, in_fence in _iter_fenced_lines(text):
+        # Recognize intact grounded identifiers BEFORE stripping citations so marker removal
+        # can never splice fragments into a manufactured role-bound identifier match.
+        without_ids = line if (in_fence or "```" in line or "~~~" in line) else strip_grounded_identifiers(line, grounded)
+        checked = marker_pattern.sub("", without_ids)
+        if re.search(r"\d", checked) is not None:
+            bad.append((idx, line))
+    return bad
 
 
 def obligations_for(
@@ -556,17 +729,29 @@ def check_claims(report: AnalystOutput, ledger: EvidenceLedger, frames: dict[str
         narrative_refs = {int(i) for i in REFERENCE.findall(report.final_report_markdown)}
         if narrative_refs != set(range(1, len(report.claims) + 1)):
             issues.append(TextIssue.COVERAGE)
+        allowed_identifiers = grounded_digit_identifiers(report, frames, obligations)
         checked_texts = (
             report.final_report_markdown,
             report.hypothesis_validation,
             *report.material_limitations,
             *(item.summary for item in report.obligations),
         )
+        raw_token_leak = False
+        literal_issue = False
         for text in checked_texts:
             remainder = REFERENCE.sub("", text)
-            if re.search(r"\d|\[\[|\]\]", remainder) or any(int(i) > len(report.claims) for i in REFERENCE.findall(text)):
-                issues.append(TextIssue.LITERALS)
-                break
+            if RAW_EVIDENCE_TOKEN.search(remainder):
+                raw_token_leak = True
+            if (
+                re.search(r"\[\[|\]\]", remainder)
+                or any(int(i) > len(report.claims) for i in REFERENCE.findall(text))
+                or disallowed_literal_digit_lines(text, REFERENCE, allowed_identifiers)
+            ):
+                literal_issue = True
+        if raw_token_leak:
+            issues.append("Unresolved raw evidence reference token in report text.")
+        if literal_issue:
+            issues.append(TextIssue.LITERALS)
 
         expected_by_id = {ob.obligation_id: ob for ob in obligations}
         if obligations:

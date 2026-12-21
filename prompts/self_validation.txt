@@ -3,6 +3,9 @@ Echo base_digest and return exactly one edit for each target, plus a brief reaso
 Use the exact target key. Each text must be a single nonempty line.
 For literal_digits, rephrase the supplied line without literal numbers. Turn numbered
 list items into bullets. Preserve meaning, caveats and every existing citation in order.
+If a digit belongs to an exact identifier listed under its role in allowed_identifiers
+(table, column, obligation, or category), you may format it as role `identifier`
+(for example, column `q1_sales` or obligation `Q1`) instead of renaming it.
 For missing_citation, supply one short, descriptive finding for the specified measurement.
 Use each supplied reference in its original order exactly once per listed occurrence,
 enclosed in double brackets. Use only the given refs for that target.

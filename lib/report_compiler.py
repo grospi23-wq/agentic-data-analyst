@@ -5,7 +5,7 @@ from hashlib import sha256
 import re
 
 from lib.measurements import ScalarClaim, count_and_population
-from lib.validation import Evidence, EvidenceLedger
+from lib.validation import Evidence, EvidenceLedger, RAW_EVIDENCE_TOKEN
 from schema import (
     AggregateClaim, AnalyticalObligation, AnalystDraft, AnalystOutput, ChartSpec, ObligationResponse,
 )
@@ -67,6 +67,50 @@ def _claim(ref: str, key: str, ledger: EvidenceLedger) -> AggregateClaim | Scala
 DRAFT_MARKER = re.compile(r"(?<!\[)\[\[([^\[\]]+)\]\](?!\])")
 
 
+def _diagnose_missing_ref(
+    ref: str,
+    field: str,
+    *,
+    index: dict[str, str],
+    aliases: dict[str, str],
+    case_index: dict[str, str],
+    ledger: EvidenceLedger,
+    in_selection: bool,
+) -> str:
+    """Return a concise, value-free CompilationError message for an unresolved citation reference."""
+    if ref != ref.strip():
+        return f"A reference in {field} contains surrounding whitespace; copy the exact report_ref string."
+    if "[[" in ref or "]]" in ref:
+        return f"A reference in {field} must be a bare report_ref without [[...]] brackets."
+    if ref.isascii() and ref.isdecimal():
+        return f"Positional numeric markers are not valid in {field}; cite exact current report_refs."
+    if not in_selection and ref in index:
+        return f"A current report_ref cited in {field} is missing from selected_evidence; add it to selected_evidence."
+    if ref in ledger.records:
+        rec = ledger.records[ref]
+        if rec.source == "python":
+            return "Exploratory Python evidence cannot be cited; cite a verified measure_table or profiler report_ref."
+        if not report_refs(ref, rec):
+            return "Non-publishable measurement evidence (failed, invalid, or undefined) cannot be cited."
+        return f"Raw evidence_id keys are not citable in {field}; copy the issued report_ref from the current catalog."
+    if ref in aliases:
+        rec = ledger.records[aliases[ref]]
+        if rec.source == "python":
+            return "Exploratory Python evidence cannot be cited; cite a verified measure_table or profiler report_ref."
+        if f"{ref}:count" in index or f"{ref}:percent" in index:
+            return "Whole-frame count evidence requires an explicit :count or :percent report_ref suffix."
+        return "Non-publishable measurement evidence (failed, invalid, or undefined) cannot be cited."
+    if ref.endswith((":count", ":percent")) and ref.rsplit(":", 1)[0] in index:
+        return "Typed measurement report_refs must be cited exactly without adding :count or :percent."
+    if ref.endswith(":percent") and (ref[:-8] + ":count") in index:
+        return "An empty population has no defined percentage; cite the :count report_ref."
+    if ref.casefold() in case_index:
+        return "Evidence reference casing differs from the exact current report_ref; copy it verbatim."
+    if in_selection:
+        return "Selection lacks matching current aggregate evidence."
+    return f"A reference in {field} does not identify selected current evidence."
+
+
 def compile_report(
     draft: AnalystDraft,
     ledger: EvidenceLedger,
@@ -74,14 +118,15 @@ def compile_report(
 ) -> AnalystOutput:
     """Resolve only selected current references. Independent source verification follows."""
     index: dict[str, str] = {}
-    aliases: set[str] = set()
+    aliases: dict[str, str] = {}
     for key, record in ledger.records.items():
         alias = evidence_ref(key)
         if alias in aliases:
             raise CompilationError("Ambiguous evidence reference in the current attempt.")
-        aliases.add(alias)
+        aliases[alias] = key
         for ref in report_refs(key, record):
             index[ref] = key
+    case_index = {ref.casefold(): ref for ref in index}
 
     positions: dict[str, int] = {}
     claims: list[AggregateClaim | ScalarClaim] = []
@@ -90,19 +135,31 @@ def compile_report(
             raise CompilationError("Selected evidence references must be distinct.")
         key = index.get(ref)
         if key is None:
-            raise CompilationError("Selection lacks matching current aggregate evidence.")
+            raise CompilationError(_diagnose_missing_ref(
+                ref, "selected_evidence", index=index, aliases=aliases,
+                case_index=case_index, ledger=ledger, in_selection=True,
+            ))
         claims.append(_claim(ref, key, ledger))
         positions[ref] = len(claims)
 
     def position(ref: str, field: str) -> int:
         if ref not in positions:
-            raise CompilationError(f"A reference in {field} does not identify selected current evidence.")
+            raise CompilationError(_diagnose_missing_ref(
+                ref, field, index=index, aliases=aliases,
+                case_index=case_index, ledger=ledger, in_selection=False,
+            ))
         return positions[ref]
 
     def resolve(text: str, field: str) -> str:
         remainder = DRAFT_MARKER.sub("", text)
         if "[[" in remainder or "]]" in remainder:
-            raise CompilationError(f"Malformed evidence marker in {field}.")
+            raise CompilationError(
+                f"Malformed evidence marker in {field}; use balanced [[...]] without nested or adjacent outer square brackets."
+            )
+        if RAW_EVIDENCE_TOKEN.search(remainder):
+            raise CompilationError(
+                f"Unbracketed evidence reference token in {field}; enclose exact current report_refs in double brackets [[...]]."
+            )
         return DRAFT_MARKER.sub(lambda match: f"[[{position(match[1], field)}]]", text)
 
     expected_obligations = {ob.obligation_id: ob for ob in obligations}

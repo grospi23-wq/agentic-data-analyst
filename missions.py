@@ -377,7 +377,7 @@ async def _shared_phase5_synthesis(
             if (attempt.report is not None and attempt.issues
                     and all(isinstance(issue, TextIssue) for issue in attempt.issues)):
                 stage = "Targeted correction"
-                request = correction_request(draft, attempt.report)
+                request = correction_request(draft, attempt.report, frames=deps.dfs, obligations=attempt.obligations)
                 change: dict = {"stage": "correction", "attempt": number, "issues": attempt.issues,
                                 "before": request["base_digest"], "status": "failed"}
                 attempt.revisions.append(change)

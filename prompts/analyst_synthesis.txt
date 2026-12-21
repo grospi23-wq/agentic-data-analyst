@@ -89,6 +89,11 @@ outside valid claim references in final_report_markdown,
 hypothesis_validation, every material_limitations entry and every obligation summary.
 Use unnumbered headings. Do not insert dates, numeric identifiers,
 percentages or sample sizes as literal digits in those fields.
+To name a grounded non-numeric identifier containing digits (a reconciled table or
+column name, an obligation_id such as Q1, or an observed text category from a
+verified grouped claim), use an explicit role-bound backtick reference:
+table `Sheet1`, column `q1_sales`, obligation `Q1`, or category `SKU-1042`;
+bare backticks, standalone numeric words, and ungrounded tokens remain forbidden.
 The application inserts exact values from the ledger.
 Never disguise unsupported quantities by spelling them out.
 Keep references attached to their original findings when editing.

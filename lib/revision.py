@@ -1,13 +1,18 @@
 """Narrow, tool-free text corrections and evidence-aware changes between drafts."""
 
 from collections import Counter
+from collections.abc import Mapping
 from hashlib import sha256
 import json
-import re
+
+import pandas as pd
 
 from lib.report_compiler import DRAFT_MARKER, report_refs
-from lib.validation import EvidenceLedger, describe_claim
-from schema import AnalystDraft, AnalystOutput, DraftCorrection
+from lib.validation import (
+    EvidenceLedger, RAW_EVIDENCE_TOKEN, describe_claim,
+    disallowed_literal_digit_lines, grounded_digit_identifiers,
+)
+from schema import AnalyticalObligation, AnalystDraft, AnalystOutput, DraftCorrection
 
 
 def _digest(draft: AnalystDraft) -> str:
@@ -23,14 +28,20 @@ def _blocks(draft: AnalystDraft) -> dict[str, str]:
     }
 
 
-def correction_request(draft: AnalystDraft, report: AnalystOutput) -> dict:
+def correction_request(
+    draft: AnalystDraft,
+    report: AnalystOutput,
+    *,
+    frames: Mapping[str, pd.DataFrame] | None = None,
+    obligations: tuple[AnalyticalObligation, ...] = (),
+) -> dict:
     """Only send defective lines and the measures needed to interpret those lines."""
+    allowed = grounded_digit_identifiers(report, frames, obligations)
     targets: dict[str, dict] = {}
     for name, text in _blocks(draft).items():
-        for i, line in enumerate(text.splitlines()):
-            if re.search(r"\d", DRAFT_MARKER.sub("", line)):
-                targets[f"{name}/{i}"] = {"issue": "literal_digits", "line": line,
-                                         "refs": DRAFT_MARKER.findall(line)}
+        for i, line in disallowed_literal_digit_lines(text, DRAFT_MARKER, allowed):
+            targets[f"{name}/{i}"] = {"issue": "literal_digits", "line": line,
+                                     "refs": DRAFT_MARKER.findall(line)}
     cited = set(DRAFT_MARKER.findall(draft.final_report_markdown))
     for ref in draft.selected_evidence:
         if ref not in cited:
@@ -38,7 +49,11 @@ def correction_request(draft: AnalystDraft, report: AnalystOutput) -> dict:
     needed = {ref for target in targets.values() for ref in target["refs"]}
     evidence = {ref: describe_claim(claim)
                 for ref, claim in zip(draft.selected_evidence, report.claims, strict=True) if ref in needed}
-    return {"base_digest": _digest(draft), "targets": targets, "evidence": evidence}
+    payload: dict = {"base_digest": _digest(draft), "targets": targets, "evidence": evidence}
+    allowed_by_role = allowed.as_dict()
+    if allowed_by_role and any(t["issue"] == "literal_digits" for t in targets.values()):
+        payload["allowed_identifiers"] = allowed_by_role
+    return payload
 
 
 def apply_correction(draft: AnalystDraft, request: dict, correction: DraftCorrection) -> AnalystDraft:
@@ -53,7 +68,10 @@ def apply_correction(draft: AnalystDraft, request: dict, correction: DraftCorrec
     blocks = {name: text.splitlines(keepends=True) for name, text in _blocks(draft).items()}
     for target, task in targets.items():
         text = edits[target]
-        if (not DRAFT_MARKER.sub("", text).strip() or text.splitlines() != [text]
+        remainder = DRAFT_MARKER.sub("", text)
+        if (not remainder.strip() or text.splitlines() != [text]
+                or "[[" in remainder or "]]" in remainder
+                or RAW_EVIDENCE_TOKEN.search(remainder)
                 or DRAFT_MARKER.findall(text) != task["refs"]):
             raise ValueError("A correction must preserve the requested line and its citations.")
         name, index = target.split("/", 1)
