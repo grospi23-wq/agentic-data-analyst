@@ -282,7 +282,11 @@ def _validation_summary(exc: ValidationError) -> str:
         if err.get("type") == "extra_forbidden" and loc_parts:
             loc_parts = loc_parts[:-1]
         loc = ".".join(str(p) for p in loc_parts)
-        msg = str(err.get("msg", "Invalid measurement contract.")).removeprefix("Value error, ")
+        if err.get("type") == "union_tag_invalid":
+            expected = err.get("ctx", {}).get("expected_tags")
+            msg = f"Input should be one of: {expected}." if expected else "Invalid operand kind."
+        else:
+            msg = str(err.get("msg", "Invalid measurement contract.")).removeprefix("Value error, ")
         parts.append(f"{loc}: {msg}" if loc else msg)
     return "; ".join(parts) or "Invalid measurement contract."
 
@@ -451,7 +455,8 @@ async def measure_table(ctx: RunContext[AnalystDeps], table: str, missing_column
                         measurement: MeasurementOptions | JsonValue = None, required: bool = True) -> str:
     """Measure trusted rows. Supply measurement for typed scalar statistics, correlations, ranked groups and comparisons.
     Set population='joined_rows' for joined tables and 'analytical_rows' for source tables.
-    Supply string operand values matching each column type; include grouping.missing ('include' or 'exclude') when grouping
+    Supply string operand values matching each column type (use ISO YYYY-MM-DD for date columns and ISO timestamps
+    matching column timezone awareness for datetime columns); include grouping.missing ('include' or 'exclude') when grouping
     and denominator_policy ('known' or 'all_eligible') for event_rate.
     For ratio_of_sums specify numerator_column, denominator_column, missing_policy (complete_pairs or all_eligible)
     and ratio_scale (ratio or percent). Use rank for grouping. Both sums use identical complete pairs.

@@ -26,7 +26,9 @@ Requirement: Return an AnalystDraft. The application constructs claims from your
    sources for source-level totals. Never infer physical units, entities or currency from names.
    Filters are a list of AND predicates with column, op and operands. Supported operators
    are eq, ne, lt, le, gt, ge, in, is_missing and not_missing. Each operand has kind
-   (text, boolean, integer, decimal or float) and a string value; preserve leading zeros.
+   (text, boolean, integer, decimal, float, date or datetime) and a string value; preserve leading zeros.
+   Use ISO YYYY-MM-DD for date columns and ISO YYYY-MM-DDTHH:MM:SS[.fff...][Z|±HH:MM] for datetime columns,
+   matching column timezone awareness; ordered predicates accept numeric, date or datetime operands.
    Event methods take a separate event predicate. For event_rate specify denominator_policy
    known or all_eligible. Unknown event outcomes cannot support an all_eligible rate.
    For a documented ratio of additive amounts on one grain, use a single measurement:

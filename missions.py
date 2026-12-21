@@ -271,7 +271,7 @@ def _schema_context(
                 src_table, src_col = origins[label][0]
                 if src_table in sheets:
                     meta = next((c for c in sheets[src_table].columns if c.name == src_col), None)
-            if meta is not None and meta.value_family != "numeric":
+            if meta is not None and meta.value_family not in {"numeric", "temporal"}:
                 kind = meta.value_family
             else:
                 kind = column_operand_kind(series)

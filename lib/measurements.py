@@ -1,7 +1,7 @@
 """Bounded scalar measurement specifications and deterministic, read-only evaluation."""
 
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 from decimal import Context, Decimal, ROUND_HALF_EVEN, localcontext
 from fractions import Fraction
 import json
@@ -85,10 +85,46 @@ class Operand(Frozen):
         return {"text": str, "integer": int, "decimal": Decimal, "float": float}[self.kind](self.value)
 
 
+class CalendarKey(Frozen):
+    kind: Literal["date", "datetime"]
+    value: str = Field(max_length=64)
+
+    @field_validator("value")
+    @classmethod
+    def canonical(cls, value, info):
+        if info.data.get("kind") == "date":
+            if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+                raise ValueError("Use an ISO calendar date (YYYY-MM-DD).")
+            try:
+                return date.fromisoformat(value).isoformat()
+            except ValueError:
+                raise ValueError("Use an ISO calendar date (YYYY-MM-DD).") from None
+        if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
+                            r"(?:\.[0-9]{1,9})?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])?", value):
+            raise ValueError("Use an ISO calendar timestamp.")
+        try:
+            instant = pd.Timestamp(value)
+        except ValueError:
+            raise ValueError("Use a valid ISO calendar timestamp.") from None
+        if not 1 <= instant.year <= 9999:
+            raise ValueError("Use a valid ISO calendar timestamp.")
+        if instant.tz is not None:
+            instant = instant.tz_convert("UTC")
+            if not 1 <= instant.year <= 9999:
+                raise ValueError("Use a valid ISO calendar timestamp.")
+        return instant.isoformat()
+
+    def native(self):
+        return date.fromisoformat(self.value) if self.kind == "date" else pd.Timestamp(self.value)
+
+
+PredicateOperand = Annotated[Operand | CalendarKey, Field(discriminator="kind")]
+
+
 class Predicate(Frozen):
     column: str
     op: Literal["eq", "ne", "lt", "le", "gt", "ge", "in", "is_missing", "not_missing"]
-    operands: tuple[Operand, ...] = Field(default=(), max_length=16)
+    operands: tuple[PredicateOperand, ...] = Field(default=(), max_length=16)
 
     @field_validator("operands")
     @classmethod
@@ -105,8 +141,10 @@ class Predicate(Frozen):
                 raise ValueError("Missingness checks take no operands.")
         elif not n or (self.op != "in" and n != 1) or len({x.kind for x in self.operands}) != 1:
             raise ValueError("Use one typed operand, or a nonempty homogeneous membership set.")
-        elif self.op in ORDERED and self.operands[0].kind not in {"integer", "decimal", "float"}:
-            raise ValueError("Ordered predicates require numeric operands.")
+        elif self.op in ORDERED and self.operands[0].kind not in {"integer", "decimal", "float", "date", "datetime"}:
+            raise ValueError("Ordered predicates require numeric or calendar operands.")
+        elif self.operands[0].kind == "datetime" and len({x.native().tz is None for x in self.operands}) != 1:
+            raise ValueError("Datetime predicate operands must share a consistent timezone awareness.")
         return self
 
     def describe(self):
@@ -114,33 +152,6 @@ class Predicate(Frozen):
             return f"{self.column} {self.op}"
         values = ", ".join(json.dumps(x.value, ensure_ascii=False) for x in self.operands)
         return f"{self.column} {self.op} {self.operands[0].kind}({values})"
-
-
-class CalendarKey(Frozen):
-    kind: Literal["date", "datetime"]
-    value: str = Field(max_length=64)
-
-    @field_validator("value")
-    @classmethod
-    def canonical(cls, value, info):
-        if info.data.get("kind") == "date":
-            try:
-                return date.fromisoformat(value).isoformat()
-            except ValueError:
-                raise ValueError("Use an ISO calendar date (YYYY-MM-DD).") from None
-        if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
-                            r"(?:\.[0-9]{1,9})?(?:Z|[+-][0-9]{2}:[0-9]{2})?", value):
-            raise ValueError("Use an ISO calendar timestamp.")
-        try:
-            instant = pd.Timestamp(value)
-        except ValueError:
-            raise ValueError("Use a valid ISO calendar timestamp.") from None
-        if instant.tz is not None:
-            instant = instant.tz_convert("UTC")
-        return instant.isoformat()
-
-    def native(self):
-        return date.fromisoformat(self.value) if self.kind == "date" else pd.Timestamp(self.value)
 
 
 GroupKey = Annotated[tuple[Operand | CalendarKey | None, ...], Field(min_length=1, max_length=3)]
@@ -370,11 +381,47 @@ def native(value):
         return "float", number
     if isinstance(value, str):
         return "text", value
+    if isinstance(value, (datetime, np.datetime64)):
+        try:
+            stamp = pd.Timestamp(value)
+        except (TypeError, ValueError):
+            raise MeasurementError("Unsupported observation type.") from None
+        if pd.isna(stamp):
+            return None, None
+        if stamp.tz is not None:
+            stamp = stamp.tz_convert("UTC")
+        return "datetime", stamp
+    if isinstance(value, date):
+        return "date", value
     raise MeasurementError("Unsupported observation type.")
 
 
 def _compatible(left, right):
     return left == right or (left in INTEGER_FLOAT and right in INTEGER_FLOAT)
+
+
+def _temporal_kind(present: pd.Series) -> str:
+    kinds: set[str] = set()
+    for raw in present:
+        if isinstance(raw, (datetime, np.datetime64)):
+            try:
+                stamp = pd.Timestamp(raw)
+            except (TypeError, ValueError):
+                return "temporal"
+            if pd.isna(stamp):
+                continue
+            kinds.add("datetime (tz-aware)" if stamp.tz is not None else "datetime")
+        elif isinstance(raw, date):
+            kinds.add("date")
+        else:
+            return "temporal"
+        if len(kinds) > 1:
+            return "mixed-temporal"
+    return next(iter(kinds), "empty")
+
+
+def _tz_label(aware: bool) -> str:
+    return "timezone-aware" if aware else "timezone-naive"
 
 
 def column_operand_kind(series: pd.Series) -> str:
@@ -389,11 +436,15 @@ def column_operand_kind(series: pd.Series) -> str:
     if isinstance(dtype, pd.StringDtype):
         return "text"
     if pd.api.types.is_datetime64_any_dtype(dtype):
+        return "datetime (tz-aware)" if getattr(dtype, "tz", None) is not None else "datetime"
+    if pd.api.types.is_timedelta64_dtype(dtype) or isinstance(dtype, pd.PeriodDtype):
         return "temporal"
     present = series.dropna()
     if present.empty:
         return "empty"
     inferred = pd.api.types.infer_dtype(present, skipna=True)
+    if inferred in {"datetime", "datetime64", "date"}:
+        return _temporal_kind(present)
     return {
         "integer": "integer",
         "floating": "float",
@@ -401,9 +452,6 @@ def column_operand_kind(series: pd.Series) -> str:
         "decimal": "decimal",
         "boolean": "boolean",
         "string": "text",
-        "datetime": "temporal",
-        "datetime64": "temporal",
-        "date": "temporal",
         "time": "temporal",
         "timedelta": "temporal",
         "timedelta64": "temporal",
@@ -421,8 +469,10 @@ def outcomes(frame, predicate):
     values = {v.native() for v in predicate.operands}
     operand = next(iter(values))
     kind = predicate.operands[0].kind
+    operand_tz_aware = kind == "datetime" and operand.tz is not None
     dtype = series.dtype
     declared = None
+    declared_tz_aware = False
     if pd.api.types.is_bool_dtype(dtype):
         declared = "boolean"
     elif pd.api.types.is_integer_dtype(dtype):
@@ -431,9 +481,21 @@ def outcomes(frame, predicate):
         declared = "float"
     elif isinstance(dtype, pd.StringDtype):
         declared = "text"
+    elif pd.api.types.is_datetime64_any_dtype(dtype):
+        declared = "datetime"
+        declared_tz_aware = getattr(dtype, "tz", None) is not None
+    elif pd.api.types.is_timedelta64_dtype(dtype) or isinstance(dtype, pd.PeriodDtype):
+        raise MeasurementError(
+            f"Predicate on column {predicate.column!r} does not support {dtype} observations."
+        )
     if declared is not None and not _compatible(declared, kind):
         raise MeasurementError(
             f"Predicate on column {predicate.column!r} requires {declared} operands (got {kind})."
+        )
+    if declared == "datetime" and declared_tz_aware != operand_tz_aware:
+        raise MeasurementError(
+            f"Predicate on column {predicate.column!r} requires {_tz_label(declared_tz_aware)} "
+            f"datetime operands (got {_tz_label(operand_tz_aware)})."
         )
     answers = []
     for raw in series:
@@ -443,6 +505,11 @@ def outcomes(frame, predicate):
         elif not _compatible(observed, kind):
             raise MeasurementError(
                 f"Predicate on column {predicate.column!r} requires {observed} operands (got {kind})."
+            )
+        elif observed == "datetime" and (value.tz is not None) != operand_tz_aware:
+            raise MeasurementError(
+                f"Predicate on column {predicate.column!r} requires {_tz_label(value.tz is not None)} "
+                f"datetime operands (got {_tz_label(operand_tz_aware)})."
             )
         elif predicate.op in ORDERED:
             answer = ORDERED[predicate.op](value, operand)
