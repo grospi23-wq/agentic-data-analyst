@@ -124,11 +124,17 @@ class CalendarKey(Frozen):
     @classmethod
     def canonical(cls, value, info):
         if info.data.get("kind") == "date":
-            return date.fromisoformat(value).isoformat()
+            try:
+                return date.fromisoformat(value).isoformat()
+            except ValueError:
+                raise ValueError("Use an ISO calendar date (YYYY-MM-DD).") from None
         if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
                             r"(?:\.[0-9]{1,9})?(?:Z|[+-][0-9]{2}:[0-9]{2})?", value):
             raise ValueError("Use an ISO calendar timestamp.")
-        instant = pd.Timestamp(value)
+        try:
+            instant = pd.Timestamp(value)
+        except ValueError:
+            raise ValueError("Use a valid ISO calendar timestamp.") from None
         if instant.tz is not None:
             instant = instant.tz_convert("UTC")
         return instant.isoformat()
@@ -371,6 +377,40 @@ def _compatible(left, right):
     return left == right or (left in INTEGER_FLOAT and right in INTEGER_FLOAT)
 
 
+def column_operand_kind(series: pd.Series) -> str:
+    """Return a concise structural operand/value kind for schema context without source values."""
+    dtype = series.dtype
+    if pd.api.types.is_bool_dtype(dtype):
+        return "boolean"
+    if pd.api.types.is_integer_dtype(dtype):
+        return "integer"
+    if pd.api.types.is_float_dtype(dtype):
+        return "float"
+    if isinstance(dtype, pd.StringDtype):
+        return "text"
+    if pd.api.types.is_datetime64_any_dtype(dtype):
+        return "temporal"
+    present = series.dropna()
+    if present.empty:
+        return "empty"
+    inferred = pd.api.types.infer_dtype(present, skipna=True)
+    return {
+        "integer": "integer",
+        "floating": "float",
+        "mixed-integer-float": "integer/float",
+        "decimal": "decimal",
+        "boolean": "boolean",
+        "string": "text",
+        "datetime": "temporal",
+        "datetime64": "temporal",
+        "date": "temporal",
+        "time": "temporal",
+        "timedelta": "temporal",
+        "timedelta64": "temporal",
+        "period": "temporal",
+    }.get(inferred, "mixed" if inferred.startswith("mixed") else "other")
+
+
 def outcomes(frame, predicate):
     series = frame[predicate.column]
     if predicate.op in {"is_missing", "not_missing"}:
@@ -392,14 +432,18 @@ def outcomes(frame, predicate):
     elif isinstance(dtype, pd.StringDtype):
         declared = "text"
     if declared is not None and not _compatible(declared, kind):
-        raise MeasurementError("Predicate operands must match the declared column type.")
+        raise MeasurementError(
+            f"Predicate on column {predicate.column!r} requires {declared} operands (got {kind})."
+        )
     answers = []
     for raw in series:
         observed, value = native(raw)
         if observed is None:
             answer = None
         elif not _compatible(observed, kind):
-            raise MeasurementError("Predicate operands must match the observed column type.")
+            raise MeasurementError(
+                f"Predicate on column {predicate.column!r} requires {observed} operands (got {kind})."
+            )
         elif predicate.op in ORDERED:
             answer = ORDERED[predicate.op](value, operand)
         elif predicate.op == "ne":
@@ -442,14 +486,19 @@ def _check_ratio_grain(spec: MeasurementSpec, audit: JoinAudit, rows: int) -> No
     for operand in (spec.numerator_column, spec.denominator_column):
         origins = [root for root in audit.lineage for col in root.columns if col.output_column == operand]
         if len(origins) != 1:
-            raise MeasurementError("Each ratio operand requires a single audited source column.")
+            raise MeasurementError(f"Ratio operand {operand!r} requires a single audited source column.")
         if origins[0].repeated_rows or origins[0].max_copies > 1:
-            raise MeasurementError("Repeated ratio operands require a calculation on the original table.")
+            raise MeasurementError(
+                f"Repeated ratio operand {operand!r} requires a calculation on the original table {origins[0].source!r}."
+            )
 
 
 def calculate(spec: MeasurementSpec, frame: pd.DataFrame, audit: JoinAudit | None = None) -> MeasurementResult | GroupedResult:
-    if spec.population != ("joined_rows" if audit else "analytical_rows"):
-        raise MeasurementError("Measurement grain differs from the named table.")
+    expected_population = "joined_rows" if audit else "analytical_rows"
+    if spec.population != expected_population:
+        raise MeasurementError(
+            f"Measurement grain differs from table {spec.table!r}; expected population={expected_population}."
+        )
     columns = {p.column for p in spec.filters}
     if spec.event is not None:
         columns.add(spec.event.column)
@@ -457,13 +506,22 @@ def calculate(spec: MeasurementSpec, frame: pd.DataFrame, audit: JoinAudit | Non
     columns.update(c for c in inputs if c is not None)
     if spec.grouping:
         columns.update(spec.grouping.columns)
-    if any(c not in frame or not isinstance(frame.columns.get_loc(c), Integral) for c in columns):
-        raise MeasurementError("A measurement column is absent or ambiguous.")
+    bad_columns = [c for c in sorted(columns) if c not in frame or not isinstance(frame.columns.get_loc(c), Integral)]
+    if bad_columns:
+        raise MeasurementError(
+            f"Measurement column is absent or ambiguous in {spec.table!r}: {', '.join(repr(c) for c in bad_columns)}."
+        )
     if audit and spec.method == "ratio_of_sums":
         _check_ratio_grain(spec, audit, len(frame))
     if audit and spec.method in STATS | {"sum", "mean", "median"}:
-        if any(root.repeated_rows and any(c.output_column in (spec.column, spec.second_column) for c in root.columns) for root in audit.lineage):
-            raise MeasurementError("Repeated source measures require a calculation on the original table.")
+        for root in audit.lineage:
+            if root.repeated_rows:
+                repeated = [c.output_column for c in root.columns if c.output_column in (spec.column, spec.second_column)]
+                if repeated:
+                    raise MeasurementError(
+                        f"Repeated source measure {', '.join(repr(c) for c in repeated)} "
+                        f"requires a calculation on the original table {root.source!r}."
+                    )
 
     selected = frame
     selection = None
@@ -480,7 +538,7 @@ def calculate(spec: MeasurementSpec, frame: pd.DataFrame, audit: JoinAudit | Non
         outcomes(frame, spec.event)  # Validate predicate types even outside the selected cohort.
     numeric = {}
     if spec.method in NUMERIC | STATS | {"ratio_of_sums"}:
-        numeric = {c: _numeric_column(frame[c], selection) for c in dict.fromkeys(inputs) if c is not None}
+        numeric = {c: _numeric_column(frame[c], selection, column=c) for c in dict.fromkeys(inputs) if c is not None}
     if spec.grouping:
         from lib.grouped_measurements import grouped_result
         return grouped_result(spec, selected, len(frame), filter_unknown, numeric)
@@ -496,7 +554,7 @@ class _NumericColumn:
         return _NumericColumn([self.values[i] for i in positions], self.floating)
 
 
-def _scan_numeric(series, selection=None, values=None):
+def _scan_numeric(series, selection=None, values=None, *, column: str | None = None):
     """Validate the entire input. Only calculations collect selected rational values."""
     kinds = set()
     large_integer = False
@@ -504,7 +562,10 @@ def _scan_numeric(series, selection=None, values=None):
         observed, value = native(raw)
         if observed is not None:
             if observed not in INTEGER_FLOAT and observed != "decimal":
-                raise MeasurementError("Numeric statistics require integer, float or Decimal observations.")
+                target = f"Column {column!r}" if column is not None else "Numeric statistics"
+                raise MeasurementError(
+                    f"{target} requires integer, float or Decimal observations (observed {observed})."
+                )
             kinds.add(observed)
             if "decimal" in kinds and len(kinds) > 1:
                 raise MeasurementError("Decimal cannot mix with other numeric types within or across groups.")
@@ -526,9 +587,9 @@ def supports_numeric_measurement(series) -> bool:
         return False
 
 
-def _numeric_column(series, selection) -> _NumericColumn:
+def _numeric_column(series, selection, *, column: str | None = None) -> _NumericColumn:
     values = []
-    kinds = _scan_numeric(series, selection, values)
+    kinds = _scan_numeric(series, selection, values, column=column)
     return _NumericColumn(values, "float" in kinds)
 
 

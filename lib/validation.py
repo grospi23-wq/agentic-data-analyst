@@ -418,7 +418,15 @@ def check_claims(report: AnalystOutput, ledger: EvidenceLedger, frames: dict[str
     if report.numeric_limitations != ledger.mandatory_numeric_limitations():
         issues.append("Mandatory numeric limitations differ from the profile or required measurements.")
 
-    if any(request.original.required and request.corrected_by is None for request in ledger.invalid_requests.values()):
+    if any(
+        request.original.required
+        and (
+            request.corrected_by is None
+            or request.corrected_spec is None
+            or request.corrected_spec not in request.original.repair_options
+        )
+        for request in ledger.invalid_requests.values()
+    ):
         issues.append("A required measurement request is invalid and has no matching correction.")
 
     for i, claim in enumerate(report.claims, 1):

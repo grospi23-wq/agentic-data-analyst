@@ -71,6 +71,7 @@ class AnalystDeps:
     evidence: EvidenceLedger = field(default_factory=EvidenceLedger)
     measurement_sources: Mapping[str, MeasurementSource] = field(default_factory=dict)
     evidence_writer: Callable[[Evidence], str] | None = None
+    discovery: Any = None
 
     def record(self, evidence: Evidence) -> str:
         return (self.evidence_writer or self.evidence.add)(evidence)
@@ -235,7 +236,7 @@ async def execute_python_analysis(ctx: RunContext[AnalystDeps], code: str, struc
     """Explore the current attempt. For a bounded aggregate table or summary, set structured=true
     and end with the desired expression. Exploratory outputs cannot support published claims.
     """
-    payload = {}
+    payload: dict[str, Any] = {}
     try:
         if structured:
             if not isinstance(ctx.deps.executor, LocalExecBackend):
@@ -244,7 +245,13 @@ async def execute_python_analysis(ctx: RunContext[AnalystDeps], code: str, struc
                 ctx.deps.namespace.update({"dfs": ctx.deps.dfs, "pd": pd, "np": np})
             summary = await ctx.deps.executor.explore(code, ctx.deps.namespace)
             payload["exploration"] = summary
-            record = Evidence("python", "unusable" if summary["value"] in (None, {"unsupported": True}) else "computed")
+            unusable = summary["value"] in (None, {"unsupported": True})
+            record = Evidence("python", "unusable" if unusable else "computed")
+            if unusable:
+                payload["reason"] = summary.get(
+                    "reason",
+                    "Structured result was empty or unsupported; end with a bounded DataFrame, list, dict or scalar.",
+                )
         else:
             output = await _run_analysis_code(ctx.deps, code)
             text = output.strip()
@@ -256,53 +263,177 @@ async def execute_python_analysis(ctx: RunContext[AnalystDeps], code: str, struc
                 record = Evidence("python", "computed", scalar=scalar if compatible else None)
             else:
                 record = Evidence("python", "unusable")
-    except Exception:
+                payload["reason"] = (
+                    "Output was not a single finite numeric scalar. Use structured=true ending with a bounded expression."
+                )
+    except Exception as exc:
         record = Evidence("python", "failed")
+        payload["reason"] = f"Exploratory execution failed ({type(exc).__name__})."
     key = ctx.deps.record(record)
     logfire.info("execute_python_analysis", status=record.status)
     return json.dumps({"evidence_id": key, "status": record.status, "exploratory_scalar": record.scalar, **payload})
 
 
-def _request_completions(raw, table, missing_column):
-    """Enumerate omitted policies and lossless singleton wrappers with fixed analytical operands."""
+def _validation_summary(exc: ValidationError) -> str:
+    """Extract concise, value-free schema error diagnostics."""
+    parts: list[str] = []
+    for err in exc.errors()[:3]:
+        loc_parts = err.get("loc", ())
+        if err.get("type") == "extra_forbidden" and loc_parts:
+            loc_parts = loc_parts[:-1]
+        loc = ".".join(str(p) for p in loc_parts)
+        msg = str(err.get("msg", "Invalid measurement contract.")).removeprefix("Value error, ")
+        parts.append(f"{loc}: {msg}" if loc else msg)
+    return "; ".join(parts) or "Invalid measurement contract."
+
+
+def _normalize_operand(item: Any) -> Any:
+    """Losslessly normalize native JSON scalar values when Operand.kind is already explicitly declared."""
+    if not isinstance(item, dict) or "kind" not in item or "value" not in item:
+        return item
+    kind, value = item["kind"], item["value"]
+    if not isinstance(kind, str):
+        return item
+    if kind in {"integer", "decimal"} and isinstance(value, int) and not isinstance(value, bool):
+        return {**item, "value": str(value)}
+    if kind == "boolean":
+        if isinstance(value, bool):
+            return {**item, "value": "true" if value else "false"}
+        if isinstance(value, str) and value in {"True", "False", "TRUE", "FALSE"}:
+            return {**item, "value": value.lower()}
+    if kind == "float" and not isinstance(value, bool):
+        if isinstance(value, int):
+            try:
+                number = float(value)
+            except OverflowError:
+                return item
+            if math.isfinite(number) and int(number) == value:
+                return {**item, "value": repr(number) if number else "0.0"}
+        elif isinstance(value, float) and math.isfinite(value):
+            return {**item, "value": repr(value) if value else "0.0"}
+    return item
+
+
+def _normalize_predicate(item: Any) -> Any:
+    if not isinstance(item, dict):
+        return item
+    operands = item.get("operands")
+    if isinstance(operands, dict):
+        return {**item, "operands": [_normalize_operand(operands)]}
+    if isinstance(operands, list):
+        normalized = [_normalize_operand(op) for op in operands]
+        if normalized != operands:
+            return {**item, "operands": normalized}
+    return item
+
+
+def _normalize_comparison(item: Any) -> Any:
+    if not isinstance(item, dict):
+        return item
+    updated = dict(item)
+    for side in ("baseline", "target"):
+        key = updated.get(side)
+        if isinstance(key, dict):
+            updated[side] = [_normalize_operand(key)]
+        elif isinstance(key, list):
+            updated[side] = [_normalize_operand(part) for part in key]
+    return updated
+
+
+def _request_completions(raw, table, missing_column, *, expected_population: str | None = None):
+    """Enumerate omitted policies and lossless structural wrappers with fixed analytical operands."""
     if missing_column is not None or not isinstance(raw, dict) or raw.get("table", table) != table:
         return ()
+    if expected_population is not None and raw.get("population") is not None and raw.get("population") != expected_population:
+        return ()
     contract = dict(raw, table=table)
-    if isinstance(raw.get("filters"), dict):
-        contract["filters"] = [raw["filters"]]
+    if expected_population is not None and raw.get("population") is None:
+        contract["population"] = expected_population
+    filters = raw.get("filters")
+    if isinstance(filters, dict):
+        contract["filters"] = [_normalize_predicate(filters)]
+    elif isinstance(filters, list):
+        normalized_filters = [_normalize_predicate(p) for p in filters]
+        if normalized_filters != filters:
+            contract["filters"] = normalized_filters
+    event = raw.get("event")
+    if isinstance(event, dict):
+        normalized_event = _normalize_predicate(event)
+        if normalized_event != event:
+            contract["event"] = normalized_event
     grouping = raw.get("grouping")
-    if isinstance(grouping, dict) and isinstance(grouping.get("columns"), str):
-        grouping = dict(grouping, columns=[grouping["columns"]])
-        contract["grouping"] = grouping
+    if isinstance(grouping, dict):
+        updated_grouping = dict(grouping)
+        if isinstance(updated_grouping.get("columns"), str):
+            updated_grouping["columns"] = [updated_grouping["columns"]]
+        if isinstance(updated_grouping.get("comparison"), dict):
+            updated_grouping["comparison"] = _normalize_comparison(updated_grouping["comparison"])
+        if updated_grouping != grouping:
+            grouping = updated_grouping
+            contract["grouping"] = grouping
     candidates = [contract]
-    if raw.get("method") == "event_rate" and raw.get("denominator_policy") is None:
+    if contract.get("method") == "event_rate" and contract.get("denominator_policy") is None:
         candidates = [dict(c, denominator_policy=p) for c in candidates for p in ("known", "all_eligible")]
-    if raw.get("method") == "ratio_of_sums" and raw.get("missing_policy") is None:
+    if contract.get("method") == "ratio_of_sums" and contract.get("missing_policy") is None:
         candidates = [dict(c, missing_policy=p) for c in candidates for p in ("complete_pairs", "all_eligible")]
+    if contract.get("method") == "ratio_of_sums" and contract.get("ratio_scale") is None:
+        candidates = [dict(c, ratio_scale=s) for c in candidates for s in ("ratio", "percent")]
     if isinstance(grouping, dict) and grouping.get("missing") is None:
         candidates = [dict(c, grouping=dict(grouping, missing=p)) for c in candidates for p in ("include", "exclude")]
     if len(candidates) == 1 and contract == dict(raw, table=table):
         return ()
-    try:
-        return tuple(MeasurementSpec.model_validate(c) for c in candidates)
-    except ValidationError:
-        return ()
+    valid: list[MeasurementSpec] = []
+    seen: set[MeasurementSpec] = set()
+    for candidate in candidates:
+        try:
+            spec = MeasurementSpec.model_validate(candidate)
+        except ValidationError:
+            continue
+        if expected_population is not None and spec.population != expected_population:
+            continue
+        if spec not in seen:
+            seen.add(spec)
+            valid.append(spec)
+    return tuple(valid)
 
 
 def _measure_scalar(deps, table, missing_column, measurement, required):
-    raw = measurement.model_dump(mode="json") if isinstance(measurement, MeasurementOptions) else measurement
+    raw = (
+        measurement.model_dump(mode="json", exclude_unset=True)
+        if isinstance(measurement, MeasurementOptions)
+        else measurement
+    )
+    source = deps.measurement_sources.get(table)
+    expected_population = ("joined_rows" if source.audit else "analytical_rows") if source is not None else None
     try:
         if missing_column is not None or not isinstance(raw, dict) or raw.get("table", table) != table:
             raise MeasurementError("Conflicting table or column arguments.")
+        if source is not None and source.audit is not None and raw.get("population") is None:
+            raise MeasurementError(f"Joined table {table!r} requires population='joined_rows'.")
         spec = MeasurementSpec.model_validate({**raw, "table": table})
-    except (ValidationError, MeasurementError):
+    except (ValidationError, MeasurementError) as exc:
         token = hashlib.sha256(json.dumps([table, missing_column, raw], sort_keys=True).encode()).hexdigest()
-        options = _request_completions(raw, table, missing_column)
-        reason = ("Repeat the same analytical request using one of the allowed corrections."
-                  if options else "Invalid measurement contract. Check method, columns, typed predicates and denominator policy.")
+        options = (
+            _request_completions(raw, table, missing_column, expected_population=expected_population)
+            if source is not None
+            else ()
+        )
+        detail = _validation_summary(exc) if isinstance(exc, ValidationError) else str(exc)
+        if options:
+            reason = f"{detail} Repeat the same analytical request using one of the allowed corrections."
+        elif source is None:
+            reason = f"Table {table!r} is unavailable in reconciled measurement frames. {detail}"
+        elif (
+            isinstance(raw, dict)
+            and raw.get("population") is not None
+            and expected_population is not None
+            and raw.get("population") != expected_population
+        ):
+            reason = f"Measurement grain differs from table {table!r}; expected population={expected_population}. {detail}"
+        else:
+            reason = f"Invalid measurement contract: {detail}"
         return Evidence("measurement", "invalid", table, required=required, invalid_key="invalid/" + token,
                         repair_options=options, reason=reason)
-    source = deps.measurement_sources.get(table)
     try:
         if (source is None or len(source.frame) != source.expected_rows
                 or frame_digest(source.frame) != source.fingerprint):
@@ -319,6 +450,9 @@ def _measure_scalar(deps, table, missing_column, measurement, required):
 async def measure_table(ctx: RunContext[AnalystDeps], table: str, missing_column: str | None = None,
                         measurement: MeasurementOptions | JsonValue = None, required: bool = True) -> str:
     """Measure trusted rows. Supply measurement for typed scalar statistics, correlations, ranked groups and comparisons.
+    Set population='joined_rows' for joined tables and 'analytical_rows' for source tables.
+    Supply string operand values matching each column type; include grouping.missing ('include' or 'exclude') when grouping
+    and denominator_policy ('known' or 'all_eligible') for event_rate.
     For ratio_of_sums specify numerator_column, denominator_column, missing_policy (complete_pairs or all_eligible)
     and ratio_scale (ratio or percent). Use rank for grouping. Both sums use identical complete pairs.
     Without it, return the legacy row or missing count. Repeat all required checks on every retry.
@@ -355,6 +489,9 @@ async def measure_table(ctx: RunContext[AnalystDeps], table: str, missing_column
             numerator, denominator = counts
             record = replace(record, missing_column=missing_column, numerator=numerator, denominator=denominator)
     key = ctx.deps.record(record)
-    return json.dumps({"evidence_id": key, "report_refs": report_refs(key, record),
-                       "status": record.status, "numerator": record.numerator,
-                       "denominator": record.denominator, "population": population})
+    payload = {"evidence_id": key, "report_refs": report_refs(key, record),
+               "status": record.status, "numerator": record.numerator,
+               "denominator": record.denominator, "population": population}
+    if record.status != "computed" and record.reason:
+        payload["reason"] = record.reason
+    return json.dumps(payload)

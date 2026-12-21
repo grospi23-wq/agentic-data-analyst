@@ -51,6 +51,7 @@ from lib.path_utils import resolve_file_path, resolve_sql_connection
 from lib.data_discovery_lib import load_file_discovery, load_sql_discovery, GlobalDiscoveryMap
 from lib.csv_ingestion import CsvMissingValues, CsvSchema
 from lib.joins import JoinAudit, JoinBatch, JoinError, run_join_plan
+from lib.measurements import column_operand_kind
 from lib.population import PopulationError, PopulationOverrides
 from lib.profile_payload import model_profile
 from lib.presentation import default_layout, resolve_layout, reviewed_sections
@@ -225,6 +226,52 @@ async def _shared_phase4_profiling(
         return profile_results 
 
 
+def _schema_context(
+    dfs: Dict[str, pd.DataFrame],
+    join_audits: Dict[str, JoinAudit],
+    discovery: GlobalDiscoveryMap | None = None,
+) -> str:
+    """Summarize verified tables, population grain, column operand kinds, and repeated join sources."""
+    sheets = discovery.sheets if discovery is not None else {}
+    lines: list[str] = []
+    for name, df in dfs.items():
+        audit = join_audits.get(name)
+        population = "joined_rows" if audit is not None else "analytical_rows"
+        meta_by_col = {col.name: col for col in sheets[name].columns} if name in sheets else {}
+        repeated_from: dict[str, str] = {}
+        origins: dict[str, list[tuple[str, str]]] = {}
+        if audit is not None:
+            for root in audit.lineage:
+                for col in root.columns:
+                    origins.setdefault(col.output_column, []).append((root.source, col.source_column))
+                    if root.repeated_rows or root.max_copies > 1:
+                        repeated_from[col.output_column] = root.source
+        columns: list[str] = []
+        for col_name in df.columns:
+            label = str(col_name)
+            series = df[col_name]
+            if not isinstance(series, pd.Series):
+                columns.append(f"{label} (ambiguous)")
+                continue
+            meta = meta_by_col.get(label)
+            if meta is None and len(origins.get(label, ())) == 1:
+                src_table, src_col = origins[label][0]
+                if src_table in sheets:
+                    meta = next((c for c in sheets[src_table].columns if c.name == src_col), None)
+            if meta is not None and meta.value_family != "numeric":
+                kind = meta.value_family
+            else:
+                kind = column_operand_kind(series)
+            tags = [kind]
+            if meta is not None and meta.value_family == "numeric" and not meta.numeric_measurement:
+                tags.append("non-numeric")
+            if label in repeated_from:
+                tags.append(f"repeated from {repeated_from[label]!r}")
+            columns.append(f"{label} ({', '.join(tags)})")
+        lines.append(f"{name!r} [population={population}]: {', '.join(columns)}")
+    return "\n".join(lines)
+
+
 async def _shared_phase5_synthesis(
     deps: AnalystDeps,
     combined_reports: Dict[str, ProfilerReport],
@@ -234,7 +281,7 @@ async def _shared_phase5_synthesis(
 ) -> Attempt:
     """Keep the report, evidence and decision together throughout each attempt."""
     template = _load_specialist_prompt(strategy.specialist_type)
-    schema_context = "\n".join(f"{name!r}: {list(df.columns)}" for name, df in deps.dfs.items())
+    schema_context = _schema_context(deps.dfs, deps.evidence.join_audits, deps.discovery)
     profiles = {k: model_profile(v) for k, v in combined_reports.items()}
     initial = pb.build_analyst_mission_prompt(
         template, strategy.business_hypothesis, strategy.primary_questions,
@@ -571,6 +618,7 @@ async def _mission(route: MissionRoute, source: str, target_sheet: str | None, b
                 title, filename = f"{sheet} Analysis", f"output_{path.stem}_{sheet}.pptx"
         expected = {name: meta.row_count for name, meta in discovery.sheets.items()}
         deps = _execution_context(dfs, backend)
+        deps.discovery = discovery
         for name, meta in discovery.sheets.items():
             if meta.population is None or meta.population.included_count != meta.row_count or meta._frame_digest is None:
                 raise DataAvailabilityError("Source population provenance is missing or inconsistent.")

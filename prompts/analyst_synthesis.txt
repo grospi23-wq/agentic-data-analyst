@@ -48,8 +48,9 @@ Requirement: Return an AnalystDraft. The application constructs claims from your
    or report a partial ranking. Measure any separate finding independently. Keep unresolved
    business questions in unsupported_claims. All other undefined mandatory results block publication.
    Never change a question to hide a failed check. A computed statistic still needs interpretation.
-   If an otherwise valid event rate is missing its denominator policy, repeat the same
-   table, population, filters and event with an explicit policy that fits the question.
+   If an otherwise valid request omits a required policy (denominator_policy, missing_policy,
+   ratio_scale, grouping.missing, or population='joined_rows' on a joined table) or a lossless wrapper,
+   repeat the exact same analytical request using one of the allowed_corrections that fits the question.
    Keep a mandatory request required. The chosen policy becomes part of the reviewed contract.
    The legacy measure_table(table, missing_column) and whole-frame profiler evidence remain
    available for counts and missing percentages. Legacy percentages use two decimal places.
