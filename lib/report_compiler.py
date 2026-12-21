@@ -119,5 +119,6 @@ def unpublished_draft(draft: AnalystDraft, ledger: EvidenceLedger) -> AnalystOut
         final_report_markdown=draft.final_report_markdown, hypothesis_validation=draft.hypothesis_validation,
         material_limitations=draft.material_limitations, unsupported_claims=draft.unsupported_claims,
         validation_notes=draft.validation_notes, join_limitations=ledger.join_limitations(),
-        population_limitations=ledger.population_limitations(), numeric_limitations=ledger.numeric_limitations,
+        population_limitations=ledger.population_limitations(),
+        numeric_limitations=ledger.mandatory_numeric_limitations(),
     )

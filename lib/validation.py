@@ -231,9 +231,11 @@ def retry_review_context(previous: "Attempt", current: "Attempt") -> dict:
 
     Historical populations and join audits are omitted only when identical to the current ones.
     Historical profiler records whose payload (ignoring ID and attempt binding) exactly equals exactly one
-    current profiler record are replaced by an explicit historical-to-current ID mapping. Every other
-    record, including all measurements, is retained. Historical IDs are context only, never citable.
+    current profiler record are replaced by explicit historical-to-current ID and report_ref mappings.
+    Every other record, including all measurements, is retained. Historical IDs are context only, never citable.
     """
+    from lib.report_compiler import report_refs
+
     old, new = previous.review_payload(), current.review_payload()
     context = dict(old)
     omitted = [key for key in ("populations", "join_audits") if old[key] == new[key]]
@@ -246,18 +248,35 @@ def retry_review_context(previous: "Attempt", current: "Attempt") -> dict:
         if item["source"] == "profiler":
             index.setdefault(canon(item), []).append(key)
     mapping, kept = {}, {}
+    old_records = getattr(getattr(previous, "evidence", None), "records", None)
+    new_records = getattr(getattr(current, "evidence", None), "records", None)
     for key, item in old["evidence"].items():
         match = index.get(canon(item), []) if item["source"] == "profiler" else []
         if len(match) == 1:
             mapping[key] = match[0]
         else:
-            kept[key] = item
+            if old_records is not None and key in old_records:
+                refs = report_refs(key, old_records[key])
+                kept[key] = {**item, "historical_report_refs": refs} if refs else item
+            else:
+                kept[key] = item
+    ref_mapping: dict[str, str] = {}
+    if old_records is not None and new_records is not None:
+        for old_key, new_key in mapping.items():
+            old_rec, new_rec = old_records.get(old_key), new_records.get(new_key)
+            if old_rec is not None and new_rec is not None:
+                old_refs, new_refs = report_refs(old_key, old_rec), report_refs(new_key, new_rec)
+                if len(old_refs) == len(new_refs):
+                    ref_mapping.update(zip(old_refs, new_refs))
     del context["evidence"]
     context["historical_evidence"] = kept
     context["historical_profiler_evidence_to_current_id"] = mapping
+    if ref_mapping:
+        context["historical_profiler_report_ref_to_current_ref"] = ref_mapping
     context["omitted_identical_to_current"] = omitted
     context["historical_context_notice"] = (
-        "Historical evidence IDs and mapping keys are not valid for citation. Mapping values identify current profiler evidence. "
+        "Historical evidence IDs, historical_report_refs and mapping keys are not valid for citation. "
+        "Mapping values identify current profiler evidence IDs and citable current report_refs. "
         "Cite only report_refs from the current evidence catalog or issue new measurements.")
     return context
 
@@ -354,10 +373,8 @@ def render_claims(text: str, report: AnalystOutput) -> str:
     return REFERENCE.sub(replace, text)
 
 
-def check_claims(report: AnalystOutput, ledger: EvidenceLedger, frames: dict[str, pd.DataFrame],
-                 required_measurements: set[Metric]) -> list[str]:
-    """Recompute against the source frames, never against the analyst's mutable namespace."""
-    issues = []
+def _reconciled_frame_issues(ledger: EvidenceLedger, frames: dict[str, pd.DataFrame]) -> list[str]:
+    issues: list[str] = []
     if set(ledger.source_fingerprints) != ledger.populations.keys() | ledger.join_audits.keys():
         issues.append("A source population or join audit is missing from the reconciled frame set.")
     for name, pop in ledger.populations.items():
@@ -372,54 +389,167 @@ def check_claims(report: AnalystOutput, ledger: EvidenceLedger, frames: dict[str
                 or frame_digest(frame) != ledger.source_fingerprints.get(name)):
             issues.append("The derived table differs from its audited join output.")
             break
-    if not report.claims or report.unsupported_claims:
-        issues.append("Required claims or checks are unsupported.")
+    return issues
+
+
+def _matches_recomputation(
+    record: Evidence,
+    ledger: EvidenceLedger,
+    frames: dict[str, pd.DataFrame],
+    recomputed: dict[MeasurementSpec, MeasurementResult | GroupedResult | None],
+) -> bool:
+    spec = record.spec
+    if (spec is None or record.table != spec.table or spec.table not in frames
+            or record.fingerprint is None or record.fingerprint != ledger.source_fingerprints.get(spec.table)):
+        return False
+    if spec not in recomputed:
+        try:
+            checked = MeasurementSpec.model_validate(spec.model_dump())
+            recomputed[spec] = calculate(checked, frames[spec.table], ledger.join_audits.get(spec.table))
+        except (MeasurementError, ArithmeticError, TypeError, ValueError):
+            recomputed[spec] = None
+    result = recomputed[spec]
+    if result is None or record.result != result or record.status != ("computed" if result.defined else "undefined"):
+        return False
+    if record.numerator is not None or record.denominator is not None:
+        return (spec.grouping is None and spec.method in {"row_count", "missing_count"}
+                and count_and_population(result) == (record.numerator, record.denominator))
+    return True
+
+
+def _safe_spec_label(spec: MeasurementSpec) -> str:
+    """Identify a measurement contract structurally without exposing predicate or comparison operand values."""
+    grain = "joined rows" if spec.population == "joined_rows" else "analytical rows"
+    label = f"{spec.table} [{grain}]: {spec.method.replace('_', ' ')}"
+    if spec.column is not None:
+        label += f"({spec.column}, {spec.second_column})" if spec.second_column is not None else f"({spec.column})"
+    if spec.method == "ratio_of_sums":
+        coverage = "complete pairs" if spec.missing_policy == "complete_pairs" else "all eligible pairs required"
+        label += f" (sum({spec.numerator_column}) / sum({spec.denominator_column}), {spec.ratio_scale}, {coverage})"
+    if spec.filters:
+        label += " filtered on " + ", ".join(f"{p.column} {p.op}" for p in spec.filters)
+    if spec.event:
+        label += f" event {spec.event.column} {spec.event.op}"
+    if spec.denominator_policy:
+        label += " / known event outcomes" if spec.denominator_policy == "known" else " / all eligible rows"
+    if spec.grouping:
+        label += f" grouped by {', '.join(spec.grouping.columns)} ({spec.grouping.missing} missing keys)"
+        if spec.grouping.comparison is not None:
+            label += f" [{spec.grouping.comparison.operation}]"
+    return label
+
+
+def _metric_label(metric: Metric) -> str:
+    try:
+        return _safe_spec_label(MeasurementSpec.model_validate_json(metric))
+    except ValueError:
+        return "required measurement"
+
+
+def _obligation_issue(metric: Metric, item: Evidence | None) -> str:
+    if item is None:
+        return f"Missing required measurement ({_metric_label(metric)}): repeat it in the current attempt."
+    label = _safe_spec_label(item.spec) if item.spec is not None else _metric_label(metric)
+    detail = f": {item.reason}" if item.reason else "."
+    if item.status == "failed":
+        return f"Required measurement failed ({label}){detail}"
+    if item.status == "undefined":
+        return f"Required measurement is undefined ({label}){detail}"
+    return f"Required measurement did not complete ({label}){detail}"
+
+
+UNREPAIRABLE_INVALID_ISSUE = (
+    "A required measurement request is invalid and has no matching correction; "
+    "no automatic recovery contract is available under current rules "
+    "(this does not establish analytical infeasibility)."
+)
+
+
+def _unrepairable_invalid_request(ledger: EvidenceLedger) -> bool:
+    return any(
+        request.original.required and not request.original.repair_options
+        for request in ledger.invalid_requests.values()
+    )
+
+
+def immutable_blocker(
+    ledger: EvidenceLedger,
+    frames: dict[str, pd.DataFrame],
+    required_measurements: set[Metric],
+    missing_profile: bool = False,
+) -> str | None:
+    """Return a terminal reason when no subsequent attempt under current contracts can succeed.
+
+    Failed measurements remain excluded because a failed execution is not necessarily immutable.
+    Required invalid requests without repair options terminate due to a recovery-contract limitation,
+    without implying substantive infeasibility of the business question.
+    """
+    if missing_profile:
+        return "A requested table profile is unavailable."
+    frame_issues = _reconciled_frame_issues(ledger, frames)
+    if frame_issues:
+        return frame_issues[0]
+    measured = ledger.required_records()
+    recomputed: dict[MeasurementSpec, MeasurementResult | GroupedResult | None] = {}
+    for metric in sorted(required_measurements | ledger.requested_measurements()):
+        item = measured.get(metric)
+        if (item is not None and item.status == "undefined" and item.ratio_limitation() is None
+                and _matches_recomputation(item, ledger, frames, recomputed)):
+            return _obligation_issue(metric, item)
+    if _unrepairable_invalid_request(ledger):
+        return UNREPAIRABLE_INVALID_ISSUE
+    return None
+
+
+def check_claims(report: AnalystOutput, ledger: EvidenceLedger, frames: dict[str, pd.DataFrame],
+                 required_measurements: set[Metric], *, compiled: bool = True) -> list[str]:
+    """Recompute against the source frames, never against the analyst's mutable namespace."""
+    issues = _reconciled_frame_issues(ledger, frames)
+    if compiled and not report.claims:
+        issues.append("Report contains no verified claims.")
+    if report.unsupported_claims:
+        issues.append(
+            f"Unresolved analytical obligations remain in unsupported_claims ({len(report.unsupported_claims)} item(s))."
+        )
     if not report.final_report_markdown.strip() or not report.hypothesis_validation.strip():
         issues.append("Report narrative or hypothesis assessment is missing.")
-    narrative_refs = {int(i) for i in REFERENCE.findall(report.final_report_markdown)}
-    if narrative_refs != set(range(1, len(report.claims) + 1)):
-        issues.append(TextIssue.COVERAGE)
-    for text in (report.final_report_markdown, report.hypothesis_validation, *report.material_limitations):
-        remainder = REFERENCE.sub("", text)
-        if re.search(r"\d|\[\[|\]\]", remainder) or any(int(i) > len(report.claims) for i in REFERENCE.findall(text)):
-            issues.append(TextIssue.LITERALS)
-            break
+    if compiled:
+        narrative_refs = {int(i) for i in REFERENCE.findall(report.final_report_markdown)}
+        if narrative_refs != set(range(1, len(report.claims) + 1)):
+            issues.append(TextIssue.COVERAGE)
+        for text in (report.final_report_markdown, report.hypothesis_validation, *report.material_limitations):
+            remainder = REFERENCE.sub("", text)
+            if re.search(r"\d|\[\[|\]\]", remainder) or any(int(i) > len(report.claims) for i in REFERENCE.findall(text)):
+                issues.append(TextIssue.LITERALS)
+                break
 
     measured = ledger.required_records()
-    recomputed = {}
-
-    def matches_recomputation(record: Evidence) -> bool:
-        spec = record.spec
-        if (spec is None or record.table != spec.table or spec.table not in frames
-                or record.fingerprint is None or record.fingerprint != ledger.source_fingerprints.get(spec.table)):
-            return False
-        if spec not in recomputed:
-            try:
-                checked = MeasurementSpec.model_validate(spec.model_dump())
-                recomputed[spec] = calculate(checked, frames[spec.table], ledger.join_audits.get(spec.table))
-            except (MeasurementError, ArithmeticError, TypeError, ValueError):
-                recomputed[spec] = None
-        result = recomputed[spec]
-        if result is None or record.result != result or record.status != ("computed" if result.defined else "undefined"):
-            return False
-        if record.numerator is not None or record.denominator is not None:
-            return (spec.grouping is None and spec.method in {"row_count", "missing_count"}
-                    and count_and_population(result) == (record.numerator, record.denominator))
-        return True
+    recomputed: dict[MeasurementSpec, MeasurementResult | GroupedResult | None] = {}
 
     for metric in sorted(required_measurements | ledger.requested_measurements()):
         item = measured.get(metric)
-        if item is None or (item.status != "computed" and item.ratio_limitation() is None):
-            issues.append("A required measurement did not complete successfully.")
-            break
-        if not matches_recomputation(item):
+        if item is None:
+            issues.append(_obligation_issue(metric, None))
+            continue
+        if item.status == "failed":
+            issues.append(_obligation_issue(metric, item))
+            continue
+        if item.status != "computed" and item.ratio_limitation() is None:
+            issues.append(_obligation_issue(metric, item))
+            if item.status == "undefined" and not _matches_recomputation(item, ledger, frames, recomputed):
+                issues.append("A required scalar measurement differs from its specification or source.")
+            continue
+        if not _matches_recomputation(item, ledger, frames, recomputed):
             issues.append("A required scalar measurement differs from its specification or source.")
 
-    if report.numeric_limitations != ledger.mandatory_numeric_limitations():
+    if compiled and report.numeric_limitations != ledger.mandatory_numeric_limitations():
         issues.append("Mandatory numeric limitations differ from the profile or required measurements.")
 
+    if _unrepairable_invalid_request(ledger):
+        issues.append(UNREPAIRABLE_INVALID_ISSUE)
     if any(
         request.original.required
+        and request.original.repair_options
         and (
             request.corrected_by is None
             or request.corrected_spec is None
@@ -429,6 +559,9 @@ def check_claims(report: AnalystOutput, ledger: EvidenceLedger, frames: dict[str
     ):
         issues.append("A required measurement request is invalid and has no matching correction.")
 
+    if not compiled:
+        return issues
+
     for i, claim in enumerate(report.claims, 1):
         record = ledger.records.get(claim.evidence_id)
         if (record is None or record.attempt_id != ledger.attempt_id
@@ -437,7 +570,7 @@ def check_claims(report: AnalystOutput, ledger: EvidenceLedger, frames: dict[str
             issues.append(f"Claim {i} lacks matching current aggregate evidence.")
             continue
         if isinstance(claim, ScalarClaim):
-            if record.spec != claim.spec or record.result != claim.result or not matches_recomputation(record):
+            if record.spec != claim.spec or record.result != claim.result or not _matches_recomputation(record, ledger, frames, recomputed):
                 issues.append(f"Claim {i} differs from the current verified scalar measurement.")
             continue
         expected_population = "joined_rows" if claim.table in ledger.join_audits else "analytical_rows"
@@ -448,7 +581,7 @@ def check_claims(report: AnalystOutput, ledger: EvidenceLedger, frames: dict[str
         if (record.spec is None or record.spec.grouping is not None
                 or record.spec.method != ("missing_count" if col is not None else "row_count")
                 or record.spec.population != claim.population or record.spec.filters or record.spec.column != col
-                or record.table != claim.table or not matches_recomputation(record)):
+                or record.table != claim.table or not _matches_recomputation(record, ledger, frames, recomputed)):
             issues.append(f"Claim {i} lacks matching current aggregate evidence.")
             continue
         counts = count_and_population(record.result)
@@ -531,10 +664,10 @@ class Attempt:
     def structural_blocker(self) -> str | None:
         if self.error:
             return self.error
-        if self.report is None or self.issues is None:
-            return "Required aggregate checks were not performed."
         if self.issues:
             return self.issues[0]
+        if self.report is None or self.issues is None:
+            return "Required aggregate checks were not performed."
         if self.report.join_limitations != self.evidence.join_limitations():
             return "Mandatory join limitations differ from the reviewed audits."
         if self.report.numeric_limitations != self.evidence.mandatory_numeric_limitations():

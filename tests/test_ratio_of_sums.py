@@ -220,7 +220,7 @@ async def test_undefined_ratios_outside_the_exception_still_block(case):
     ref, = (await measure(ctx, "row_count"))["report_refs"]
     report = compile_report(draft_for(ref), ledger)
     assert not report.numeric_limitations
-    assert "A required measurement did not complete successfully." in check_claims(report, ledger, ctx.frames, set())
+    assert any(issue.startswith("Required measurement is undefined") for issue in check_claims(report, ledger, ctx.frames, set()))
 
 
 @pytest.mark.parametrize("fault", ["sum", "support", "population", "fingerprint", "attempt", "claim", "conflict",

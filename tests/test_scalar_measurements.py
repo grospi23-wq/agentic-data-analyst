@@ -308,7 +308,8 @@ async def test_mandatory_check_survives_retry_but_optional_failure_is_scoped(req
     runtime.analyst.side_effect = analyst
     result = await run_route("one", sources)
     if required:
-        assert len(seen) == 4 and result["validation_status"] == "failed" and result["pptx_path"] is None
+        expected_attempts = 1 if failure in {"undefined", "invalid"} else 4
+        assert len(seen) == expected_attempts and result["validation_status"] == "failed" and result["pptx_path"] is None
     else:
         assert len(seen) == 1 and result["presentation_status"] == "generated"
 
@@ -584,7 +585,8 @@ async def test_correction_establishes_contract_even_when_result_is_unavailable(k
     assert correction["status"] == status
     other = await measure(ctx, "row_count")
     issues = check_claims(report_for(other["claim"]), ctx.deps.evidence, ctx.frames, set())
-    assert "A required measurement did not complete successfully." in issues
+    expected_prefix = "Required measurement is undefined" if status == "undefined" else "Required measurement failed"
+    assert any(issue.startswith(expected_prefix) for issue in issues)
     assert ctx.deps.evidence.invalid_requests[bad["evidence_id"]].corrected_by == correction["evidence_id"]
 
 

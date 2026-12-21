@@ -268,9 +268,10 @@ async def test_no_review_or_repair_loop_for_unpublishable_candidates(failure, so
     runtime.analyst.side_effect = analyst
     runtime.correction.side_effect = ineffective
     result = await run_route("multi", sources)
-    assert runtime.analyst.await_count == 4
+    expected_attempts = {"missing_profile": 0, "invalid": 1, "undefined": 1}.get(failure, 4)
+    assert runtime.analyst.await_count == expected_attempts
     assert runtime.correction.await_count == (4 if failure == "unfixed" else 0)
-    assert runtime.validate.call_count == (8 if failure == "unfixed" else 4)
+    assert runtime.validate.call_count == (8 if failure == "unfixed" else expected_attempts)
     runtime.critic.assert_not_called()
     runtime.presentation.assert_not_called()
     assert result["validation_status"] == "failed" and result["critic_decision"] == "unavailable"

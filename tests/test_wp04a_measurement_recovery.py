@@ -261,8 +261,9 @@ async def test_pydantic_ai_tool_call_distinguishes_omitted_vs_explicit_populatio
     assert explicit_outputs[1]["status"] == "computed"
     compiled2 = compile_report(res2.output, ctx_explicit.deps.evidence)
     # The explicitly wrong analytical_rows obligation was NOT silently resolved.
-    assert "A required measurement did not complete successfully." in check_claims(
-        compiled2, ctx_explicit.deps.evidence, ctx_explicit.frames, set()
+    assert any(
+        issue.startswith("Required measurement failed")
+        for issue in check_claims(compiled2, ctx_explicit.deps.evidence, ctx_explicit.frames, set())
     )
 
 
@@ -289,8 +290,9 @@ async def test_explicit_wrong_population_with_missing_policy_offers_no_repair_op
         "denominator_policy": "known",
     }))
     assert other["status"] == "computed"
-    assert "A required measurement request is invalid and has no matching correction." in check_claims(
-        report_for(other["claim"]), ctx.deps.evidence, ctx.frames, set()
+    assert any(
+        "invalid and has no matching correction" in issue and "recovery contract" in issue
+        for issue in check_claims(report_for(other["claim"]), ctx.deps.evidence, ctx.frames, set())
     )
 
 
@@ -305,7 +307,7 @@ async def test_join_repeated_source_safeguard_holds_after_omitted_population_rep
     source_sum = json.loads(await agents.measure_table(ctx, "Invoices", measurement={"method": "sum", "column": "fee"}))
     assert source_sum["status"] == "computed" and source_sum["claim"]["result"]["value"] == "90"
     issues = check_claims(report_for(source_sum["claim"]), ctx.deps.evidence, ctx.frames, set())
-    assert "A required measurement did not complete successfully." in issues
+    assert any(issue.startswith("Required measurement failed") for issue in issues)
 
 
 # ---------------------------------------------------------------------------
@@ -483,8 +485,9 @@ async def test_narrow_undefined_ratio_exception_survives_scale_recovery():
                   grouping={"columns": ["team"], "missing": "exclude"})
     neg_ref, = (await measure(neg_ctx, "row_count"))["report_refs"]
     neg_compiled = compile_report(draft_for(neg_ref), neg_ctx.deps.evidence)
-    assert "A required measurement did not complete successfully." in check_claims(
-        neg_compiled, neg_ctx.deps.evidence, neg_ctx.frames, set()
+    assert any(
+        issue.startswith("Required measurement is undefined")
+        for issue in check_claims(neg_compiled, neg_ctx.deps.evidence, neg_ctx.frames, set())
     )
 
 

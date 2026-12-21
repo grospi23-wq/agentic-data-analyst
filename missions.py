@@ -57,7 +57,10 @@ from lib.profile_payload import model_profile
 from lib.presentation import default_layout, resolve_layout, reviewed_sections
 from lib.report_compiler import CompilationError, compile_report, draft_catalog, unpublished_draft
 from lib.revision import apply_correction, correction_request, revision_diff
-from lib.validation import Attempt, EvidenceLedger, Metric, Review, TextIssue, check_claims, render_claims, retry_review_context
+from lib.validation import (
+    Attempt, EvidenceLedger, Metric, Review, TextIssue, check_claims,
+    immutable_blocker, render_claims, retry_review_context,
+)
 from execution_backend import CodeExecutionBackend
 
 OUTPUT_DIR = Path("outputs")
@@ -86,16 +89,24 @@ def _validate_candidate(attempt: Attempt, draft: AnalystDraft, frames: dict[str,
     """Compile and independently verify every candidate against the same trusted frames."""
     attempt.selected_evidence = tuple(draft.selected_evidence)
     issues: list[str] = []
+    compiled = True
     try:
         attempt.report = compile_report(draft, attempt.evidence)
     except CompilationError as exc:
+        compiled = False
         issues.append(str(exc))
         attempt.report = unpublished_draft(draft, attempt.evidence)
-    issues.extend(check_claims(attempt.report, attempt.evidence, frames, required))
+    issues.extend(check_claims(attempt.report, attempt.evidence, frames, required, compiled=compiled))
     if missing_profile:
         issues.append("A requested table profile is unavailable.")
-    # Report the blocking cause first when the draft also has repairable text issues.
-    attempt.issues = tuple(sorted(issues, key=lambda issue: isinstance(issue, TextIssue)))
+    terminal = immutable_blocker(attempt.evidence, frames, required, missing_profile)
+    if terminal is not None and terminal not in issues:
+        issues.insert(0, terminal)
+    # Surface terminal blockers first, then other blocking causes, then repairable text issues.
+    attempt.issues = tuple(sorted(
+        issues,
+        key=lambda issue: (0 if issue == terminal else 1, isinstance(issue, TextIssue)),
+    ))
 
 
 def _repeated_columns(audit: JoinAudit | None) -> set[str]:
@@ -291,6 +302,18 @@ async def _shared_phase5_synthesis(
     snapshot = pickle.dumps(deps.dfs, protocol=pickle.HIGHEST_PROTOCOL)
     required_measurements: set[Metric] = set()
     missing_profile = any(plan.should_profile and plan.sheet_name not in profiles for plan in strategy.per_sheet_plans)
+    pre_attempt = Attempt(primary_questions=tuple(strategy.primary_questions),
+                          business_hypothesis=strategy.business_hypothesis,
+                          cross_sheet_hypothesis=strategy.cross_sheet_hypothesis)
+    pre_attempt.evidence.join_audits = deps.evidence.join_audits.copy()
+    pre_attempt.evidence.populations = deps.evidence.populations.copy()
+    pre_attempt.evidence.source_fingerprints = deps.evidence.source_fingerprints.copy()
+    if (pre_blocker := immutable_blocker(pre_attempt.evidence, deps.dfs, required_measurements, missing_profile)) is not None:
+        pre_attempt.evidence.add_profiles(combined_reports, deps.dfs)
+        pre_attempt.issues = (pre_blocker,)
+        if bridge:
+            await bridge.emit(5, "Synthesis", "error", pre_attempt.publication_blocker() or pre_blocker)
+        return pre_attempt
     previous = None
     last_draft = None
     for number in range(1, 5):
@@ -319,9 +342,14 @@ async def _shared_phase5_synthesis(
                        "Current join audits: " + json.dumps(attempt.review_payload()["join_audits"]))
         if previous is not None:
             decision = previous.paired_decision()
+            diagnostics = {
+                "failure": previous.error,
+                "check_failures": list(previous.issues) if previous.issues is not None else None,
+                "decision": decision.model_dump() if decision else None,
+            }
             prompt += "\n" + pb.build_retry_prompt(
                 _ANALYST_RETRY_TEMPLATE,
-                json.dumps({"failure": previous.error, "decision": decision.model_dump() if decision else None}),
+                json.dumps(diagnostics),
                 json.dumps(retry_review_context(previous, attempt)),
             )
         repeat = [json.loads(key) for key in sorted(required_measurements)]
@@ -371,15 +399,27 @@ async def _shared_phase5_synthesis(
             attempt.error = f"{stage} failed on attempt {number}."
             if draft is not None and attempt.report is None:
                 attempt.report = unpublished_draft(draft, attempt.evidence)
-            if attempt.issues is None and any(r.source == "measurement" and r.required and r.status != "computed"
-                                              for r in attempt.evidence.records.values()):
+            if attempt.issues is None and any(
+                r.source == "measurement" and r.required and r.status != "computed"
+                and r.ratio_limitation() is None
+                and not (r.status == "invalid" and (req := attempt.evidence.invalid_requests.get(k)) is not None and req.corrected_by is not None)
+                for k, r in attempt.evidence.records.items()
+            ):
                 attempt.issues = ("A required measurement did not complete successfully.",)
             logfire.error("Analysis attempt failed", stage=stage, attempt=number)
+        terminal = immutable_blocker(attempt.evidence, deps.dfs, required_measurements, missing_profile)
+        if terminal is not None:
+            if attempt.issues is None or terminal not in attempt.issues:
+                attempt.issues = (terminal, *(attempt.issues or ()))
+            elif attempt.issues[0] != terminal:
+                attempt.issues = (terminal, *(i for i in attempt.issues if i != terminal))
+            if attempt.error and terminal not in attempt.error:
+                attempt.error = f"{terminal} ({attempt.error})"
         blocker = attempt.publication_blocker()
         if bridge:
             await bridge.emit(5, "Synthesis", "error" if blocker else "done",
                               blocker or "Critic approved and scoped aggregate checks passed.")
-        if not blocker:
+        if not blocker or terminal is not None:
             return attempt
         required_measurements.update(attempt.evidence.requested_measurements())
         if draft is not None:
