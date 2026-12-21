@@ -215,8 +215,11 @@ async def test_warning_persistence_distinguishes_draft_status(approved, runtime,
     assert result["critic_score"] == 0 and result["critic_decision"] == ("approved" if approved else "rejected")
     with sqlite3.connect(runtime.memory) as db:
         assert db.execute("SELECT COUNT(*) FROM join_records").fetchone() == (int(approved),)
-        severity, reason = db.execute("SELECT severity, reason FROM quality_warnings").fetchone()
-    assert severity == "warn" and ("Unvalidated draft" in reason) == (not approved)
+        severity, reason, provenance = db.execute(
+            "SELECT severity, reason, provenance FROM quality_warnings_v2"
+        ).fetchone()
+    assert severity == "warn" and reason == warning().reason
+    assert provenance == ("accepted" if approved else "draft")
 
 
 @pytest.mark.parametrize("layout_change", ["none", "omit", "renderer_loss"])

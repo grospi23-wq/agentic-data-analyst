@@ -17,7 +17,7 @@ PHASE_PROGRESS = {1: 0.1, 2: 0.2, 3: 0.4, 4: 0.6, 5: 0.8, 6: 0.9}
 LOG_UPDATE_INTERVAL = 0.18
 
 
-async def run_analysis(file_obj, sql_conn, sheet_name, progress=gr.Progress()):
+async def run_analysis(file_obj, sql_conn, sheet_name, refresh_family=None, progress=gr.Progress()):
     queue = asyncio.Queue()
     bridge = UIBridge(queue)
 
@@ -27,7 +27,8 @@ async def run_analysis(file_obj, sql_conn, sheet_name, progress=gr.Progress()):
 
     source = sql_conn or getattr(file_obj, "name", file_obj)
     mission_task = asyncio.create_task(
-        run_analysis_pipeline(source, target_sheet=sheet_name, is_sql=bool(sql_conn), bridge=bridge)
+        run_analysis_pipeline(source, target_sheet=sheet_name, is_sql=bool(sql_conn), bridge=bridge,
+                              refresh_family=refresh_family or None)
     )
 
     status_lines = ["🚀 Mission Started..."]
@@ -93,6 +94,7 @@ with gr.Blocks(title="Agentic Data Analyst", theme="soft") as demo:
             file_input = gr.File(label="Upload Dataset")
             sql_input = gr.Textbox(label="OR SQL Connection")
             sheet_input = gr.Textbox(label="Target Sheet (Optional)")
+            family_input = gr.Textbox(label="Refresh family (optional, SQL or multi-sheet only)")
             analyze_btn = gr.Button("🚀 Start Mission", variant="primary")
             
         with gr.Column(scale=2):
@@ -113,7 +115,7 @@ with gr.Blocks(title="Agentic Data Analyst", theme="soft") as demo:
 
     analyze_btn.click(
         fn=run_analysis,
-        inputs=[file_input, sql_input, sheet_input],
+        inputs=[file_input, sql_input, sheet_input, family_input],
         outputs=[status_output, report_output, file_output],
         show_progress="full",
         show_progress_on=file_output,

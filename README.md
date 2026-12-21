@@ -27,9 +27,9 @@ Standard LLM-based analysis often fails on real-world relational data because it
 The `data_discovery_lib` preprocessing layer reports observed key overlap, coverage and multiplicity for candidate joins. Strategy prompts receive schema, population and relationship metadata. Sample cells and sample rows stay local.
 
 ### 2. Persistent Memory & Schema Fingerprinting
-Utilizing `aiosqlite` and `memory_manager.py`, the system generates a stable SHA-256 hash of the dataset's structure. This allows the engine to:
-* **Recall historical joins:** Treat stored configurations as suggestions and audit every new execution.
-* **Calibrate via Critic warnings:** Inject historical data-quality warnings directly into the prompt to prevent the re-escalation of known patterns.
+The multi-sheet and SQL planner can consult prior joins and quality warnings from
+the same dataset. Each join still requires a fresh contract and audit. The Critic
+reviews current evidence independently. Prior warnings never waive a current finding.
 
 ### 3. "Trust but Verify" Python Execution
 The Analyst can explore tables with `execute_python_analysis`. Publication requires independently checked aggregate claims backed by the local profiler or the fixed `measure_table` tool.
@@ -61,6 +61,43 @@ by default. Set `ANALYST_MEMORY_DB` to a separate filesystem path to override it
 An explicit `MemoryManager(db_path)` takes precedence. Changing the location leaves
 existing history in place. A source overlapping memory or SQLite journal, WAL or
 shared-memory files fails preflight, including through symlinks and hard links.
+
+#### Choosing a history scope
+
+By default, a local file must have the same resolved path, source type, structural
+signature and ordered analytical frame fingerprints to reuse history. Moving a
+file or changing its data starts a separate history. Non-file SQL sources run
+without history by default because connection strings can contain secrets and
+do not reliably identify a dataset.
+
+To share history across refreshes, pass the same case-sensitive `refresh_family`
+to `run_analysis_pipeline`, `execute_multi_sheet_mission` or `execute_sql_mission`.
+For example, use `await run_analysis_pipeline(path, refresh_family="retail-west")`,
+the CLI option `--refresh-family retail-west`, or the GUI refresh family field.
+Choose a distinct name for each dataset and trust boundary. The name replaces
+the path and snapshot checks. Source type, sheet and column names, and the Excel
+population manifest must still match. Changes in Excel row ranges or counts can
+therefore start a new history even with the same family name. Single-sheet routes
+do not use memory.
+
+Scoped keys use a versioned digest. The planner receives up to ten recent join
+hints and ten recent warnings, with bounded text. Keys, source paths and family
+names stay out of the planning request. Free-text findings may contain sensitive
+information. Protect the memory database accordingly.
+
+Legacy history stays under its original keys and remains readable via
+`await manager.load(legacy_hash)`. Missions never automatically adopt it.
+New warnings use the additive `quality_warnings_v2` table. Each final paired
+Critic decision counts once, including a rejection without warnings. Retries
+and missions without a final review do not count. A finding type and subject
+count once per review, keeping the last explanation and original first-seen
+time. Accepted and draft records are separate. Legacy provenance is unknown.
+
+`memory_status` and `memory_notices` describe the outcome. The CLI and GUI
+display notices alongside the analysis result. If history cannot be opened
+or read, the mission continues without reading hints or saving updates.
+Individual invalid rows are skipped and the family is read-only for that run.
+Write failures roll back the review and are disclosed separately from publication.
 
 Join pruning is manual. `await manager.prune_stale_joins(schema_hash, older_than_days=365)`
 requires a positive integer and removes only joins strictly older than that many
@@ -138,8 +175,9 @@ The project started as a series of exploratory Jupyter Notebooks. The key challe
 2. Strategic Tool Convergence: The "One Tool" Philosophy
 Rather than overwhelming the LLM with dozens of specialized tools, we opted for a Single-Tool Strategy via execute_python_analysis. This forced the Analyst agent to solve problems through verifiable code rather than relying on internal LLM knowledge, drastically reducing hallucinations and making the reasoning process transparent and auditable.
 
-3. State Awareness via Schema Hashing
-Relational data is volatile. By implementing Schema Fingerprinting (SHA-256), the system can identify if it has encountered a specific dataset structure before. This "State Awareness" allows the memory manager to inject historical context—such as previously successful joins or failed attempts—directly into the prompt, preventing the agent from repeating expensive analytical mistakes.
+3. Scoped planning history
+Unrelated databases can have identical table and column names. The planner uses
+dataset-specific history unless the operator explicitly selects a refresh family.
 
 4. Handling Reasoning Model Constraints
 During integration with OpenAI's reasoning models, we identified that standard sampling parameters (like temperature) are deprecated for reasoning tasks. The system now dynamically sanitizes configuration settings based on the selected model to ensure clean, error-free execution in production environments.
@@ -308,8 +346,8 @@ included ranges, exclusions with reasons, resolution method and boundary uncerta
 check reads physical row positions back with the imported values. Backend preflight checks ordered
 frame fingerprints as well as counts. Discovery, local backend preflight and deterministic
 validation use one runtime digest over frame shape, typed ordered axes, column dtypes and values.
-It uses length-prefixed encoding and SHA-256. Fingerprints stay local and are separate from
-persistent memory keys. The reviewed report and presentation carry application-owned
+It uses length-prefixed encoding and SHA-256. Fingerprints stay local and contribute
+to the default snapshot key. The reviewed report and presentation carry application-owned
 population caveats. Physical membership alone establishes neither business meaning nor uniqueness.
 Excel memory keys include the versioned population policy and manifest, isolating earlier
 schema-only history and different row selections.
@@ -395,7 +433,7 @@ must explicitly use `population="joined_rows"`. Source counts and source-level m
 on the source table. No source sums, distinct-entity claims or semantic interpretations become
 verified through a merge. The report and presentation disclose joined grain, unmatched inputs
 and potential repetition of source measures. Only reconciled joins with at least one match and
-an eligible, Critic-approved report can be written to memory. The SQLite format is unchanged;
+an eligible, Critic-approved report can be written to memory. The join record format is unchanged;
 every stored configuration, including legacy records, needs a new contract and audit on reuse.
 Legacy single-name memory keys remain SQLite TEXT. Other ordered pairs use JSON encoded as a
 SQLite BLOB. This keeps even a literal column named like the serialized JSON distinct.

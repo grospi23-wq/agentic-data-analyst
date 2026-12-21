@@ -65,6 +65,7 @@ def completion_summary(result: MissionResult) -> str:
         f"Aggregate validation: {result['validation_status']}",
         f"Presentation: {result['presentation_status']}",
     ]
+    lines.extend(result.get("memory_notices", []))
     if result["validation_status"] == "scoped_checks_passed":
         lines.append(VALIDATION_SCOPE)
     for name, pop in result.get("populations", {}).items():

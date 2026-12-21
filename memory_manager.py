@@ -1,17 +1,7 @@
-"""
-memory_manager.py
------------------
-Async SQLite persistence layer for the analyst memory store.
+"""Optional SQLite history for scoped datasets and explicitly named refresh families.
 
-All reads and writes are keyed by schema_hash, so files with the same
-structural signature (sheet + column names) share a memory family,
-regardless of filename or row-level changes across quarterly refreshes.
-
-Database layout (single file: analyst_memory.db)
-─────────────────────────────────────────────────
-  TABLE join_records      — one row per validated join config
-  TABLE quality_warnings  — one row per unique finding type/column pair
-  TABLE run_log           — lightweight counter + last_run_at per hash
+Legacy keys and warning rows stay in place. New warning records have their own
+primary key including review provenance.
 """
 
 from __future__ import annotations
@@ -84,6 +74,19 @@ CREATE TABLE IF NOT EXISTS quality_warnings (
     PRIMARY KEY (schema_hash, finding_type, affected_column_or_insight)
 );
 
+CREATE TABLE IF NOT EXISTS quality_warnings_v2 (
+    schema_hash TEXT NOT NULL,
+    finding_type TEXT NOT NULL,
+    affected_column_or_insight TEXT NOT NULL,
+    provenance TEXT NOT NULL CHECK (provenance IN ('accepted', 'draft')),
+    reason TEXT NOT NULL,
+    severity TEXT NOT NULL CHECK (severity = 'warn'),
+    times_seen INTEGER NOT NULL,
+    first_seen_at TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL,
+    PRIMARY KEY (schema_hash, finding_type, affected_column_or_insight, provenance)
+);
+
 CREATE TABLE IF NOT EXISTS run_log (
     schema_hash  TEXT    PRIMARY KEY,
     total_runs   INTEGER NOT NULL DEFAULT 0,
@@ -91,16 +94,43 @@ CREATE TABLE IF NOT EXISTS run_log (
 );
 """
 
-# ---------------------------------------------------------------------------
-# Helper: ISO-8601 UTC timestamps
-# ---------------------------------------------------------------------------
+# Check existing tables before adding anything to a legacy store. A matching
+# filename or table name alone does not establish that this is our database.
+_TABLES = {
+    "join_records": ("schema_hash left_sheet right_sheet on_column join_type",
+                     "result_name row_count_after_join critic_score created_at last_seen_at"),
+    "quality_warnings": ("schema_hash finding_type affected_column_or_insight",
+                         "reason severity times_seen first_seen_at last_seen_at"),
+    "quality_warnings_v2": ("schema_hash finding_type affected_column_or_insight provenance",
+                            "reason severity times_seen first_seen_at last_seen_at"),
+    "run_log": ("schema_hash", "total_runs last_run_at"),
+}
+
+
+async def _check_layout(conn: aiosqlite.Connection) -> None:
+    tables = {row[0] for row in await conn.execute_fetchall(
+        "SELECT name FROM sqlite_master WHERE type IN ('table','view') AND name NOT GLOB 'sqlite_*'"
+    )}
+    if not tables:
+        return
+    for table, (key, fields) in _TABLES.items():
+        if table == "quality_warnings_v2" and table not in tables:
+            continue
+        columns = await conn.execute_fetchall(f"PRAGMA table_info({table})")
+        primary = [row["name"] for row in sorted(columns, key=lambda r: r["pk"]) if row["pk"]]
+        if primary != key.split() or {r["name"] for r in columns} != set(key.split() + fields.split()):
+            raise ValueError("Unrecognized memory database layout.")
+
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
 def _parse_dt(value: str) -> datetime:
-    return datetime.fromisoformat(value)
+    stamp = datetime.fromisoformat(value)
+    if stamp.tzinfo is None:
+        raise ValueError("Unknown timestamp zone.")
+    return stamp
 
 
 # ---------------------------------------------------------------------------
@@ -132,13 +162,21 @@ class MemoryManager:
             db_path = Path(os.getenv("ANALYST_MEMORY_DB") or DEFAULT_DB_PATH)
         # Pin the working directory at selection time, including for the legacy default.
         self._db_path = Path(db_path) if str(db_path) == ":memory:" else Path(db_path).absolute()
+        self.source_path: str | None = None
         self._source_files: set[Path | tuple[int, int]] = set()
+        self._path_unavailable = False
         self._conn: Optional[aiosqlite.Connection] = None
 
     def protect_source(self, source: Path, *, sqlite: bool = False) -> None:
         """Remember the original file identity even if its path is later renamed."""
+        self.source_path = str(source.resolve(strict=True))
         self._source_files = _file_identities(source, sqlite=sqlite)
-        self._check_source()
+        try:
+            self._check_source()
+        except (OSError, RuntimeError):
+            # An inaccessible memory destination must never be opened. Actual
+            # overlaps still raise MemorySourceConflict and stop preflight.
+            self._path_unavailable = True
 
     def _check_source(self) -> None:
         if not self._source_files or str(self._db_path) == ":memory:":
@@ -153,18 +191,24 @@ class MemoryManager:
 
     async def init(self) -> None:
         """Open the connection and run DDL (idempotent)."""
+        if self._path_unavailable:
+            raise OSError("Memory destination unavailable.")
         self._check_source()
         self._conn = await aiosqlite.connect(str(self._db_path))
-        self._conn.row_factory = aiosqlite.Row
-        await self._conn.executescript(_DDL)
-        await self._conn.commit()
-        logger.debug("MemoryManager initialised — db=%s", self._db_path)
+        try:
+            conn = self._conn
+            conn.row_factory = aiosqlite.Row
+            await _check_layout(conn)
+            await conn.executescript("BEGIN;\n" + _DDL)
+            await conn.commit()
+        except BaseException:
+            await self.close()
+            raise
 
     async def close(self) -> None:
-        """Close the underlying connection gracefully."""
-        if self._conn:
-            await self._conn.close()
-            self._conn = None
+        conn, self._conn = self._conn, None
+        if conn is not None:
+            await conn.close()
 
     @asynccontextmanager
     async def session(self) -> AsyncIterator["MemoryManager"]:
@@ -196,54 +240,55 @@ class MemoryManager:
         conn = self._require_conn()
         store = AnalystMemoryStore(schema_hash=schema_hash)
 
-        # --- join_records ---
         async with conn.execute(
             "SELECT * FROM join_records WHERE schema_hash = ?", (schema_hash,)
         ) as cur:
             async for row in cur:
-                store.successful_joins.append(
-                    JoinMemoryRecord(
-                        schema_hash=row["schema_hash"],
-                        left_sheet=row["left_sheet"],
-                        right_sheet=row["right_sheet"],
-                        **({"key_pairs": json.loads(row["on_column"])} if isinstance(row["on_column"], bytes)
-                           else {"on_column": row["on_column"]}),
-                        join_type=row["join_type"],
-                        result_name=row["result_name"],
-                        row_count_after_join=row["row_count_after_join"],
-                        critic_score=row["critic_score"],
-                        created_at=_parse_dt(row["created_at"]),
-                        last_seen_at=_parse_dt(row["last_seen_at"]),
-                    )
-                )
+                try:
+                    fields = dict(row)
+                    if isinstance(fields["on_column"], bytes):
+                        fields["key_pairs"] = json.loads(fields.pop("on_column"))
+                    for field in ("created_at", "last_seen_at"):
+                        fields[field] = _parse_dt(fields[field])
+                    hint = JoinMemoryRecord.model_validate(fields)
+                    if (hint.join_type not in {"left", "inner", "outer"} or hint.row_count_after_join < 0
+                            or not 0 <= hint.critic_score <= 1):
+                        raise ValueError("Invalid stored join.")
+                    store.successful_joins.append(hint)
+                except (ValueError, TypeError, OverflowError, RecursionError):
+                    store.skipped_records += 1
 
-        # --- quality_warnings ---
-        async with conn.execute(
-            "SELECT * FROM quality_warnings WHERE schema_hash = ?", (schema_hash,)
-        ) as cur:
-            async for row in cur:
-                store.quality_warnings.append(
-                    QualityWarning(
-                        schema_hash=row["schema_hash"],
-                        finding_type=row["finding_type"],
-                        affected_column_or_insight=row["affected_column_or_insight"],
-                        reason=row["reason"],
-                        severity=row["severity"],
-                        times_seen=row["times_seen"],
-                        first_seen_at=_parse_dt(row["first_seen_at"]),
-                        last_seen_at=_parse_dt(row["last_seen_at"]),
-                    )
-                )
+        # Legacy warnings have no reliable provenance. Never infer it from free text.
+        tables = ["quality_warnings_v2"]
+        if not schema_hash.startswith("v2:"):
+            tables.append("quality_warnings")
+        for table in tables:
+            async with conn.execute(f"SELECT * FROM {table} WHERE schema_hash = ?", (schema_hash,)) as cur:
+                async for row in cur:
+                    try:
+                        fields = dict(row)
+                        for field in ("first_seen_at", "last_seen_at"):
+                            fields[field] = _parse_dt(fields[field])
+                        if table == "quality_warnings":
+                            fields["provenance"] = "legacy"
+                        elif fields["provenance"] not in ("accepted", "draft") or fields["severity"] != "warn":
+                            raise ValueError("Invalid warning provenance.")
+                        store.quality_warnings.append(QualityWarning.model_validate(fields))
+                    except (ValueError, TypeError, OverflowError):
+                        store.skipped_records += 1
 
-        # --- run_log ---
         async with conn.execute(
-            "SELECT total_runs, last_run_at FROM run_log WHERE schema_hash = ?",
-            (schema_hash,),
+            "SELECT total_runs, last_run_at FROM run_log WHERE schema_hash = ?", (schema_hash,)
         ) as cur:
             row = await cur.fetchone()
             if row:
-                store.total_runs = row["total_runs"]
-                store.last_run_at = _parse_dt(row["last_run_at"])
+                try:
+                    if type(row["total_runs"]) is not int or row["total_runs"] < 0:
+                        raise ValueError("Invalid review count.")
+                    store.last_run_at = _parse_dt(row["last_run_at"])
+                    store.total_runs = row["total_runs"]
+                except (ValueError, TypeError, OverflowError):
+                    store.skipped_records += 1
 
         logger.info(
             "Memory loaded — hash=%s joins=%d warnings=%d runs=%d",
@@ -266,16 +311,31 @@ class MemoryManager:
         *,
         critic_approved: bool,
     ) -> None:
-        """
-        Persist new data back to SQLite.
-        Manually commits the transaction to avoid thread restart collisions.
-        """
+        """Record a single final review atomically, including warning-free rejections."""
+        if not store.history_available or store.skipped_records:
+            raise ValueError("Incomplete history is read-only.")
+        if any(w.schema_hash != store.schema_hash for w in new_warnings):
+            raise ValueError("Warning belongs to a different memory family.")
+        provenance = "accepted" if critic_approved else "draft"
+        # Provenance is determined by the paired decision, never by model text.
+        # Within one review, keep the final explanation for each distinct key.
+        warnings = {(w.finding_type, w.affected_column_or_insight): w
+                    for w in new_warnings if w.severity == "warn"}
+        conn = self._require_conn()
+        await conn.execute("BEGIN IMMEDIATE")
+        try:
+            await self._write_review(store, new_joins if critic_approved else [], list(warnings.values()), provenance)
+            await conn.commit()
+        except BaseException:
+            await conn.rollback()
+            raise
+
+    async def _write_review(self, store: AnalystMemoryStore, new_joins: list[JoinMemoryRecord],
+                            warnings: list[QualityWarning], provenance: str) -> None:
         conn = self._require_conn()
         now = _now_iso()
 
         # --- upsert join_records ---
-        if not critic_approved:
-            new_joins = []
         for j in new_joins:
             if not j.eligible_for_storage(store.schema_hash):
                 continue
@@ -307,32 +367,21 @@ class MemoryManager:
                 ),
             )
 
-        # --- upsert quality_warnings ---
-        warnings_to_persist = [
-            w for w in new_warnings
-            if w.severity == "warn" or (w.severity == "block" and critic_approved)
-        ]
-        for w in warnings_to_persist:
+        for w in warnings:
             await conn.execute(
                 """
-                INSERT INTO quality_warnings
-                    (schema_hash, finding_type, affected_column_or_insight,
+                INSERT INTO quality_warnings_v2
+                    (schema_hash, finding_type, affected_column_or_insight, provenance,
                      reason, severity, times_seen, first_seen_at, last_seen_at)
-                VALUES (?,?,?,?,?,1,?,?)
-                ON CONFLICT(schema_hash, finding_type, affected_column_or_insight)
+                VALUES (?,?,?,?,?,?,1,?,?)
+                ON CONFLICT(schema_hash, finding_type, affected_column_or_insight, provenance)
                 DO UPDATE SET
+                    reason       = excluded.reason,
                     times_seen   = times_seen + 1,
                     last_seen_at = excluded.last_seen_at
                 """,
-                (
-                    store.schema_hash,
-                    w.finding_type,
-                    w.affected_column_or_insight,
-                    w.reason,
-                    w.severity,
-                    now,
-                    now,
-                ),
+                (store.schema_hash, w.finding_type, w.affected_column_or_insight, provenance,
+                 w.reason, w.severity, now, now),
             )
 
         # --- increment run_log ---
@@ -346,17 +395,6 @@ class MemoryManager:
                 last_run_at = excluded.last_run_at
             """,
             (store.schema_hash, now),
-        )
-
-        # Explicitly commit the transaction
-        await conn.commit()
-
-        logger.info(
-            "Memory persisted - hash=%s new_joins=%d new_warnings=%d approved=%s",
-            store.schema_hash,
-            len(new_joins),
-            len(warnings_to_persist),
-            critic_approved,
         )
 
     # ------------------------------------------------------------------

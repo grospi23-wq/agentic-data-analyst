@@ -221,7 +221,8 @@ def configure_route(runtime):
 
 
 @pytest.mark.parametrize("route", ["excel", "sql"])
-async def test_orchestrated_audit_publication_and_refresh(tmp_path, runtime, route):
+@pytest.mark.parametrize("family", [None, "orders"])
+async def test_orchestrated_audit_publication_and_refresh(tmp_path, runtime, route, family):
     import json
     import sqlite3
     from pptx import Presentation
@@ -229,7 +230,7 @@ async def test_orchestrated_audit_publication_and_refresh(tmp_path, runtime, rou
 
     configure_route(runtime)
     source = relational_fixture(tmp_path, route)
-    good = await run_analysis_pipeline(source, is_sql=route == "sql")
+    good = await run_analysis_pipeline(source, is_sql=route == "sql", refresh_family=family)
     assert good["presentation_status"] == "generated" and "joined rows (count): 3 (3/3)" in good["narrative"]
     audit = good["join_audits"]["Combined"]
     assert audit.left.max_copies == 2 and audit.actual_rows == audit.expected_rows == 3
@@ -246,11 +247,13 @@ async def test_orchestrated_audit_publication_and_refresh(tmp_path, runtime, rou
         assert db.execute("SELECT row_count_after_join FROM join_records").fetchall() == [(3,)]
     # Same column schema and counts, but a duplicate replaces the unique second order.
     relational_fixture(tmp_path, route, left_ids=("01", "01"))
-    bad = await run_analysis_pipeline(source, is_sql=route == "sql")
+    bad = await run_analysis_pipeline(source, is_sql=route == "sql", refresh_family=family)
     assert bad["analysis_status"] == "incomplete" and bad["validation_status"] == "failed"
     assert bad["pptx_path"] is None and not bad["join_audits"]
     assert bad["join_failure"].prediction.actual_cardinality == "many_to_many"
-    assert "planning suggestions" in runtime.multi.await_args.args[0]
+    prompt = runtime.multi.await_args.args[0]
+    assert ("planning suggestions" in prompt) == (family is not None)
+    assert ('"result": "Combined"' in prompt) == (family is not None)
     runtime.critic.assert_awaited_once()
     with sqlite3.connect(runtime.memory) as db:
         assert db.execute("SELECT row_count_after_join FROM join_records").fetchall() == [(3,)]

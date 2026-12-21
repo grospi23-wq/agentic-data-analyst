@@ -15,12 +15,14 @@ async def main() -> int:
     # Generic 'source' instead of 'file_path'
     parser.add_argument("source", help="Path to dataset (.xlsx, .csv) OR Database URL (sqlite://...)")
     parser.add_argument("--sheet", help="Target sheet name")
+    parser.add_argument("--refresh-family", help="Share planning history across compatible SQL or workbook refreshes")
     args = parser.parse_args()
 
     # Detect if it's a SQL Connection String
     is_sql = "://" in args.source
     
-    result = await run_analysis_pipeline(args.source, target_sheet=args.sheet, is_sql=is_sql)
+    result = await run_analysis_pipeline(args.source, target_sheet=args.sheet, is_sql=is_sql,
+                                         refresh_family=args.refresh_family)
     print(completion_summary(result))
     return mission_exit_code(result)
 

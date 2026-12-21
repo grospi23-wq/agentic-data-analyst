@@ -7,6 +7,7 @@ Maintains backward compatibility for tests via function aliases.
 """
 
 import asyncio
+from contextlib import asynccontextmanager
 import json
 import pickle
 import logfire
@@ -42,7 +43,7 @@ from memory_schema import (
     AnalystMemoryStore,
     JoinMemoryRecord,
     QualityWarning,
-    generate_schema_hash,
+    mission_memory_key,
 )
 from memory_manager import MemoryManager, MemorySourceConflict
 import prompt_builders as pb
@@ -162,7 +163,7 @@ async def _shared_phase2_strategy(
         num_items = len(global_map.sheets)
         
         lean_mode = num_items > 10
-        pruned_map = global_map.model_dump(exclude={"sheets": {"__all__": _PRIVATE_SHEET_FIELDS}})
+        pruned_map = global_map.model_dump(exclude={"source_path": True, "sheets": {"__all__": _PRIVATE_SHEET_FIELDS}})
         # Lean mode compacts serialization without dropping semantic or precision evidence.
         input_text = pb.build_cdo_multisheet_prompt(
             pruned_map=pruned_map, 
@@ -431,43 +432,28 @@ async def _shared_phase5_synthesis(
 
 
 async def _shared_phase5_5_persist_memory(
-    schema_hash: str,
-    attempt: Attempt,
-    manager: MemoryManager,
-    store: AnalystMemoryStore,
-    label: str
+    attempt: Attempt, manager: MemoryManager, store: AnalystMemoryStore, result: MissionResult,
 ) -> None:
-    """Shared Phase 5.5: Memory Persistence and Warning aggregation."""
-    critic_report = attempt.paired_decision()
-    if critic_report is None:
+    """Count each final, evidence-bound decision once, even a warning-free rejection."""
+    critic = attempt.paired_decision()
+    if critic is None or not store.history_available or store.skipped_records:
         return
-        
+    eligible = attempt.publication_blocker() is None
     try:
-        eligible = attempt.publication_blocker() is None
-        records = [JoinMemoryRecord.from_audit(schema_hash, audit, critic_report.score)
+        records = [JoinMemoryRecord.from_audit(store.schema_hash, audit, critic.score)
                    for audit in attempt.evidence.join_audits.values() if eligible and audit.matched_pairs]
-
         warnings = [
-            QualityWarning(
-                schema_hash=schema_hash, 
-                finding_type=f.finding_type, 
-                affected_column_or_insight=f.affected_insight if eligible else f"Unvalidated draft: {f.affected_insight}",
-                reason=f.reason if eligible else f"Unvalidated draft warning: {f.reason}",
-                severity=f.severity
-            ) 
-            for f in critic_report.findings if f.severity == "warn"
+            QualityWarning(schema_hash=store.schema_hash, finding_type=f.finding_type,
+                           affected_column_or_insight=f.affected_insight, reason=f.reason, severity="warn")
+            for f in critic.findings if f.severity == "warn"
         ]
-        
-        if not eligible and not warnings:
-            return
-        await manager.persist(
-            store=store, 
-            new_joins=records, 
-            new_warnings=warnings, 
-            critic_approved=eligible
-        )
+        await manager.persist(store, records, warnings, critic_approved=eligible)
+        result["memory_status"] = "updated"
+    except MemorySourceConflict:
+        raise
     except Exception:
-        logfire.error(f"Memory persistence failed for {label}")
+        result["memory_status"] = "write_failed"
+        result["memory_notices"].append("Memory update failed. This review may be absent from future history.")
 
 
 async def _shared_phase6_formatting(
@@ -600,16 +586,52 @@ async def _single_analysis(
     return await _shared_phase5_synthesis(deps, profiles, strategy, result["route"], bridge)
 
 
+@asynccontextmanager
+async def _optional_history(manager: MemoryManager, key: str | None, result: MissionResult):
+    """Contain history failures without retrying analysis or bypassing source isolation."""
+    if key is None:
+        result["memory_status"] = "unavailable"
+        result["memory_notices"].append(
+            "Memory disabled for a non-file source. Supply a refresh family to enable history."
+        )
+        yield AnalystMemoryStore(schema_hash="none", history_available=False)
+        return
+    try:
+        try:
+            await manager.init()
+            store = await manager.load(key)
+        except MemorySourceConflict:
+            raise
+        except Exception:
+            result["memory_status"] = "unavailable"
+            result["memory_notices"].append("Memory unavailable. Analysis proceeds without history or memory updates.")
+            store = AnalystMemoryStore(schema_hash=key, history_available=False)
+        else:
+            if store.skipped_records:
+                result["memory_status"] = "partial"
+                result["memory_notices"].append(
+                    f"Memory skipped {store.skipped_records} invalid records. History is read-only for this run."
+                )
+            else:
+                result["memory_status"] = "available"
+        yield store
+    finally:
+        try:
+            await manager.close()
+        except Exception:
+            result["memory_notices"].append("Memory connection cleanup failed.")
+
+
 async def _relational_analysis(
     discovery: GlobalDiscoveryMap, deps: AnalystDeps, expected: dict[str, int],
-    result: MissionResult, bridge: UIBridge | None, manager: MemoryManager,
+    result: MissionResult, bridge: UIBridge | None, manager: MemoryManager, refresh_family: str | None,
 ) -> Attempt:
     label = result["route"]
-    schema_hash = generate_schema_hash(discovery.model_dump())
-    async with manager.session():
-        store = await manager.load(schema_hash)
+    key = mission_memory_key(discovery.model_dump(), manager.source_path,
+                             deps.evidence.source_fingerprints, refresh_family)
+    async with _optional_history(manager, key, result) as store:
         strategy = await _shared_phase2_strategy(
-            discovery, store, AgentDeps(memory_store=store, schema_hash=schema_hash), label, bridge
+            discovery, store, AgentDeps(memory_store=store, schema_hash=store.schema_hash), label, bridge
         )
         result["strategy"] = strategy
         if strategy is None:
@@ -627,14 +649,18 @@ async def _relational_analysis(
         profiles = await _shared_phase4_profiling(deps.dfs, strategy, label, bridge, deps.evidence.join_audits)
         result["profile_results"] = profiles
         attempt = await _shared_phase5_synthesis(deps, profiles, strategy, label, bridge)
-        await _shared_phase5_5_persist_memory(schema_hash, attempt, manager, store, label)
+        await _shared_phase5_5_persist_memory(attempt, manager, store, result)
     return attempt
 
 
 async def _mission(route: MissionRoute, source: str | Path, target_sheet: str | None, bridge: UIBridge | None,
                    population_overrides: PopulationOverrides | None = None,
                    header_overrides: dict[str, int] | None = None, *,
-                   csv_schema: CsvSchema | None = None, csv_missing_values: CsvMissingValues | None = None) -> MissionResult:
+                   csv_schema: CsvSchema | None = None, csv_missing_values: CsvMissingValues | None = None,
+                   refresh_family: str | None = None) -> MissionResult:
+    if refresh_family is not None and (not isinstance(refresh_family, str) or not refresh_family.strip()
+                                       or refresh_family != refresh_family.strip() or len(refresh_family) > 128):
+        return mission_result(route, "Use a nonblank refresh family of up to 128 characters without outer spaces.")
     result = mission_result(route)
     try:
         backend = get_execution_backend()
@@ -694,7 +720,7 @@ async def _mission(route: MissionRoute, source: str | Path, target_sheet: str | 
             attempt = await _single_analysis(discovery, deps, result, bridge)
         else:
             assert manager is not None
-            attempt = await _relational_analysis(discovery, deps, expected, result, bridge, manager)
+            attempt = await _relational_analysis(discovery, deps, expected, result, bridge, manager, refresh_family)
 
         result["revision_history"] = attempt.revisions
         artifact = None
@@ -759,9 +785,12 @@ async def execute_analysis_mission(file_path: str | Path, target_sheet: str | No
 
 async def execute_multi_sheet_mission(file_path: str | Path, bridge: UIBridge | None = None, *,
                                       population_overrides: PopulationOverrides | None = None,
-                                      header_overrides: dict[str, int] | None = None) -> MissionResult:
-    return await _mission("multi-sheet", file_path, None, bridge, population_overrides, header_overrides)
+                                      header_overrides: dict[str, int] | None = None,
+                                      refresh_family: str | None = None) -> MissionResult:
+    return await _mission("multi-sheet", file_path, None, bridge, population_overrides, header_overrides,
+                          refresh_family=refresh_family)
 
 
-async def execute_sql_mission(connection_input: str, bridge: UIBridge | None = None) -> MissionResult:
-    return await _mission("sql", connection_input, None, bridge)
+async def execute_sql_mission(connection_input: str, bridge: UIBridge | None = None, *,
+                              refresh_family: str | None = None) -> MissionResult:
+    return await _mission("sql", connection_input, None, bridge, refresh_family=refresh_family)

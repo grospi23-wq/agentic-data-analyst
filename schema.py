@@ -296,6 +296,8 @@ class MissionResult(TypedDict):
 
     route: MissionRoute
     backend: str | None
+    memory_status: Literal["not_used", "available", "unavailable", "partial", "updated", "write_failed"]
+    memory_notices: list[str]
     preflight: Literal["not_run", "passed", "failed"]
     analysis_status: Literal["completed", "rejected", "incomplete"]
     validation_status: Literal["not_checked", "failed", "scoped_checks_passed"]
@@ -315,6 +317,7 @@ class MissionResult(TypedDict):
 
 def mission_result(route: MissionRoute, source_error: str | None = None) -> MissionResult:
     return MissionResult(
+        memory_status="not_used", memory_notices=[],
         route=route, backend=None, preflight="failed" if source_error else "not_run", analysis_status="incomplete",
         validation_status="not_checked", critic_decision="unavailable", critic_score=None, presentation_status="skipped",
         revision_history=[], pptx_path=None, narrative="", reason=source_error, strategy=None, profile_results={}, populations={}, join_audits={}, join_failure=None,

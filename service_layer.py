@@ -30,7 +30,8 @@ def _enforce_size_guard(path: Path) -> None:
 
 async def run_analysis_pipeline(
     source: str, target_sheet: str | None = None, is_sql: bool = False, bridge: UIBridge | None = None,
-    *, population_overrides: PopulationOverrides | None = None, header_overrides: dict[str, int] | None = None,
+    *, refresh_family: str | None = None, population_overrides: PopulationOverrides | None = None,
+    header_overrides: dict[str, int] | None = None,
     csv_schema: CsvSchema | None = None, csv_missing_values: CsvMissingValues | None = None
 ) -> MissionResult:
     csv_options = csv_schema is not None or csv_missing_values is not None
@@ -39,7 +40,7 @@ async def run_analysis_pipeline(
             return mission_result("sql", "CSV policies apply only to CSV files.")
         if population_overrides or header_overrides:
             return mission_result("sql", "Population overrides apply to Excel worksheets only.")
-        return await execute_sql_mission(source, bridge=bridge)
+        return await execute_sql_mission(source, bridge=bridge, refresh_family=refresh_family)
 
     route: MissionRoute = "single-sheet" if target_sheet or Path(source).suffix.lower() == ".csv" else "undetermined"
     try:
@@ -72,5 +73,7 @@ async def run_analysis_pipeline(
     if csv_missing_values is not None:
         options["csv_missing_values"] = csv_missing_values
     if target_sheet:
+        if refresh_family is not None:
+            return mission_result("single-sheet", "Refresh families require a multi-sheet or SQL mission.")
         return await execute_analysis_mission(path, target_sheet=target_sheet, bridge=bridge, **options)
-    return await execute_multi_sheet_mission(path, bridge=bridge, **options)
+    return await execute_multi_sheet_mission(path, bridge=bridge, refresh_family=refresh_family, **options)
