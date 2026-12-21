@@ -47,25 +47,25 @@ def _make_report(**kwargs: Any) -> CriticReport:
 
 
 # ---------------------------------------------------------------------------
-# Block finding → score clamped to 0.0
+# Block finding → score capped at 0.3
 # ---------------------------------------------------------------------------
 
 class TestBlockFindingClamping:
-    def test_block_finding_high_score_clamped_to_zero(self):
+    def test_block_finding_high_score_capped(self):
         report = _make_report(
             approved=False,
             score=0.9,
             findings=[_block_finding()],
         )
-        assert report.score == 0.0
+        assert report.score == 0.3
 
-    def test_block_finding_moderate_score_clamped_to_zero(self):
+    def test_block_finding_moderate_score_capped(self):
         report = _make_report(
             approved=False,
             score=0.4,
             findings=[_block_finding()],
         )
-        assert report.score == 0.0
+        assert report.score == 0.3
 
     def test_block_finding_below_threshold_score_not_clamped(self):
         """Score <= 0.3 with block finding is NOT clamped (intentional design)."""
@@ -86,7 +86,7 @@ class TestBlockFindingClamping:
 
 
 # ---------------------------------------------------------------------------
-# Not approved + score > 0.5 → clamped to 0.4
+# Other rejections → score capped at 0.5
 # ---------------------------------------------------------------------------
 
 class TestNotApprovedClamping:
@@ -96,15 +96,15 @@ class TestNotApprovedClamping:
             score=0.8,
             findings=[_warn_finding()],
         )
-        assert report.score == 0.4
+        assert report.score == 0.5
 
-    def test_not_approved_exactly_at_limit(self):
+    def test_not_approved_just_above_limit(self):
         report = _make_report(
             approved=False,
             score=0.51,
             findings=[],
         )
-        assert report.score == 0.4
+        assert report.score == 0.5
 
     def test_not_approved_at_threshold_not_clamped(self):
         """Score == 0.5 is NOT > 0.5, so no clamping."""
@@ -198,10 +198,9 @@ class TestInsightScoreBounds:
             statistical_strength=0.8,
             novelty_score=0.6,
             decision_leverage=0.7,
-            value_score=0.72,
-            value_tier="high_value",
         )
-        assert score.value_score == 0.72
+        assert score.value_score == 0.71
+        assert score.value_tier == "high_value"
 
     def test_statistical_strength_out_of_bounds(self):
         with pytest.raises(Exception):  # pydantic ValidationError

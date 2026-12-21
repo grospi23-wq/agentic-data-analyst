@@ -526,8 +526,19 @@ describe text and evidence, without certifying semantic equivalence.
 The Critic receives the eligible report, aggregate evidence, profile context and revision
 history. The application binds its decision to a digest of the exact report, attempt,
 revision history, evidence and checks. Later drafts require a fresh review. Critic scores
-must be finite and in [0, 1]. A block finding or structural failure normalizes approval to rejection;
-the existing score caps and separate insight-value framework still apply.
+must be finite numbers in [0, 1]. A block finding or structural failure forces rejection.
+The analytical score is capped at 0.30 for a block finding, 0.50 for other rejections
+and 0.85 for approval with warnings. Lower scores are preserved. There is no minimum
+score for approval.
+
+The Critic can separately rate up to ten insights with distinct, nonblank IDs.
+The application weights statistical strength at 40%, novelty at 30% and decision
+leverage at 30%. Scores below 0.30 are low, scores above 0.60 are high and both
+boundaries are moderate. Tiers and the mean use exact weighted values computed
+from the decimal representations of the validated components. JSON scores are
+floats and can round to a boundary. Use `value_tier` for classification.
+Low-value IDs follow report order. An empty list has no mean (`null`, displayed
+as `N/A`). Business value does not determine approval, publication or join history.
 
 The measurement tool measures the reconciled source frame or an audited joined-row frame. With
 `measure_table(table, measurement=...)`, inspect the specification and result in the returned

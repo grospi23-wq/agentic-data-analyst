@@ -103,7 +103,7 @@ class TestFormatRewrites:
 # ---------------------------------------------------------------------------
 
 class TestPrintRejectionDetail:
-    def _make_report_with_rewrites(self, n_rewrites: int, structural_failures=None):
+    def _make_report_with_rewrites(self, n_rewrites: int, structural_failures=None, insight_scores=None):
         rewrites = [
             _make_rewrite(f"insight_{i}", "math_error", f"Fix {i}.")
             for i in range(1, n_rewrites + 1)
@@ -111,7 +111,7 @@ class TestPrintRejectionDetail:
         report = CriticReport(
             approved=False,
             score=0.35,
-            overall_value_score=0.4,
+            insight_scores=insight_scores or [],
             findings=[],
             required_rewrites=rewrites,
             structural_failures=structural_failures or [],
@@ -119,14 +119,19 @@ class TestPrintRejectionDetail:
         return report
 
     def test_prints_score_and_value(self, capsys):
-        report = self._make_report_with_rewrites(2)
-        report.score = 0.35
-        report.overall_value_score = 0.42
+        report = self._make_report_with_rewrites(2, insight_scores=[
+            dict(insight_id="i1", insight_summary="Sales", statistical_strength=0.6,
+                 novelty_score=0.3, decision_leverage=0.3),
+        ])
         print_rejection_detail(report, attempt=1, max_attempts=3)
 
         captured = capsys.readouterr()
         assert "0.35" in captured.out
         assert "0.42" in captured.out
+
+    def test_prints_unscored_value(self, capsys):
+        print_rejection_detail(self._make_report_with_rewrites(0), attempt=1, max_attempts=3)
+        assert "Value N/A" in capsys.readouterr().out
 
     def test_prints_attempt_info(self, capsys):
         report = self._make_report_with_rewrites(1)

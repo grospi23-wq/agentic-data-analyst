@@ -1,7 +1,12 @@
 from enum import Enum
+from fractions import Fraction
+from statistics import mean
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from typing import Annotated, List, Literal, Optional, TypedDict
+
+from pydantic import (
+    BaseModel, ConfigDict, Field, StringConstraints, TypeAdapter, computed_field, field_validator, model_validator,
+)
 
 from lib.joins import JoinAudit, JoinInstruction, JoinRejection
 from lib.measurements import ScalarClaim
@@ -32,15 +37,58 @@ class AnalysisStrategy(BaseModel):
     specialist_type: SpecialistType = SpecialistType.GENERAL
 
 
+UnitScore = Annotated[float, Field(ge=0, le=1, allow_inf_nan=False, strict=True)]
+ValueTier = Literal["low_value", "moderate_value", "high_value"]
+
+# Older Critic responses and serialized reviews include derived fields. Keep
+# validating their types and bounds, but always derive the published values.
+_value_score = TypeAdapter(UnitScore)
+_value_tier = TypeAdapter(ValueTier)
+_overall_score = TypeAdapter(Optional[UnitScore])
+_low_ids = TypeAdapter(List[str])
+
+
 class InsightScore(BaseModel):
-    """Per-insight quality score produced by the Critic's Track 2 evaluation."""
-    insight_id: str = Field(..., description="Short slug identifier (e.g. 'insight_1').")
+    """Track 2 judgments supplied by the Critic and their computed value."""
+    model_config = ConfigDict(revalidate_instances="always", validate_assignment=True)
+    insight_id: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)] = Field(
+        description="Unique short slug identifier (e.g. 'insight_1').")
     insight_summary: str = Field(..., description="One-sentence summary of the insight being scored.")
-    statistical_strength: float = Field(..., ge=0.0, le=1.0, description="How statistically robust (effect size, sample size)?")
-    novelty_score: float = Field(..., ge=0.0, le=1.0, description="How surprising relative to domain baseline expectations?")
-    decision_leverage: float = Field(..., ge=0.0, le=1.0, description="How directly actionable for business decisions?")
-    value_score: float = Field(..., ge=0.0, le=1.0, description="0.4*statistical_strength + 0.3*novelty_score + 0.3*decision_leverage.")
-    value_tier: Literal["low_value", "moderate_value", "high_value"]
+    statistical_strength: UnitScore = Field(description="How statistically robust (effect size, sample size)?")
+    novelty_score: UnitScore = Field(description="How surprising relative to domain baseline expectations?")
+    decision_leverage: UnitScore = Field(description="How directly actionable for business decisions?")
+
+    @model_validator(mode="before")
+    @classmethod
+    def validate_supplied_values(cls, data):
+        if isinstance(data, dict):
+            if "value_score" in data:
+                _value_score.validate_python(data["value_score"])
+            if "value_tier" in data:
+                _value_tier.validate_python(data["value_tier"])
+        return data
+
+    @property
+    def _exact_value_score(self) -> Fraction:
+        # Use decimal inputs and exact weights so binary arithmetic cannot
+        # nudge a boundary value into a neighboring tier.
+        strength = Fraction(str(self.statistical_strength))
+        novelty = Fraction(str(self.novelty_score))
+        leverage = Fraction(str(self.decision_leverage))
+        return (4 * strength + 3 * novelty + 3 * leverage) / 10
+
+    @computed_field
+    @property
+    def value_score(self) -> float:
+        return float(self._exact_value_score)
+
+    @computed_field
+    @property
+    def value_tier(self) -> ValueTier:
+        score = self._exact_value_score
+        if score < Fraction(3, 10):
+            return "low_value"
+        return "high_value" if score > Fraction(6, 10) else "moderate_value"
 
 
 class RevisionRewrite(BaseModel):
@@ -69,28 +117,54 @@ class CriticalFinding(BaseModel):
 
 
 class CriticReport(BaseModel):
-    approved: bool
-    score: float = Field(ge=0, le=1, allow_inf_nan=False, strict=True)
+    model_config = ConfigDict(revalidate_instances="always")
+    approved: bool = Field(strict=True)
+    score: UnitScore = Field(description="Analytical quality of the report, independent of business value.")
     findings: List[CriticalFinding]
     # Track 2: insight value scoring
-    insight_scores: List[InsightScore] = Field(default_factory=list)
-    overall_value_score: float = Field(default=0.0, ge=0, le=1, allow_inf_nan=False, description="Mean value_score across all scored insights.")
-    low_value_insights: List[str] = Field(default_factory=list, description="insight_ids with value_tier == 'low_value'.")
+    insight_scores: List[InsightScore] = Field(default_factory=list, max_length=10)
     structural_failures: List[str] = Field(default_factory=list, description="Descriptions of hard structural errors (math, ID misuse, hallucination).")
     required_rewrites: List[RevisionRewrite] = Field(default_factory=list, description="Structured revision instructions for retry attempts.")
     revision_instructions: Optional[str] = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def validate_supplied_aggregates(cls, data):
+        if isinstance(data, dict):
+            if "overall_value_score" in data:
+                _overall_score.validate_python(data["overall_value_score"])
+            if "low_value_insights" in data:
+                _low_ids.validate_python(data["low_value_insights"])
+        return data
+
+    @field_validator("insight_scores")
+    @classmethod
+    def distinct_insights(cls, scores: List[InsightScore]) -> List[InsightScore]:
+        if len({s.insight_id for s in scores}) != len(scores):
+            raise ValueError("Scored insight IDs must be unique.")
+        return scores
+
+    @computed_field
+    @property
+    def overall_value_score(self) -> Optional[float]:
+        if not self.insight_scores:
+            return None
+        return float(mean(s._exact_value_score for s in self.insight_scores))
+
+    @computed_field
+    @property
+    def low_value_insights(self) -> List[str]:
+        return [s.insight_id for s in self.insight_scores if s.value_tier == "low_value"]
 
     @model_validator(mode="after")
     def enforce_score_consistency(self) -> "CriticReport":
         has_block = any(f.severity == "block" for f in self.findings)
         if has_block or self.structural_failures:
             self.approved = False
-        if has_block and self.score > 0.3:
-            self.score = 0.0
-        if not self.approved and self.score > 0.5:
-            self.score = min(self.score, 0.4)
-        if self.approved and self.findings and self.score > 0.85:
-            self.score = 0.85
+        if not self.approved:
+            self.score = min(self.score, 0.30 if has_block else 0.50)
+        elif self.findings:
+            self.score = min(self.score, 0.85)
         return self
 
 

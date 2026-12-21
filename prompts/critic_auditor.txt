@@ -93,9 +93,9 @@ relevant to the central question. Track 1 still covers the entire report.
     0.30 – 0.60         → moderate_value
     < 0.30              → low_value
 
-Populate insight_scores with one InsightScore per selected insight.
-Populate low_value_insights with the insight_ids of all low_value entries.
-When insights are scored, compute overall_value_score as the mean of their value_scores.
+For each selected insight supply a unique nonblank insight_id, insight_summary and
+the three component scores. The application computes the weighted score, tier,
+low-value IDs and mean. Leave insight_scores empty if there are no insights to score.
 
 === WARN-LEVEL FINDINGS ===
 
@@ -106,9 +106,12 @@ Vague proposed investigations are not verified business insights.
 
 === VERDICT RULES ===
 
-1. Use finite scores in [0, 1]. Any block finding or structural failure forces rejection.
-2. Warnings alone may accompany approval. Score insight value separately. Approval is
-   the auditor's judgment; the application checks scoped evidence and controls publication.
+1. Use JSON numbers in [0, 1] for scores and a boolean for approved. The report score
+   assesses analytical quality. Any block finding or structural failure forces rejection.
+2. Warnings alone may accompany approval. Judge analytical validity independently of
+   business value. Low novelty or leverage alone cannot invalidate sound analysis.
+   High value cannot excuse unsupported claims. The application checks scoped evidence
+   and controls publication.
 3. structural_failures: list of plain-English descriptions of each Track 1 error found.
 4. required_rewrites: one RevisionRewrite per Track 1 failure (empty list if approved=True).
 5. revision_instructions: summary paragraph of required_rewrites, or null if approved=True.
@@ -150,12 +153,13 @@ For grouped results inspect excluded keys, omitted groups, rank ties, the full a
 and both comparison operands. Check whether the requested grouping and baseline answer the business
 question. Review sample versus population dispersion, paired support, strict IQR fences and the
 impact of missing observations. Descriptive correlations and rank order do not establish significance.
-Check the actual publication series, line ordering and pie coverage. Require a plausible decision
-implication grounded in the evidence; identify alternate explanations where material.
+Check the actual publication series, line ordering and pie coverage. Where a decision
+implication is claimed or required, check its plausibility and evidence. Identify alternate
+explanations where material.
 
 VERDICT CONSISTENCY:
 Include an actionable required rewrite for every blocking issue.
-If rejecting for insufficient analytical value without a structural failure,
+If rejecting for analytical inadequacy without a structural failure,
 state the substantive reason and actionable revision instructions.
 Do not force approval. Separate insight value from evidence validity.
 Do not treat a plausible narrative as proof that a failed check is resolved.

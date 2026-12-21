@@ -33,11 +33,12 @@ def print_rejection_detail(
     """Prints a structured summary of Critic rejections."""
     n = len(critic_report.required_rewrites)
 
-    # The test expects both Score and Value in this specific format
+    value = critic_report.overall_value_score
+    value_text = "N/A" if value is None else f"{value:.2f}"
     print(
         f"  ⚠️  Revision Required (Attempt {attempt}/{max_attempts})"
         f" — Score {critic_report.score:.2f}"
-        f", Value {critic_report.overall_value_score:.2f}"
+        f", Value {value_text}"
         f" — {n} rewrite(s)"
     )
 
