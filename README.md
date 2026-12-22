@@ -24,7 +24,7 @@ Standard LLM-based analysis often fails on real-world relational data because it
 ## 🏗️ Core Architectural Innovations
 
 ### 1. Deterministic Discovery & Join Planning
-The `data_discovery_lib` preprocessing layer reports observed key overlap, coverage and multiplicity for candidate joins. Strategy prompts receive schema, population and relationship metadata. Sample cells and sample rows stay local.
+The `data_discovery_lib` preprocessing layer reports observed key overlap, coverage and multiplicity for candidate joins. Strategy prompts include schema, population and relationship metadata and omit discovery samples. During exploration, the Analyst can receive individual cell values and rows through tool results. Use only data you are authorized to share with the configured model provider.
 
 ### 2. Persistent Memory & Schema Fingerprinting
 The multi-sheet and SQL planner can consult prior joins and quality warnings from
@@ -113,38 +113,50 @@ The analysis uses the appropriate CDO, the Analyst, an optional text correction 
 
 ## 🚀 Quick Start
 
-### Prerequisites
-* Python 3.12+
-* An [OpenRouter](https://openrouter.ai/) API key
-
 ### Installation
+Install Git and [uv](https://docs.astral.sh/uv/). The project pins Python 3.12.
+Run these commands from a terminal. CLI help and GUI startup require no credentials.
+
 ```bash
 git clone https://github.com/grospi23-wq/agentic-data-analyst.git
 cd agentic-data-analyst
-uv sync
+uv sync --locked
+uv run python main.py --help
+uv run python gui.py
 ```
 
-### Setup Environment
-Create a `.env` file in the root directory:
+### Run an analysis
+For analysis, copy `.env.example` to `.env` in the project root if you do not already
+have one. Set your [OpenRouter](https://openrouter.ai/) API key and choose a backend.
+The following setup runs model-generated Python with your user permissions. Use it
+only for trusted local development. Restart the GUI after changing settings.
+
 ```env
 OPENROUTER_API_KEY=your_key_here
 EXECUTION_BACKEND=local
-# Optional: enable tracing with Logfire.
-LOGFIRE_TOKEN=your_logfire_token_here
 ```
 
-### Usage
-Run an analysis mission via the CLI:
+The following commands send requests to the configured model provider and may incur
+charges. The first uses a CSV included in the repository. For Excel, substitute your
+own workbook path and sheet name.
+
 ```bash
-# Auto-routes based on sheet count (Single vs Multi-sheet)
-python main.py data/sales_data.xlsx
-
-# Force analysis on a specific sheet
-python main.py data/complex_workbook.xlsx --sheet Q4_Report
-
-# Analyze a flat CSV
-python main.py data/churn.csv
+uv run python main.py tests/golden/datasets/sales_pareto.csv
+uv run python main.py ./workbook.xlsx
+uv run python main.py ./workbook.xlsx --sheet "Q4 Report"
 ```
+
+### Optional telemetry
+CLI and GUI Logfire export is off by default, even with a token or saved credentials.
+Set `LOGFIRE_SEND_TO_LOGFIRE=true` and provide `LOGFIRE_TOKEN` or configured SDK
+credentials to enable it. Set `LOGFIRE_SEND_TO_LOGFIRE=if-token-present` to opt in when credentials
+are available. Set `LOGFIRE_SEND_TO_LOGFIRE=false` to disable Logfire export.
+The application propagates SDK configuration errors. Process settings take
+precedence over `.env`.
+
+Gradio usage analytics are disabled unless you set `GRADIO_ANALYTICS_ENABLED=True`.
+Separately configured OpenTelemetry exporter endpoints can also receive telemetry.
+Leave them unset for local-only logging. Model requests are independent of telemetry.
 
 ## Scope and Limitations
 
@@ -154,7 +166,7 @@ Before calling the planner, each route checks table availability, row counts and
 
 ## 🛠️ Tech Stack
 * **Orchestration:** Pydantic-AI
-* **Observability:** Logfire (Full Traceability)
+* **Observability:** Logfire with optional export
 * **Database:** aiosqlite (Async SQLite)
 * **Data Engine:** Pandas, NumPy
 * **Presentation:** python-pptx
@@ -172,15 +184,17 @@ Key modules:
 1. From Notebooks to Production Architecture
 The project started as a series of exploratory Jupyter Notebooks. The key challenge was transitioning to a Modular Multi-Agent System. By refactoring logic into discrete services (like service_layer.py and memory_manager.py), we achieved a strict Separation of Concerns, making the system testable and scalable beyond a single script.
 
-2. Strategic Tool Convergence: The "One Tool" Philosophy
-Rather than overwhelming the LLM with dozens of specialized tools, we opted for a Single-Tool Strategy via execute_python_analysis. This forced the Analyst agent to solve problems through verifiable code rather than relying on internal LLM knowledge, drastically reducing hallucinations and making the reasoning process transparent and auditable.
+2. Analyst tools
+The Analyst uses `execute_python_analysis` to explore hypotheses and `measure_table` for typed, reproducible measurements. Exploration alone cannot support a published quantitative claim.
 
 3. Scoped planning history
 Unrelated databases can have identical table and column names. The planner uses
 dataset-specific history unless the operator explicitly selects a refresh family.
 
-4. Handling Reasoning Model Constraints
-During integration with OpenAI's reasoning models, we identified that standard sampling parameters (like temperature) are deprecated for reasoning tasks. The system now dynamically sanitizes configuration settings based on the selected model to ensure clean, error-free execution in production environments.
+4. Model settings
+The CDO, Analyst and Critic default to `openrouter/auto`. Leave the role overrides
+unset to use that default. The application sets output token limits by role and
+leaves sampling parameters such as temperature to the provider.
 
 ## 🗺️ Strategic Roadmap: Path to Production
 
@@ -553,13 +567,17 @@ numeric strings preserve precision through JSON, review and publication.
 
 * Basic methods are row_count, filtered_count, missing_count, nonmissing_count, missing_percent,
   event_count, event_rate, sum, mean, median, min and max. Filters are an AND of up to eight
-  predicates. Comparisons use typed text, boolean, integer, decimal or float operands.
+  predicates. Comparisons use typed text, boolean, integer, decimal, float, date or datetime operands.
   Integer and float operands work on integer, float and mixed integer/float columns.
   Comparisons use the stored binary value of a float and preserve every integer digit,
   even beyond ±2^53. Other types require a matching operand type. Membership accepts
   up to sixteen literals of a single type.
-  Ordered comparisons require numbers. Only explicit missingness predicates match missing
+  Ordered comparisons accept numbers, dates and datetimes. Only explicit missingness predicates match missing
   values. An unknown conjunction excludes the row and is counted separately; false dominates unknown.
+* Use `date` for calendar dates such as `2026-12-22` and `datetime` for timestamps such as
+  `2026-12-22T09:30:00` or `2026-12-22T09:30:00+02:00`. The source and operands must
+  match in type and timezone awareness. Aware timestamps compare by UTC instant.
+  Date-like text stays text. A date does not match a timestamp at midnight.
 * The result records source and eligible rows, valid and missing/unknown observations, and
   a numerator and denominator when relevant. Missing percent uses all eligible rows. Event
   counts count observed positives. Known-outcome rates divide positives by known outcomes;
@@ -727,6 +745,8 @@ are limited to 160 characters. Integer and finite Decimal values use tagged stri
 preserve precision. Unsupported objects and nonfinite values are marked. The serialized
 summary has a 7,168-byte ceiling; oversize output requests a narrower summary. Truncation
 is explicit. The evidence catalog stores status, without copying structured payloads.
+The model provider can receive the bounded result, including raw cell values if the
+expression returns source rows. Size limits do not anonymize or aggregate the data.
 Local Python runs with the host process permissions and is suitable for trusted code.
 Use synthetic or authorized data and return only the aggregate needed for the question.
 Exploration can investigate methods beyond the deterministic catalog. Publication requires

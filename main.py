@@ -1,22 +1,22 @@
 import asyncio
 import argparse
 import logging
-from lib.mission_utils import completion_summary, mission_exit_code
+from lib.mission_utils import completion_summary, logfire_send_override, mission_exit_code
 import logfire
 from dotenv import load_dotenv
 from service_layer import run_analysis_pipeline
 
 async def main() -> int:
-    load_dotenv()
-    logging.getLogger("pydantic").setLevel(logging.ERROR)
-    logfire.configure()
-
     parser = argparse.ArgumentParser(description="Agentic Data Analyst — Executive Analysis.")
     # Generic 'source' instead of 'file_path'
     parser.add_argument("source", help="Path to dataset (.xlsx, .csv) OR Database URL (sqlite://...)")
     parser.add_argument("--sheet", help="Target sheet name")
     parser.add_argument("--refresh-family", help="Share planning history across compatible SQL or workbook refreshes")
     args = parser.parse_args()
+
+    load_dotenv()
+    logging.getLogger("pydantic").setLevel(logging.ERROR)
+    logfire.configure(send_to_logfire=logfire_send_override())
 
     # Detect if it's a SQL Connection String
     is_sql = "://" in args.source

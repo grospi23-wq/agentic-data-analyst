@@ -1,15 +1,19 @@
 import asyncio
-import gradio as gr
-import logfire
+import os
 import sys
 import time
-from dotenv import load_dotenv
-from service_layer import run_analysis_pipeline
-from lib.mission_utils import completion_summary, mission_exit_code
-from lib.ui_bridge import UIBridge, PhaseUpdate
 
-# Load environment and configure
+from dotenv import load_dotenv
+
+# Gradio has its own analytics setting, independent of Logfire.
 load_dotenv()
+os.environ.setdefault("GRADIO_ANALYTICS_ENABLED", "False")
+
+import gradio as gr
+import logfire
+from service_layer import run_analysis_pipeline
+from lib.mission_utils import completion_summary, logfire_send_override, mission_exit_code
+from lib.ui_bridge import UIBridge, PhaseUpdate
 
 PHASE_ICONS = {"running": "⏳", "done": "✅", "error": "❌"}
 PHASE_PROGRESS = {1: 0.1, 2: 0.2, 3: 0.4, 4: 0.6, 5: 0.8, 6: 0.9}
@@ -121,6 +125,11 @@ with gr.Blocks(title="Agentic Data Analyst", theme="soft") as demo:
         show_progress_on=file_output,
     )
 
-if __name__ == "__main__":
-    logfire.configure()
+
+def main() -> None:
+    logfire.configure(send_to_logfire=logfire_send_override())
     demo.launch()
+
+
+if __name__ == "__main__":
+    main()

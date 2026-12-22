@@ -5,8 +5,15 @@ UI and formatting utilities for mission orchestration.
 Extracted from missions.py to keep orchestration logic separate from presentation.
 """
 
+import os
+
 from lib.validation import VALIDATION_SCOPE
 from schema import CriticReport, MissionResult
+
+
+def logfire_send_override() -> bool | None:
+    """Keep credentials passive. None lets the SDK validate an explicit send mode."""
+    return None if os.getenv("LOGFIRE_SEND_TO_LOGFIRE") else False
 
 
 def format_rewrites(critic_report: CriticReport | None) -> str:
