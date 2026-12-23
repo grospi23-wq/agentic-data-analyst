@@ -1,7 +1,7 @@
 """Attempt-local aggregate evidence and the shared publication decision."""
 
 from collections import Counter
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 import hashlib
@@ -19,7 +19,9 @@ from lib.joins import JoinAudit
 from lib.measurements import GroupedResult, GroupRow, MeasurementError, MeasurementResult, MeasurementSpec, ScalarClaim, calculate, count_and_population
 from lib.population import Population, ROW_SCOPE, frame_digest
 from generated_modules.data_profiler import ProfilerReport
-from schema import AggregateClaim, AnalyticalObligation, AnalystOutput, ChartSpec, CriticReport, DraftObligation
+from schema import (
+    AggregateClaim, AnalyticalObligation, AnalystDraft, AnalystOutput, ChartSpec, CriticReport, DraftObligation,
+)
 
 Metric = str
 REFERENCE = re.compile(r"(?<!\[)\[\[([1-9][0-9]{0,5})\]\](?!\])")
@@ -269,6 +271,7 @@ class HistoricalAttemptEvidence:
     invalid_requests: Mapping[str, "InvalidRequest"]
     source_fingerprints: Mapping[str, str]
     replay_linkage: Mapping[str, str] = field(default_factory=dict)
+    original_draft_json: str | None = None
 
     def digest_payload(self) -> dict:
         """Complete deterministic JSON-serializable representation for attempt digest binding."""
@@ -279,6 +282,7 @@ class HistoricalAttemptEvidence:
             "invalid_requests": {key: req.digest_payload() for key, req in sorted(self.invalid_requests.items())},
             "source_fingerprints": dict(sorted(self.source_fingerprints.items())),
             "replay_linkage": dict(sorted(self.replay_linkage.items())),
+            "original_draft_json": self.original_draft_json,
         }
 
 
@@ -889,6 +893,16 @@ def _matches_recomputation(
     return True
 
 
+def verified_against_source(
+    records: Sequence[Evidence], ledger: EvidenceLedger, frames: dict[str, pd.DataFrame],
+) -> list[bool]:
+    """Per record: the source frames are intact and a fresh recomputation reproduces it exactly."""
+    if not records or _reconciled_frame_issues(ledger, frames):
+        return [False] * len(records)
+    recomputed: dict[MeasurementSpec, MeasurementResult | GroupedResult | None] = {}
+    return [_matches_recomputation(record, ledger, frames, recomputed) for record in records]
+
+
 def _safe_spec_label(spec: MeasurementSpec) -> str:
     """Identify a measurement contract structurally without exposing predicate or comparison operand values."""
     grain = "joined rows" if spec.population == "joined_rows" else "analytical rows"
@@ -1173,6 +1187,7 @@ class Attempt:
     issues: tuple[str, ...] | None = None
     error: str | None = None
     selected_evidence: tuple[str, ...] = ()
+    original_draft: AnalystDraft | None = None  # Analyst submission preserved when its selection was reconciled.
     draft_obligations: tuple[DraftObligation, ...] = ()
     revisions: list[dict] = field(default_factory=list)
     replay_summary: dict | None = None
@@ -1197,6 +1212,11 @@ class Attempt:
             if self.replay_summary is not None
             else {}
         )
+        original_draft_json = (
+            self.original_draft.model_dump_json()
+            if self.original_draft is not None
+            else None
+        )
         return HistoricalAttemptEvidence(
             attempt_number=attempt_number,
             attempt_id=self.evidence.attempt_id,
@@ -1204,6 +1224,7 @@ class Attempt:
             invalid_requests=MappingProxyType(dict(self.evidence.invalid_requests)),
             source_fingerprints=MappingProxyType(dict(self.evidence.source_fingerprints)),
             replay_linkage=MappingProxyType(linkage),
+            original_draft_json=original_draft_json,
         )
 
     @property
@@ -1248,8 +1269,9 @@ class Attempt:
     def digest(self) -> str:
         bindings = {key: r.fingerprint for key, r in self.evidence.records.items() if r.fingerprint}
         history_digest = [snap.digest_payload() for snap in self.evidence_history]
+        original = self.original_draft.model_dump_json() if self.original_draft is not None else None
         data = json.dumps(
-            [self.review_payload(), self.evidence.source_fingerprints, bindings, history_digest],
+            [self.review_payload(), self.evidence.source_fingerprints, bindings, history_digest, original],
             sort_keys=True, separators=(",", ":"),
         )
         return hashlib.sha256(data.encode()).hexdigest()

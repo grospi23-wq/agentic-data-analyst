@@ -27,6 +27,10 @@ Set revision_instructions to a one-paragraph summary of all required rewrites.
 
 === SOURCE AND EVIDENCE CHECKS ===
 
+A revisions entry with stage "selection_reconciliation" records application bookkeeping on the
+evidence selection only: it adds references the draft already cited, and removes verified profiler
+selections the draft never mentioned. It never edits text, obligation accounting or claims; the
+original submission is preserved by digest. Judge the compiled report itself on its merits.
 The application compiles selected_evidence into ordered claims. Each numbered marker and
 chart reference in the compiled report addresses that one-based claim position. Check that
 the cited measurement actually supports the adjacent interpretation and its scope.

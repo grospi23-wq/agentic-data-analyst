@@ -59,6 +59,7 @@ from lib.profile_payload import model_profile
 from lib.presentation import default_layout, resolve_layout, reviewed_sections
 from lib.report_compiler import CompilationError, compile_report, draft_catalog, unpublished_draft
 from lib.revision import apply_correction, correction_request, revision_diff
+from lib.selection import reconcile_selection
 from lib.validation import (
     Attempt, EvidenceLedger, HistoricalAttemptEvidence, Metric, ReplayTarget, Review, TextIssue, check_claims,
     immutable_blocker, render_claims, retry_review_context,
@@ -469,6 +470,12 @@ async def _shared_phase5_synthesis(
         try:
             initial_output = (await analyst_agent.run(prompt, deps=current)).output
             draft = AnalystDraft.model_validate(initial_output.model_dump())
+            stage = "Selection reconciliation"
+            submitted = draft
+            draft, reconciliation = reconcile_selection(submitted, attempt.evidence, deps.dfs)
+            if reconciliation is not None:
+                attempt.original_draft = submitted.model_copy(deep=True)
+                attempt.revisions.append({**reconciliation, "attempt": number})
             stage = "Aggregate validation"
             if last_draft is not None:
                 prior, ledger = last_draft
