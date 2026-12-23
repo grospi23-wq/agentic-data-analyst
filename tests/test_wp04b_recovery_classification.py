@@ -273,19 +273,34 @@ async def test_failure_diagnostics_omit_predicate_values_while_retry_context_pre
     assert len(prompts) == 3
     diag3 = json.loads(prompts[2].split("Previous decision and diagnostics:\n")[1].split("\n\nPrevious attempt:")[0])
     failures_text = "\n".join(diag3["check_failures"])
-    assert "Missing required measurement" in failures_text and "filtered on tag ne" in failures_text
     assert "Required measurement failed" in failures_text and "filtered on tag eq" in failures_text
     assert "[difference]" in failures_text
     for secret in (secret_filter, secret_event, secret_group):
         assert secret not in failures_text
+        assert secret not in json.dumps(diag3)
+    # Direct check_claims verification: Missing required measurement diagnostics also omit secret filter values.
+    missing_ctx = context(pd.DataFrame({"team": ["East", "West"], "amount": [2, 5], "tag": ["A", "B"]}), "Sales")
+    ok_row = await measure(missing_ctx, "row_count", table="Sales")
+    missing_spec = json.dumps({
+        "method": "filtered_count", "population": "analytical_rows",
+        "filters": [pred("tag", "ne", "text", secret_filter)], "column": None,
+        "event": None, "denominator_policy": None, "second_column": None, "grouping": None, "table": "Sales",
+    })
+    missing_issues = check_claims(
+        compile_report(draft_for(ok_row["report_refs"][0], "Count"), missing_ctx.deps.evidence),
+        missing_ctx.deps.evidence, missing_ctx.frames, {missing_spec},
+    )
+    assert any("Missing required measurement" in i and "filtered on tag ne" in i for i in missing_issues)
+    assert all(secret_filter not in i for i in missing_issues)
     # Attempt 3's terminal undefined diagnostic also omits secret operand values in result['reason'].
     assert result["reason"].startswith("Required measurement is undefined")
     assert "filtered on tag eq" in result["reason"] and "event tag eq" in result["reason"]
     for secret in (secret_filter, secret_event, secret_group):
         assert secret not in result["reason"]
-    # Authorized retry context STILL preserves full canonical specs (including operand values) for replay.
+    # Authorized retry context STILL preserves full canonical specs (replayed in Current evidence; failed in repeat).
     repeat_block = prompts[2].split("Measurements to repeat in this attempt: ")[1].split("\nCurrent evidence:")[0]
-    assert secret_filter in repeat_block
+    current_block = prompts[2].split("\nCurrent evidence:\n")[1]
+    assert secret_filter in current_block
     assert secret_event in repeat_block
     assert secret_group in repeat_block
 
@@ -448,10 +463,10 @@ async def test_missing_required_measurement_on_retry_is_diagnosed_and_recovers(s
 
     async def analyst(prompt, *, deps):
         prompts.append(prompt)
-        if len(prompts) in {1, 3}:
+        if len(prompts) == 1:
             row = await measure(SimpleNamespace(deps=deps), "sum", table="Sales", column="amount")
             return SimpleNamespace(output=draft_for(row["report_refs"][0], "Total amount"))
-        # Attempt 2 omits the required sum(amount) measurement.
+        # Attempt 2 does not re-call sum(amount); deterministic replay already recomputed it locally.
         return SimpleNamespace(output=report_for(row_key(deps)))
 
     critic_calls = 0
@@ -468,10 +483,22 @@ async def test_missing_required_measurement_on_retry_is_diagnosed_and_recovers(s
     runtime.analyst.side_effect = analyst
     runtime.critic.side_effect = critic
     result = await run_route("csv", sources)
-    assert runtime.analyst.await_count == 3 and critic_calls == 2
+    assert runtime.analyst.await_count == 2 and critic_calls == 2
     assert result["presentation_status"] == "generated", result["reason"]
-    diag3 = json.loads(prompts[2].split("Previous decision and diagnostics:\n")[1].split("\n\nPrevious attempt:")[0])
-    assert any(f.startswith("Missing required measurement") and "sum(amount)" in f for f in diag3["check_failures"])
+    assert result["measurement_replay"][0]["replayed"] == 1
+    assert result["measurement_replay"][0]["computed"] == 1
+    # Direct verification: check_claims still diagnoses genuinely missing required measurements.
+    missing_ctx = context(pd.DataFrame({"amount": [2, 5]}), "Sales")
+    ok = await measure(missing_ctx, "row_count", table="Sales")
+    missing_metric = json.dumps({
+        "method": "sum", "population": "analytical_rows", "filters": [], "column": "amount",
+        "event": None, "denominator_policy": None, "second_column": None, "grouping": None, "table": "Sales",
+    })
+    issues = check_claims(
+        compile_report(draft_for(ok["report_refs"][0], "Count"), missing_ctx.deps.evidence),
+        missing_ctx.deps.evidence, missing_ctx.frames, {missing_metric},
+    )
+    assert any(f.startswith("Missing required measurement") and "sum(amount)" in f for f in issues)
 
 
 async def test_mid_attempt_source_mutation_during_correction_terminates_after_attempt_one(sources, runtime):

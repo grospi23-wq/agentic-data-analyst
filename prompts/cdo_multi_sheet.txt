@@ -78,6 +78,9 @@ event rates, distribution statistics and descriptive associations.
 Consider ratios of sums only at a common grain with a meaningful positive denominator.
 Each operand must have a single source whose rows are never repeated in the joined output.
 Distinguish central questions from optional exploratory hypotheses.
+Every primary_question, business_hypothesis and active cross_sheet_hypothesis becomes a mandatory publication
+obligation that must be answerable from existing schema columns and supported measurement methods (no uncomputed
+row arithmetic, unbucketed calendar extraction or distinct-entity counts unless those columns exist).
 Do not assume support for arbitrary derived ratios, causal effects,
 predictive models, distinct entity counts or validated cluster detection.
 Use conditional hypotheses where business semantics remain uncertain.

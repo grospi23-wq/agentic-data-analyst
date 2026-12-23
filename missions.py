@@ -8,6 +8,7 @@ Maintains backward compatibility for tests via function aliases.
 
 import asyncio
 from contextlib import asynccontextmanager
+from dataclasses import replace
 import json
 import pickle
 import logfire
@@ -38,6 +39,7 @@ from agents import (
     multi_orchestrator_agent,
     load_prompt,
     get_execution_backend,
+    replay_required_measurements,
 )
 from memory_schema import (
     AnalystMemoryStore,
@@ -58,7 +60,7 @@ from lib.presentation import default_layout, resolve_layout, reviewed_sections
 from lib.report_compiler import CompilationError, compile_report, draft_catalog, unpublished_draft
 from lib.revision import apply_correction, correction_request, revision_diff
 from lib.validation import (
-    Attempt, EvidenceLedger, Metric, Review, TextIssue, check_claims,
+    Attempt, EvidenceLedger, HistoricalAttemptEvidence, Metric, ReplayTarget, Review, TextIssue, check_claims,
     immutable_blocker, render_claims, retry_review_context,
 )
 from execution_backend import CodeExecutionBackend
@@ -283,6 +285,70 @@ def _schema_context(
     return "\n".join(lines)
 
 
+def _outstanding_obligations(previous: Attempt, decision: CriticReport | None) -> list[str]:
+    """Identify original obligation_ids omitted, unresolved, infeasible, or Critic-flagged."""
+    expected = [ob.obligation_id for ob in previous.obligations]
+    if not expected:
+        return []
+    expected_set = set(expected)
+    outstanding: set[str] = set()
+    if previous.report is not None and previous.report.obligations:
+        by_id = {item.obligation_id: item for item in previous.report.obligations}
+        for ob_id in expected:
+            item = by_id.get(ob_id)
+            if item is None or item.status != "answered":
+                outstanding.add(ob_id)
+    elif previous.draft_obligations:
+        by_id = {item.obligation_id: item for item in previous.draft_obligations}
+        for ob_id in expected:
+            item = by_id.get(ob_id)
+            if item is None or item.status != "answered":
+                outstanding.add(ob_id)
+    else:
+        outstanding.update(expected)
+    if decision is not None:
+        for finding in decision.findings:
+            if finding.finding_type in {"omitted_obligation", "inadequate_obligation_evidence"}:
+                affected = finding.affected_insight.strip()
+                if affected in expected_set:
+                    outstanding.add(affected)
+    return [ob_id for ob_id in expected if ob_id in outstanding]
+
+
+def _unrepaired_invalid_summary(ledger: EvidenceLedger) -> list[dict]:
+    """Summarize required invalid requests still awaiting an explicit model choice."""
+    items = []
+    for key, request in ledger.invalid_requests.items():
+        if request.original.required and request.corrected_by is None:
+            items.append({
+                "evidence_id": key,
+                "table": request.original.table,
+                "reason": request.original.reason,
+                "allowed_correction_count": len(request.original.repair_options),
+            })
+    return items
+
+
+def _compact_replay_diagnostic(summary: dict) -> dict:
+    """Keep retry diagnostics concise while surfacing replay counts and any non-computed issues."""
+    compact = {
+        key: summary[key]
+        for key in (
+            "attempt", "replayed", "computed", "undefined", "failed",
+            "duplicates_deduplicated", "unrepaired_invalid_skipped",
+            "source_incompatible", "malformed_specs", "calculation_failed",
+        )
+    }
+    non_computed = [
+        {k: v for k, v in entry.items() if k != "historical_evidence_ids"}
+        for entry in summary["entries"]
+        if entry["status"] != "computed"
+    ]
+    if non_computed:
+        compact["non_computed_entries"] = non_computed
+    return compact
+
+
 async def _shared_phase5_synthesis(
     deps: AnalystDeps,
     combined_reports: Dict[str, ProfilerReport],
@@ -301,6 +367,9 @@ async def _shared_phase5_synthesis(
     # Only round-trip process-owned, freshly loaded frames. Pandas deep copies share object cells.
     snapshot = pickle.dumps(deps.dfs, protocol=pickle.HIGHEST_PROTOCOL)
     required_measurements: set[Metric] = set()
+    required_replay_targets: dict[tuple[Metric, bool, str | None], ReplayTarget] = {}
+    evidence_history: list[HistoricalAttemptEvidence] = []
+    pending_duplicates = 0
     missing_profile = any(plan.should_profile and plan.sheet_name not in profiles for plan in strategy.per_sheet_plans)
     pre_attempt = Attempt(primary_questions=tuple(strategy.primary_questions),
                           business_hypothesis=strategy.business_hypothesis,
@@ -325,6 +394,8 @@ async def _shared_phase5_synthesis(
         if previous is not None:
             attempt.evidence.invalid_requests = previous.evidence.invalid_requests.copy()
             attempt.revisions = previous.revisions.copy()
+            attempt.replay_history = previous.replay_history.copy()
+            attempt.evidence_history = tuple(evidence_history)
         attempt.evidence.join_audits = deps.evidence.join_audits.copy()
         attempt.evidence.populations = deps.evidence.populations.copy()
         attempt.evidence.source_fingerprints = deps.evidence.source_fingerprints.copy()
@@ -337,6 +408,26 @@ async def _shared_phase5_synthesis(
                                           source_fingerprints=attempt.evidence.source_fingerprints.copy(),
                                           join_audits=attempt.evidence.join_audits.copy())
         attempt.evidence.add_profiles(combined_reports, deps.dfs)
+        if previous is not None:
+            ordered_targets = tuple(sorted(
+                required_replay_targets.values(),
+                key=lambda t: (t.spec_json, t.legacy, t.source_fingerprint or ""),
+            ))
+            replay_summary = await asyncio.to_thread(
+                replay_required_measurements,
+                current,
+                attempt.evidence,
+                ordered_targets,
+                attempt_number=number,
+                duplicates_deduplicated=pending_duplicates,
+            )
+            attempt.replay_summary = replay_summary
+            attempt.replay_history.append(replay_summary)
+            if (pre_retry_blocker := immutable_blocker(attempt.evidence, deps.dfs, required_measurements, missing_profile)) is not None:
+                attempt.issues = (pre_retry_blocker,)
+                if bridge:
+                    await bridge.emit(5, "Synthesis", "error", attempt.publication_blocker() or pre_retry_blocker)
+                return attempt
         prompt = initial + "\nSource row populations: " + json.dumps(attempt.review_payload()["populations"])
         prompt += "\nRequired analytical obligations: " + json.dumps(attempt.review_payload()["obligations"])
         if attempt.evidence.join_audits:
@@ -345,17 +436,30 @@ async def _shared_phase5_synthesis(
                        "Current join audits: " + json.dumps(attempt.review_payload()["join_audits"]))
         if previous is not None:
             decision = previous.paired_decision()
-            diagnostics = {
+            diagnostics: dict = {
                 "failure": previous.error,
                 "check_failures": list(previous.issues) if previous.issues is not None else None,
                 "decision": decision.model_dump() if decision else None,
             }
+            if attempt.replay_summary is not None:
+                diagnostics["measurement_replay"] = _compact_replay_diagnostic(attempt.replay_summary)
+            outstanding = _outstanding_obligations(previous, decision)
+            if outstanding:
+                diagnostics["outstanding_obligations"] = outstanding
+            unrepaired = _unrepaired_invalid_summary(attempt.evidence)
+            if unrepaired:
+                diagnostics["unrepaired_invalid_requests"] = unrepaired
             prompt += "\n" + pb.build_retry_prompt(
                 _ANALYST_RETRY_TEMPLATE,
                 json.dumps(diagnostics),
                 json.dumps(retry_review_context(previous, attempt)),
             )
-        repeat = [json.loads(key) for key in sorted(required_measurements)]
+        current_required = attempt.evidence.required_records()
+        repeat = [
+            json.loads(key) for key in sorted(required_measurements)
+            if (rec := current_required.get(key)) is None
+            or (rec.status != "computed" and rec.ratio_limitation() is None)
+        ]
         prompt += "\nMeasurements to repeat in this attempt: " + json.dumps(repeat)
         prompt += "\nCurrent evidence:\n" + json.dumps(draft_catalog(attempt.evidence))
         if bridge:
@@ -424,6 +528,16 @@ async def _shared_phase5_synthesis(
                               blocker or "Critic approved and scoped aggregate checks passed.")
         if not blocker or terminal is not None:
             return attempt
+        evidence_history.append(attempt.snapshot_evidence(number))
+        attempt_targets, pending_duplicates = attempt.evidence.required_replay_targets()
+        for target in attempt_targets:
+            identity = target.identity_key()
+            existing = required_replay_targets.get(identity)
+            if existing is None:
+                required_replay_targets[identity] = target
+            else:
+                merged_ids = tuple(dict.fromkeys((*existing.historical_evidence_ids, *target.historical_evidence_ids)))
+                required_replay_targets[identity] = replace(existing, historical_evidence_ids=merged_ids)
         required_measurements.update(attempt.evidence.requested_measurements())
         if draft is not None:
             last_draft = (draft, attempt.evidence)
@@ -723,6 +837,7 @@ async def _mission(route: MissionRoute, source: str | Path, target_sheet: str | 
             attempt = await _relational_analysis(discovery, deps, expected, result, bridge, manager, refresh_family)
 
         result["revision_history"] = attempt.revisions
+        result["measurement_replay"] = attempt.replay_history
         artifact = None
         if attempt.publication_blocker() is None:
             strategy = result["strategy"]

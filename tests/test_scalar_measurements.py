@@ -562,14 +562,34 @@ async def test_repaired_contract_stays_mandatory_after_critic_retry(retry, sourc
     runtime.critic.side_effect = critic
     runtime.analyst.side_effect = analyst
     result = await run_route("one", sources)
-    assert result["critic_decision"] == ("approved" if retry == "fresh" else "unavailable")
-    assert runtime.critic.await_count == (2 if retry == "fresh" else 1)
+    # Deterministic replay preserves the validated 'known' contract into Attempt 2; adding 'other_policy'
+    # alongside the replayed 'known' check still keeps 'known' freshly verified and audited.
+    replayed_ok = retry in {"fresh", "other_policy"}
+    assert result["critic_decision"] == ("approved" if replayed_ok else "unavailable")
+    assert runtime.critic.await_count == (2 if replayed_ok else 1)
     first_review = json.loads(runtime.critic.await_args_list[0].args[0])
     assert first_review["check_failures"] == []
     last_review = runtime.validate.call_args.args[0].review_payload()
     assert last_review["invalid_measurement_requests"] == first_review["invalid_measurement_requests"]
-    if retry == "fresh":
+    assert any(
+        r["source"] == "measurement" and r["origin"] == "replay"
+        and r["spec"] and r["spec"]["denominator_policy"] == "known"
+        for r in last_review["evidence"].values()
+    )
+    if replayed_ok:
         assert result["presentation_status"] == "generated" and runtime.critic.await_count == 2
+        if retry == "other_policy":
+            # Without the replayed 'known' record in the ledger, check_claims still rejects substituting another policy.
+            from lib.measurements import MeasurementSpec
+            from lib.validation import check_claims
+            ctx_direct = context(pd.DataFrame({"amount": [2, 5]}), "Sales")
+            alt = await measure(ctx_direct, "event_rate", table="Sales", event=event, denominator_policy="all_eligible")
+            required_known = MeasurementSpec.model_validate(first_review["report"]["claims"][0]["spec"]).model_dump_json()
+            direct_issues = check_claims(report_for(alt["claim"]), ctx_direct.deps.evidence, ctx_direct.frames, {required_known})
+            assert any(
+                issue.startswith("Missing required measurement") and "known event outcomes" in issue
+                for issue in direct_issues
+            )
     else:
         assert result["validation_status"] == "failed" and result["pptx_path"] is None
         runtime.presentation.assert_not_called()

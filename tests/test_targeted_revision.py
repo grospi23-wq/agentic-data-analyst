@@ -110,8 +110,35 @@ async def test_disclosure_never_waives_a_question_or_subsequent_measurement(retr
     runtime.critic.side_effect = critic
     result = await run_route("csv", zero_group)
     runtime.correction.assert_not_called()
-    assert bool(result["pptx_path"]) == (retry == "repeat"), result["reason"]
-    assert runtime.critic.await_count == {"repeat": 2, "unsupported": 0, "rejected": 4}.get(retry, 1)
+    # Deterministic replay recomputes Attempt 1's mandatory zero-denominator ratio and preserves its
+    # mandatory disclosure on Attempt 2; unresolved questions (unsupported) and Critic rejections still block.
+    replayed_disclosed = retry in {"repeat", "omit", "optional", "other_scale"}
+    assert bool(result["pptx_path"]) == replayed_disclosed, result["reason"]
+    assert runtime.critic.await_count == {"unsupported": 0, "rejected": 4}.get(retry, 2)
+    if replayed_disclosed:
+        assert "full group ranking is unavailable" in result["narrative"]
+        assert result["measurement_replay"][0]["undefined"] == 1
+        # Without the replayed mandatory percent ratio in the ledger, check_claims still rejects omission/downgrade/swap.
+        if retry != "repeat":
+            ctx_direct = context(pd.read_csv(zero_group["csv"]), "Sales")
+            if retry == "optional":
+                await group_ratio(ctx_direct.deps, required=False, scale="percent")
+            elif retry == "other_scale":
+                await group_ratio(ctx_direct.deps, required=True, scale="ratio")
+            ok = await measure(ctx_direct, "row_count", table="Sales")
+            attempt_final = runtime.validate.call_args.args[0]
+            percent_metric = next(
+                r.metric() for r in attempt_final.evidence.records.values()
+                if r.source == "measurement" and r.spec and r.spec.method == "ratio_of_sums" and r.spec.ratio_scale == "percent"
+            )
+            direct_issues = validation.check_claims(
+                compile_report(draft_for(ok["report_refs"][0]), ctx_direct.deps.evidence),
+                ctx_direct.deps.evidence, ctx_direct.frames, {percent_metric},
+            )
+            assert any(
+                issue.startswith("Missing required measurement") and "ratio of sums" in issue and "percent" in issue
+                for issue in direct_issues
+            )
 
 
 @pytest.mark.parametrize("outcome", ["success", "invalid_output", "tool", "rate_limit", "server", "timeout"])

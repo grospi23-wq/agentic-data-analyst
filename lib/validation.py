@@ -8,6 +8,7 @@ import hashlib
 import json
 import math
 import re
+from types import MappingProxyType
 from typing import Literal
 from uuid import uuid4
 
@@ -244,6 +245,54 @@ def _group_key(columns: tuple[str, ...], row: GroupRow) -> str:
                      for column, key in zip(columns, row.key, strict=True))
 
 
+ReplayFailureKind = Literal["malformed_spec", "source_incompatible", "calculation_failed"]
+
+
+@dataclass(frozen=True)
+class ReplayTarget:
+    """Canonical specification, presentation mode, historical source fingerprint, and source evidence IDs."""
+    spec_json: Metric
+    legacy: bool = False
+    source_fingerprint: str | None = None
+    historical_evidence_ids: tuple[str, ...] = ()
+
+    def identity_key(self) -> tuple[Metric, bool, str | None]:
+        return (self.spec_json, self.legacy, self.source_fingerprint)
+
+
+@dataclass(frozen=True)
+class HistoricalAttemptEvidence:
+    """Immutable application-owned snapshot of one prior attempt's complete evidence ledger."""
+    attempt_number: int
+    attempt_id: str
+    records: Mapping[str, "Evidence"]
+    invalid_requests: Mapping[str, "InvalidRequest"]
+    source_fingerprints: Mapping[str, str]
+    replay_linkage: Mapping[str, str] = field(default_factory=dict)
+
+    def digest_payload(self) -> dict:
+        """Complete deterministic JSON-serializable representation for attempt digest binding."""
+        return {
+            "attempt_number": self.attempt_number,
+            "attempt_id": self.attempt_id,
+            "records": {key: rec.digest_payload() for key, rec in sorted(self.records.items())},
+            "invalid_requests": {key: req.digest_payload() for key, req in sorted(self.invalid_requests.items())},
+            "source_fingerprints": dict(sorted(self.source_fingerprints.items())),
+            "replay_linkage": dict(sorted(self.replay_linkage.items())),
+        }
+
+
+def _same_measurement_outcome(left: "Evidence", right: "Evidence") -> bool:
+    return (
+        left.status == right.status
+        and left.table == right.table
+        and left.spec == right.spec
+        and left.result == right.result
+        and left.fingerprint == right.fingerprint
+        and left.reason == right.reason
+    )
+
+
 @dataclass(frozen=True)
 class Evidence:
     source: Literal["profiler", "measurement", "python"]
@@ -261,6 +310,35 @@ class Evidence:
     reason: str | None = None
     attempt_id: str | None = None
     repair_options: tuple[MeasurementSpec, ...] = ()
+    origin: Literal["profiler", "tool", "replay"] | None = None
+    legacy_count: bool = False
+    replay_failure_kind: ReplayFailureKind | None = None
+
+    def is_legacy_count(self) -> bool:
+        return self.legacy_count or (self.source == "measurement" and self.numerator is not None)
+
+    def digest_payload(self) -> dict:
+        """Complete deterministic JSON-serializable representation for internal integrity hashing."""
+        return {
+            "source": self.source,
+            "status": self.status,
+            "table": self.table,
+            "missing_column": self.missing_column,
+            "numerator": self.numerator,
+            "denominator": self.denominator,
+            "scalar": self.scalar,
+            "spec": self.spec.model_dump(mode="json") if self.spec is not None else None,
+            "result": self.result.model_dump(mode="json") if self.result is not None else None,
+            "fingerprint": self.fingerprint,
+            "required": self.required,
+            "invalid_key": self.invalid_key,
+            "reason": self.reason,
+            "attempt_id": self.attempt_id,
+            "repair_options": [opt.model_dump(mode="json") for opt in self.repair_options],
+            "origin": self.origin,
+            "legacy_count": self.legacy_count,
+            "replay_failure_kind": self.replay_failure_kind,
+        }
 
     def metric(self) -> Metric:
         if self.spec is not None:
@@ -321,6 +399,14 @@ class InvalidRequest:
             "corrected_spec": self.corrected_spec.model_dump(mode="json") if self.corrected_spec else None,
         }
 
+    def digest_payload(self) -> dict:
+        """Complete deterministic JSON-serializable representation for internal integrity hashing."""
+        return {
+            "original": self.original.digest_payload(),
+            "corrected_by": self.corrected_by,
+            "corrected_spec": self.corrected_spec.model_dump(mode="json") if self.corrected_spec is not None else None,
+        }
+
 
 @dataclass
 class EvidenceLedger:
@@ -357,14 +443,20 @@ class EvidenceLedger:
     def add(self, record: Evidence) -> str:
         if not isinstance(self.records, dict):
             raise RuntimeError("Only the attempt's evidence writer can issue records.")
-        record = replace(record, attempt_id=self.attempt_id,
-                         fingerprint=record.fingerprint or self.source_fingerprints.get(record.table))
+        origin = record.origin or ("profiler" if record.source == "profiler" else "tool")
+        # Never backfill a failed replay record with the current source fingerprint; preserve provenance mismatch/absence.
+        fingerprint = (
+            record.fingerprint
+            if origin == "replay" and record.status == "failed"
+            else (record.fingerprint or self.source_fingerprints.get(record.table))
+        )
+        record = replace(record, attempt_id=self.attempt_id, origin=origin, fingerprint=fingerprint)
         key = f"{record.key_prefix()}{len(self.records) + 1}"
         self.records[key] = record
         if record.source == "measurement":
             if record.status == "invalid":
                 self.invalid_requests[key] = InvalidRequest(record)
-            elif record.spec is not None:
+            elif record.spec is not None and record.origin != "replay":
                 for original_id, request in self.invalid_requests.items():
                     if (request.corrected_by is None and (record.required or not request.original.required)
                             and record.spec in request.original.repair_options):
@@ -378,6 +470,49 @@ class EvidenceLedger:
                          if request.original.required and request.corrected_spec is not None)
         return contracts
 
+    def required_replay_targets(self) -> tuple[tuple[ReplayTarget, ...], int]:
+        """Collect deduplicated required measurement replay targets bound to historical source fingerprints."""
+        grouped: dict[tuple[Metric, bool, str | None], list[str]] = {}
+        duplicates = 0
+        for key, record in self.records.items():
+            if record.source != "measurement" or not record.required or record.spec is None:
+                continue
+            fp = record.fingerprint or self.source_fingerprints.get(record.table)
+            identity = (record.metric(), record.is_legacy_count(), fp)
+            if identity in grouped:
+                duplicates += 1
+                if key not in grouped[identity]:
+                    grouped[identity].append(key)
+            else:
+                grouped[identity] = [key]
+        for request in self.invalid_requests.values():
+            if (request.original.required and request.corrected_by is not None
+                    and request.corrected_spec is not None
+                    and request.corrected_spec in request.original.repair_options):
+                corr_rec = self.records.get(request.corrected_by)
+                fp = (
+                    corr_rec.fingerprint
+                    if corr_rec is not None and corr_rec.fingerprint is not None
+                    else request.original.fingerprint or self.source_fingerprints.get(request.corrected_spec.table)
+                )
+                identity = (request.corrected_spec.model_dump_json(), False, fp)
+                ids = grouped.setdefault(identity, [])
+                if request.corrected_by not in ids:
+                    ids.append(request.corrected_by)
+        targets = tuple(
+            ReplayTarget(
+                spec_json=spec_json,
+                legacy=legacy,
+                source_fingerprint=fp,
+                historical_evidence_ids=tuple(ids),
+            )
+            for (spec_json, legacy, fp), ids in sorted(
+                grouped.items(),
+                key=lambda item: (item[0][0], item[0][1], item[0][2] or ""),
+            )
+        )
+        return targets, duplicates
+
     def required_records(self) -> dict[Metric, Evidence]:
         measured: dict[Metric, Evidence] = {}
         conflicting = set()
@@ -386,7 +521,7 @@ class EvidenceLedger:
                     or record.attempt_id != self.attempt_id or not key.startswith(record.key_prefix())):
                 continue
             metric = record.metric()
-            if metric in measured and measured[metric] != record:
+            if metric in measured and not _same_measurement_outcome(measured[metric], record):
                 conflicting.add(metric)
             measured[metric] = record
         # A limitation cannot discharge contradictory results for the same obligation.
@@ -406,6 +541,8 @@ class EvidenceLedger:
             public = vars(item).copy()
             del public["fingerprint"]
             del public["repair_options"]  # Reviewed separately with the original request and its correction.
+            del public["legacy_count"]
+            del public["replay_failure_kind"]
             for name in ("spec", "result"):
                 model = getattr(item, name)
                 public[name] = model.model_dump(mode="json") if model else None
@@ -434,13 +571,50 @@ class EvidenceLedger:
                 self.add(Evidence("profiler", "computed", name, column, count, rows, spec=spec, result=result))
 
 
+def _claim_matches_record(claim: dict, old_key: str, record: Evidence) -> str | None:
+    """Return the exact historical report_ref if claim faithfully matches record, else None."""
+    from lib.report_compiler import evidence_ref, report_refs
+
+    refs = report_refs(old_key, record)
+    if not refs or record.spec is None or record.result is None:
+        return None
+    if "spec" in claim and "result" in claim:
+        if (len(refs) == 1
+                and claim.get("spec") == record.spec.model_dump(mode="json")
+                and claim.get("result") == record.result.model_dump(mode="json")):
+            return refs[0]
+        return None
+    unit = claim.get("unit")
+    if (unit in {"count", "percent"}
+            and claim.get("table") == record.table
+            and claim.get("population") == record.spec.population
+            and claim.get("missing_column") == record.missing_column
+            and claim.get("numerator") == record.numerator
+            and claim.get("denominator") == record.denominator
+            and record.numerator is not None
+            and record.denominator is not None):
+        if unit == "percent" and record.denominator == 0:
+            return None
+        expected_value = record.numerator if unit == "count" else round(100 * record.numerator / record.denominator, 2)
+        if claim.get("value") != expected_value:
+            return None
+        ref = f"{evidence_ref(old_key)}:{unit}"
+        if ref in refs:
+            return ref
+    return None
+
+
 def retry_review_context(previous: "Attempt", current: "Attempt") -> dict:
     """Project the previous review for the retry prompt; Attempt.review_payload() itself is unchanged.
 
     Historical populations and join audits are omitted only when identical to the current ones.
-    Historical profiler records whose payload (ignoring ID and attempt binding) exactly equals exactly one
-    current profiler record are replaced by explicit historical-to-current ID and report_ref mappings.
-    Every other record, including all measurements, is retained. Historical IDs are context only, never citable.
+    Historical computed profiler and measurement records whose payload (ignoring ID, attempt binding
+    and execution origin) and source fingerprint unambiguously match exactly one current computed
+    record with identical report_ref presentation are replaced by explicit historical-to-current ID
+    and report_ref mappings. Compiled report.claims entries backed by unambiguously mapped records
+    are compacted to current-evidence pointers. Every unmatched, ambiguous, failed, invalid,
+    undefined, optional, or changed-fingerprint record is retained. Historical IDs are context only,
+    never citable.
     """
     from lib.report_compiler import report_refs
 
@@ -449,46 +623,133 @@ def retry_review_context(previous: "Attempt", current: "Attempt") -> dict:
     omitted = [key for key in ("populations", "join_audits") if old[key] == new[key]]
     for key in omitted:
         del context[key]
+
     def canon(item: dict) -> str:
-        return json.dumps({k: v for k, v in item.items() if k != "attempt_id"}, sort_keys=True)
-    index: dict[str, list[str]] = {}
+        return json.dumps(
+            {k: v for k, v in item.items() if k not in {"attempt_id", "origin"}},
+            sort_keys=True,
+        )
+
+    old_ledger = getattr(previous, "evidence", None)
+    new_ledger = getattr(current, "evidence", None)
+    old_records = getattr(old_ledger, "records", None)
+    new_records = getattr(new_ledger, "records", None)
+    has_ledgers = old_records is not None and new_records is not None
+
+    index: dict[tuple[str, str | None], list[str]] = {}
     for key, item in new["evidence"].items():
-        if item["source"] == "profiler":
-            index.setdefault(canon(item), []).append(key)
-    mapping, kept = {}, {}
-    old_records = getattr(getattr(previous, "evidence", None), "records", None)
-    new_records = getattr(getattr(current, "evidence", None), "records", None)
+        if item.get("source") not in {"profiler", "measurement"} or item.get("status") != "computed":
+            continue
+        fingerprint = None
+        if has_ledgers:
+            rec = new_records.get(key)
+            if (rec is None or rec.attempt_id != new_ledger.attempt_id
+                    or not key.startswith(rec.key_prefix())
+                    or rec.fingerprint is None
+                    or rec.fingerprint != new_ledger.source_fingerprints.get(rec.table)
+                    or not report_refs(key, rec)):
+                continue
+            fingerprint = rec.fingerprint
+        index.setdefault((canon(item), fingerprint), []).append(key)
+
+    profiler_mapping: dict[str, str] = {}
+    profiler_ref_mapping: dict[str, str] = {}
+    measurement_mapping: dict[str, str] = {}
+    measurement_ref_mapping: dict[str, str] = {}
+    kept: dict[str, dict] = {}
+
     for key, item in old["evidence"].items():
-        match = index.get(canon(item), []) if item["source"] == "profiler" else []
-        if len(match) == 1:
-            mapping[key] = match[0]
+        source = item.get("source")
+        eligible = source in {"profiler", "measurement"} and item.get("status") == "computed"
+        matched_target: str | None = None
+        matched_ref_pairs: list[tuple[str, str]] = []
+        if eligible:
+            if has_ledgers:
+                old_rec = old_records.get(key)
+                old_refs = report_refs(key, old_rec) if old_rec is not None else []
+                if old_rec is not None and old_rec.fingerprint is not None and old_refs:
+                    matches = index.get((canon(item), old_rec.fingerprint), [])
+                    if len(matches) == 1:
+                        candidate = matches[0]
+                        new_rec = new_records.get(candidate)
+                        new_refs = report_refs(candidate, new_rec) if new_rec is not None else []
+                        if (len(old_refs) == len(new_refs)
+                                and [r.split(":")[2:] for r in old_refs] == [r.split(":")[2:] for r in new_refs]):
+                            matched_target = candidate
+                            matched_ref_pairs = list(zip(old_refs, new_refs))
+            else:
+                matches = index.get((canon(item), None), [])
+                if len(matches) == 1:
+                    matched_target = matches[0]
+
+        if matched_target is not None:
+            if source == "profiler":
+                profiler_mapping[key] = matched_target
+                profiler_ref_mapping.update(matched_ref_pairs)
+            else:
+                measurement_mapping[key] = matched_target
+                measurement_ref_mapping.update(matched_ref_pairs)
         else:
             if old_records is not None and key in old_records:
                 refs = report_refs(key, old_records[key])
                 kept[key] = {**item, "historical_report_refs": refs} if refs else item
             else:
                 kept[key] = item
-    ref_mapping: dict[str, str] = {}
-    if old_records is not None and new_records is not None:
-        for old_key, new_key in mapping.items():
-            old_rec, new_rec = old_records.get(old_key), new_records.get(new_key)
-            if old_rec is not None and new_rec is not None:
-                old_refs, new_refs = report_refs(old_key, old_rec), report_refs(new_key, new_rec)
-                if len(old_refs) == len(new_refs):
-                    ref_mapping.update(zip(old_refs, new_refs))
+
+    all_id_mapping = {**profiler_mapping, **measurement_mapping}
+    all_ref_mapping = {**profiler_ref_mapping, **measurement_ref_mapping}
+    report = context.get("report")
+    if has_ledgers and isinstance(report, dict) and isinstance(report.get("claims"), list) and report["claims"]:
+        compacted_claims = []
+        for idx, claim in enumerate(report["claims"], 1):
+            replaced = None
+            if isinstance(claim, dict):
+                old_key = claim.get("evidence_id")
+                new_key = all_id_mapping.get(old_key) if isinstance(old_key, str) else None
+                old_rec = old_records.get(old_key) if isinstance(old_key, str) else None
+                if new_key is not None and old_rec is not None:
+                    old_ref = _claim_matches_record(claim, old_key, old_rec)
+                    new_ref = all_ref_mapping.get(old_ref) if old_ref is not None else None
+                    if old_ref is not None and new_ref is not None:
+                        replaced = {
+                            "claim_index": idx,
+                            "historical_report_ref": old_ref,
+                            "current_report_ref": new_ref,
+                        }
+            compacted_claims.append(replaced if replaced is not None else claim)
+        context["report"] = {**report, "claims": compacted_claims}
+
     del context["evidence"]
+    if isinstance(context.get("measurement_replay"), dict):
+        prev_replay = context["measurement_replay"]
+        compact_prev = {
+            k: prev_replay[k]
+            for k in (
+                "attempt", "replayed", "computed", "undefined", "failed",
+                "duplicates_deduplicated", "unrepaired_invalid_skipped",
+                "source_incompatible", "malformed_specs", "calculation_failed",
+            )
+            if k in prev_replay
+        }
+        non_computed = [e for e in prev_replay.get("entries", []) if e.get("status") != "computed"]
+        if non_computed:
+            compact_prev["non_computed_entries"] = non_computed
+        context["measurement_replay"] = compact_prev
     context["historical_evidence"] = kept
-    context["historical_profiler_evidence_to_current_id"] = mapping
-    if ref_mapping:
-        context["historical_profiler_report_ref_to_current_ref"] = ref_mapping
+    context["historical_profiler_evidence_to_current_id"] = profiler_mapping
+    if profiler_ref_mapping:
+        context["historical_profiler_report_ref_to_current_ref"] = profiler_ref_mapping
+    context["historical_measurement_evidence_to_current_id"] = measurement_mapping
+    if measurement_ref_mapping:
+        context["historical_measurement_report_ref_to_current_ref"] = measurement_ref_mapping
     prior_draft_obligations = getattr(previous, "draft_obligations", ())
     if prior_draft_obligations and (previous.report is None or not previous.report.obligations):
         context["historical_draft_obligations"] = [ob.model_dump() for ob in prior_draft_obligations]
     context["omitted_identical_to_current"] = omitted
     context["historical_context_notice"] = (
-        "Historical evidence IDs, historical_report_refs, historical_draft_obligations refs and mapping keys are not valid for citation. "
-        "Mapping values identify current profiler evidence IDs and citable current report_refs. "
-        "Cite only report_refs from the current evidence catalog or issue new measurements.")
+        "Historical IDs, historical_report_refs, historical_draft_obligations refs and mapping keys are not valid for citation. "
+        "Mapping values give current profiler or replayed measurement IDs and report_refs already in Current evidence. "
+        "Cite current report_refs directly; do not repeat satisfied measurements.")
     return context
 
 
@@ -700,6 +961,18 @@ def immutable_blocker(
     frame_issues = _reconciled_frame_issues(ledger, frames)
     if frame_issues:
         return frame_issues[0]
+    for record in ledger.records.values():
+        if (record.source == "measurement" and record.origin == "replay"
+                and record.required and record.status == "failed"):
+            if record.replay_failure_kind == "malformed_spec":
+                return record.reason or "Invalid measurement specification for replay."
+            if record.replay_failure_kind == "source_incompatible":
+                return record.reason or "Source fingerprint differs from the historical measurement provenance."
+            if (record.replay_failure_kind != "calculation_failed"
+                    or record.spec is None
+                    or record.fingerprint is None
+                    or record.fingerprint != ledger.source_fingerprints.get(record.spec.table)):
+                return record.reason or "Source fingerprint differs from the historical measurement provenance."
     measured = ledger.required_records()
     recomputed: dict[MeasurementSpec, MeasurementResult | GroupedResult | None] = {}
     for metric in sorted(required_measurements | ledger.requested_measurements()):
@@ -902,10 +1175,36 @@ class Attempt:
     selected_evidence: tuple[str, ...] = ()
     draft_obligations: tuple[DraftObligation, ...] = ()
     revisions: list[dict] = field(default_factory=list)
+    replay_summary: dict | None = None
+    replay_history: list[dict] = field(default_factory=list)
+    evidence_history: tuple[HistoricalAttemptEvidence, ...] = ()
     primary_questions: tuple[str, ...] = ()
     business_hypothesis: str = ""
     cross_sheet_hypothesis: str = ""
     analysis_mode: str = ""
+
+    def historical_record(self, evidence_id: str) -> Evidence | None:
+        """Look up an underlying historical evidence record across all prior attempts."""
+        for snapshot in self.evidence_history:
+            if evidence_id in snapshot.records:
+                return snapshot.records[evidence_id]
+        return None
+
+    def snapshot_evidence(self, attempt_number: int) -> HistoricalAttemptEvidence:
+        """Capture an immutable snapshot of this attempt's complete evidence ledger."""
+        linkage = (
+            dict(self.replay_summary.get("replay_linkage", {}))
+            if self.replay_summary is not None
+            else {}
+        )
+        return HistoricalAttemptEvidence(
+            attempt_number=attempt_number,
+            attempt_id=self.evidence.attempt_id,
+            records=MappingProxyType(dict(self.evidence.records)),
+            invalid_requests=MappingProxyType(dict(self.evidence.invalid_requests)),
+            source_fingerprints=MappingProxyType(dict(self.evidence.source_fingerprints)),
+            replay_linkage=MappingProxyType(linkage),
+        )
 
     @property
     def obligations(self) -> tuple[AnalyticalObligation, ...]:
@@ -924,7 +1223,7 @@ class Attempt:
                     charts.append(publication_chart(chart, self.report.claims).model_dump())
                 except ValueError:
                     continue  # The rejected proposal and deterministic failure are both included below.
-        return {
+        payload = {
             "attempt": self.evidence.attempt_id,
             "primary_questions": self.primary_questions,
             "business_hypothesis": self.business_hypothesis,
@@ -942,10 +1241,17 @@ class Attempt:
             "publication_charts": charts,
             "check_failures": self.issues,
         }
+        if self.replay_summary is not None:
+            payload["measurement_replay"] = self.replay_summary
+        return payload
 
     def digest(self) -> str:
         bindings = {key: r.fingerprint for key, r in self.evidence.records.items() if r.fingerprint}
-        data = json.dumps([self.review_payload(), self.evidence.source_fingerprints, bindings], sort_keys=True, separators=(",", ":"))
+        history_digest = [snap.digest_payload() for snap in self.evidence_history]
+        data = json.dumps(
+            [self.review_payload(), self.evidence.source_fingerprints, bindings, history_digest],
+            sort_keys=True, separators=(",", ":"),
+        )
         return hashlib.sha256(data.encode()).hexdigest()
 
     def paired_decision(self) -> CriticReport | None:

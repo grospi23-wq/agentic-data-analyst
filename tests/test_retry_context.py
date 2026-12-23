@@ -95,12 +95,19 @@ async def test_retry_prompt_compacts_and_recovers(kind, sources, runtime):
     assert "historical_profiler_evidence_to_current_id" not in first and "Previous attempt" not in first
     assert "Measurements to repeat in this attempt: []" in first
     context = json.loads(retry.split("Previous attempt:\n")[1].split("\nMeasurements to repeat")[0])
+    current_evidence = json.loads(retry.split("Current evidence:\n")[1])
     mapping = context["historical_profiler_evidence_to_current_id"]
-    assert mapping[old_row] in retry.split("Current evidence:\n")[1]
+    assert mapping[old_row] in current_evidence
     assert old_row not in context["historical_evidence"]
-    assert any(r["source"] == "measurement" for r in context["historical_evidence"].values())
+    # Previously required legacy measurement was deterministically replayed, mapped, and compacted.
+    meas_mapping = context["historical_measurement_evidence_to_current_id"]
+    assert len(meas_mapping) == 1
+    replayed_key = next(iter(meas_mapping.values()))
+    assert current_evidence[replayed_key]["origin"] == "replay"
+    assert current_evidence[replayed_key]["spec"]["method"] == "missing_count"
+    assert not any(r["source"] == "measurement" for r in context["historical_evidence"].values())
     assert "populations" not in context and "Recheck the scope." in retry  # full decision still present
-    assert '"missing_count"' in retry and "Measurements to repeat in this attempt: [{" in retry
+    assert '"missing_count"' in retry and "Measurements to repeat in this attempt: []" in retry
 
 
 async def test_historical_ids_cannot_be_cited(sources, runtime):

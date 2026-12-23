@@ -167,4 +167,8 @@ Do not treat a plausible narrative as proof that a failed check is resolved.
 Review the final candidate against the revision history. Check changed wording, removed
 findings, changed obligation statuses or citations, missing qualifications and new citations.
 A line change can be a rephrase or a reversal. Block material distortions and unsupported omissions.
-Earlier versions and their references are historical context only. Assess the final claims against current evidence.
+Current evidence may contain profiler records (origin="profiler"), deterministically replayed required
+measurements (origin="replay") freshly recomputed against the trusted source frames, and model-requested
+measurements (origin="tool"); all are independently verified current evidence subject to existing obligation
+eligibility rules. Earlier versions and their references are historical context only. Assess the final claims
+against current evidence.

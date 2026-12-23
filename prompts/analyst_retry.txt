@@ -1,16 +1,20 @@
-Revise the preceding attempt using its actual decision, scope-check failures and stage diagnostics.
-Previous evidence is historical context; identical populations and join audits are omitted, and identical profiler records are replaced by historical-to-current ID and report_ref maps. Cite only current report_refs. Recalculate measurements with
-measure_table in the current attempt. Repeat each mandatory specification as required, including
-its exact predicates, grain, groups, comparison operands, statistical method and denominator.
-For ratios retain both operand columns, the scale and the paired population.
-For missing group-key, ratio missing-data/scale, joined-table population or event-rate policies, choose a complete matching specification
-from the allowed corrections in the request history. Lossless singleton wrappers or native typed operand literals may also
-need canonical formatting. Keep that choice on every subsequent attempt. Report other unresolved required checks.
-Resolve each application check failure under the publication contract. Preserve supported
-findings and complete accounting for every original obligation_id in obligations using current evidence.
-Optional exploratory findings (required=false) may be revised or withdrawn when appropriate.
-Review calculations, selected_evidence, obligations, markers and chart evidence_refs together.
-Keep unresolved mandatory checks in unsupported_claims and mark unresolved or infeasible obligations accordingly.
+Revise the preceding attempt using its decision, scope-check failures, replay summary and diagnostics.
+Previous evidence is historical context: identical populations and join audits are omitted, and identical profiler or
+deterministically replayed measurements are replaced by historical-to-current ID and report_ref maps.
+Previously required measurements are already recomputed locally against the trusted source frames in Current evidence
+(origin="replay") with fresh report_refs. Do NOT repeat satisfied measurements with measure_table; map prior citations
+through historical_profiler_report_ref_to_current_ref, historical_measurement_report_ref_to_current_ref and Current evidence.
+Never cite historical IDs, historical_report_refs, historical_draft_obligations refs or mapping keys.
+Focus new tool calls on outstanding_obligations, Critic rewrites, entries in Measurements to repeat in this attempt
+(such as failed replays), and unrepaired_invalid_requests. For any unrepaired required invalid_measurement_requests,
+explicitly choose a complete specification from its allowed_corrections; outstanding policies are never auto-resolved.
+Previously validated correction choices are preserved and replayed.
+Optional exploratory findings (required=false) are not replayed and may be re-measured or withdrawn when appropriate.
+Resolve each check failure, account for every original obligation_id in obligations, and reuse eligible current
+evidence already in Current evidence (profiler evidence where adequate and deterministically replayed required
+evidence, origin="replay", subject to obligation eligibility rules) instead of issuing new measure_table calls.
+Execute measure_table only for feasible missing, failed, or unrepaired required checks before submitting.
+Keep genuinely unresolved checks in unsupported_claims and mark obligations accordingly.
 
 Previous decision and diagnostics:
 {revision_instructions}

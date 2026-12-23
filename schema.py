@@ -387,6 +387,7 @@ class MissionResult(TypedDict):
     populations: dict[str, Population]
     profile_results: dict[str, ProfilerReport]
     revision_history: list[dict]
+    measurement_replay: list[dict]
 
 
 def mission_result(route: MissionRoute, source_error: str | None = None) -> MissionResult:
@@ -394,5 +395,5 @@ def mission_result(route: MissionRoute, source_error: str | None = None) -> Miss
         memory_status="not_used", memory_notices=[],
         route=route, backend=None, preflight="failed" if source_error else "not_run", analysis_status="incomplete",
         validation_status="not_checked", critic_decision="unavailable", critic_score=None, presentation_status="skipped",
-        revision_history=[], pptx_path=None, narrative="", reason=source_error, strategy=None, profile_results={}, populations={}, join_audits={}, join_failure=None,
+        revision_history=[], measurement_replay=[], pptx_path=None, narrative="", reason=source_error, strategy=None, profile_results={}, populations={}, join_audits={}, join_failure=None,
     )
