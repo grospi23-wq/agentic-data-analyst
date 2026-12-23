@@ -1188,6 +1188,7 @@ class Attempt:
     error: str | None = None
     selected_evidence: tuple[str, ...] = ()
     original_draft: AnalystDraft | None = None  # Analyst submission preserved when its selection was reconciled.
+    coverage_source_json: str | None = None  # Private draft before a compiled narrative supplement.
     draft_obligations: tuple[DraftObligation, ...] = ()
     revisions: list[dict] = field(default_factory=list)
     replay_summary: dict | None = None
@@ -1215,7 +1216,7 @@ class Attempt:
         original_draft_json = (
             self.original_draft.model_dump_json()
             if self.original_draft is not None
-            else None
+            else self.coverage_source_json
         )
         return HistoricalAttemptEvidence(
             attempt_number=attempt_number,
@@ -1270,8 +1271,11 @@ class Attempt:
         bindings = {key: r.fingerprint for key, r in self.evidence.records.items() if r.fingerprint}
         history_digest = [snap.digest_payload() for snap in self.evidence_history]
         original = self.original_draft.model_dump_json() if self.original_draft is not None else None
+        parts = [self.review_payload(), self.evidence.source_fingerprints, bindings, history_digest, original]
+        if self.coverage_source_json is not None:
+            parts.append(self.coverage_source_json)
         data = json.dumps(
-            [self.review_payload(), self.evidence.source_fingerprints, bindings, history_digest, original],
+            parts,
             sort_keys=True, separators=(",", ":"),
         )
         return hashlib.sha256(data.encode()).hexdigest()

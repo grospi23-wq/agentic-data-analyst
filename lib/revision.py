@@ -9,7 +9,7 @@ import pandas as pd
 
 from lib.report_compiler import DRAFT_MARKER, report_refs
 from lib.validation import (
-    EvidenceLedger, RAW_EVIDENCE_TOKEN, describe_claim,
+    EvidenceLedger, RAW_EVIDENCE_TOKEN, REFERENCE, describe_claim,
     disallowed_literal_digit_lines, grounded_digit_identifiers,
 )
 from schema import AnalyticalObligation, AnalystDraft, AnalystOutput, DraftCorrection
@@ -26,6 +26,20 @@ def _blocks(draft: AnalystDraft) -> dict[str, str]:
         **{f"limit-{i}": line for i, line in enumerate(draft.material_limitations)},
         **{f"obligation-{i}": item.summary for i, item in enumerate(draft.obligations)},
     }
+
+
+def supplement_coverage(report: AnalystOutput) -> tuple[AnalystOutput, list[int]] | None:
+    """Propose a text-only revision of an independently checked, compiled report."""
+    cited = {int(marker) for marker in REFERENCE.findall(report.final_report_markdown)}
+    missing = [i for i in range(1, len(report.claims) + 1) if i not in cited]
+    bound = {i for response in report.obligations if response.status == "answered"
+             for i in response.claim_refs}
+    if not missing or not bound.issuperset(missing):
+        return None
+    # Positional markers resolve through the same verified claim renderer as the narrative.
+    lines = ["Supplementary evidence", *(f"- [[{i}]]" for i in missing)]
+    narrative = report.final_report_markdown + "\n\n" + "\n".join(lines)
+    return report.model_copy(update={"final_report_markdown": narrative}), missing
 
 
 def correction_request(

@@ -210,8 +210,8 @@ async def test_correction_receives_only_real_text_defects_on_the_reconciled_draf
     assert runtime.analyst.await_count == runtime.critic.await_count == runtime.correction.await_count == 1
 
 
-async def test_profiler_selection_required_by_an_obligation_survives_and_is_corrected_not_pruned(runtime, sources):
-    """A profiler ref cited by an obligation but absent from the narrative is meaningful: keep it, add via correction."""
+async def test_profiler_selection_required_by_an_obligation_survives_and_is_rendered_in_supplement(runtime, sources):
+    """A profiler ref cited by an obligation but absent from the narrative is meaningful: keep it and render its existing marker."""
     prof = {}
 
     async def analyst(prompt, *, deps):
@@ -223,24 +223,15 @@ async def test_profiler_selection_required_by_an_obligation_survives_and_is_corr
             final_report_markdown=f"Amount [[{amount}]].", hypothesis_validation="Descriptive only.",
             validation_notes=["Review assertion."]))
 
-    requests = []
-
-    def correct(prompt, **kwargs):
-        request = json.loads(prompt)
-        requests.append(request)
-        edits = [{"target": t, "text": f"Rows [[{task['refs'][0]}]]."} for t, task in request["targets"].items()]
-        return SimpleNamespace(output=DraftCorrection.model_validate(
-            {"base_digest": request["base_digest"], "reason": "Cite selected evidence.", "edits": edits}))
-
     runtime.analyst.side_effect = analyst
-    runtime.correction.side_effect = correct
     result = await run_route("csv", sources)
     assert result["presentation_status"] == "generated", result["reason"]
-    request, = requests
-    assert list(request["targets"]) == [f"add/{prof['ref']}"]
+    runtime.correction.assert_not_called()
     attempt = last_attempt(runtime)
-    assert reconciliations(attempt) == [] and attempt.original_draft is None
+    assert reconciliations(attempt) == []
     assert prof["ref"] in attempt.selected_evidence
+    assert attempt.report.final_report_markdown.endswith("Supplementary evidence\n- [[1]]")
+    assert AnalystDraft.model_validate_json(attempt.coverage_source_json).selected_evidence[0] == prof["ref"]
 
 
 async def test_no_audit_record_or_preserved_draft_when_nothing_changes(runtime, sources):

@@ -58,8 +58,8 @@ from lib.population import PopulationError, PopulationOverrides
 from lib.profile_payload import model_profile
 from lib.presentation import default_layout, resolve_layout, reviewed_sections
 from lib.report_compiler import CompilationError, compile_report, draft_catalog, unpublished_draft
-from lib.revision import apply_correction, correction_request, revision_diff
-from lib.selection import reconcile_selection
+from lib.revision import apply_correction, correction_request, revision_diff, supplement_coverage
+from lib.selection import draft_digest, reconcile_selection
 from lib.validation import (
     Attempt, EvidenceLedger, HistoricalAttemptEvidence, Metric, ReplayTarget, Review, TextIssue, check_claims,
     immutable_blocker, render_claims, retry_review_context,
@@ -88,6 +88,7 @@ _ANALYST_RETRY_TEMPLATE = load_prompt("analyst_retry")
 def _validate_candidate(attempt: Attempt, draft: AnalystDraft, frames: dict[str, pd.DataFrame],
                         required: set[Metric], missing_profile: bool) -> None:
     """Compile and independently verify every candidate against the same trusted frames."""
+    first_candidate = attempt.report is None
     attempt.selected_evidence = tuple(draft.selected_evidence)
     attempt.draft_obligations = tuple(draft.obligations)
     issues: list[str] = []
@@ -110,6 +111,33 @@ def _validate_candidate(attempt: Attempt, draft: AnalystDraft, frames: dict[str,
         issues,
         key=lambda issue: (0 if issue == terminal else 1, isinstance(issue, TextIssue)),
     ))
+
+    if compiled and attempt.issues == (TextIssue.COVERAGE,):
+        # Rechecking the very same Analyst submission must reproduce its reviewed text.
+        # A later model-authored Correction follows its usual validation path.
+        if not first_candidate and attempt.coverage_source_json != draft.model_dump_json():
+            return
+        proposal = supplement_coverage(attempt.report)
+        if proposal is None:
+            return
+        revised, missing = proposal
+        # Validate the complete proposed report before replacing the Correction input.
+        try:
+            remaining = check_claims(revised, attempt.evidence, frames, required,
+                                     obligations=attempt.obligations)
+        except Exception:
+            # The original validated candidate remains available to targeted Correction.
+            return
+        if not remaining:
+            if first_candidate:
+                attempt.coverage_source_json = draft.model_dump_json()
+                attempt.revisions.append({
+                    "stage": "narrative_coverage", "attempt": len(attempt.evidence_history) + 1,
+                    "source_draft_digest": draft_digest(draft), "issues": [TextIssue.COVERAGE],
+                    "appended_claim_refs": missing, "status": "validated",
+                })
+            attempt.report = revised
+            attempt.issues = ()
 
 
 def _repeated_columns(audit: JoinAudit | None) -> set[str]:
