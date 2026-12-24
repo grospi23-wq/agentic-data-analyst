@@ -167,9 +167,20 @@ CRITIC_MODEL = os.getenv("OPENROUTER_CRITIC_MODEL", DEFAULT_MODEL)
 # Used for complex schema mapping and long-form report writing.
 HEAVY_MODEL = ModelSettings(max_tokens=8000)
 
-# --- Medium: Evaluation and validation (Critic) ---
-# Balanced for thorough auditing without excessive verbosity.
-MEDIUM_CLAUDE = ModelSettings(max_tokens=5000)
+def _critic_settings() -> ModelSettings:
+    settings = ModelSettings(max_tokens=5000)
+    effort = os.getenv("OPENROUTER_CRITIC_REASONING_EFFORT")
+    if effort is None:
+        return settings
+    if effort != "high":
+        raise ValueError("OPENROUTER_CRITIC_REASONING_EFFORT must be unset or set to high.")
+    if CRITIC_MODEL != "openai/gpt-5.4-mini":
+        raise ValueError(
+            "OPENROUTER_CRITIC_REASONING_EFFORT requires OPENROUTER_CRITIC_MODEL=openai/gpt-5.4-mini."
+        )
+    # OpenAI Chat Completions forwards extra_body as top-level OpenRouter JSON.
+    settings["extra_body"] = {"reasoning": {"effort": effort}}
+    return settings
 
 # ---------------------------------------------------------------------------
 # Agent Definitions
@@ -207,7 +218,7 @@ critic_agent: Agent[None, CriticReport] = Agent(
     _configured_model(CRITIC_MODEL),
     output_type=CriticReport,
     system_prompt=load_prompt("critic_auditor"),
-    model_settings=MEDIUM_CLAUDE,
+    model_settings=_critic_settings(),
 )
 
 # Agent 4: Multi-Sheet/SQL CDO

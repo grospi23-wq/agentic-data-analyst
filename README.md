@@ -136,6 +136,18 @@ OPENROUTER_API_KEY=your_key_here
 EXECUTION_BACKEND=local
 ```
 
+To opt in to high reasoning effort for the Critic, set both of these variables.
+
+```env
+OPENROUTER_CRITIC_MODEL=openai/gpt-5.4-mini
+OPENROUTER_CRITIC_REASONING_EFFORT=high
+```
+
+Leave the effort variable unset to keep the provider default. An empty value or
+any value other than `high` raises a configuration error, as does enabling it
+with any other model, including `openrouter/auto`. The Critic keeps its
+5,000-token completion cap, and other agents keep their existing settings.
+
 The following commands send requests to the configured model provider and may incur
 charges. The first uses a CSV included in the repository. For Excel, substitute your
 own workbook path and sheet name.
