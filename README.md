@@ -530,17 +530,33 @@ Each synthesis attempt starts with an isolated copy of the loaded tables. An app
 attempt ID scopes evidence. The application compiles the Analyst draft and independently
 checks required measurements, citations, source integrity, charts and profile availability.
 A clean draft goes directly to the Critic. Structural failures leave the Critic decision
-unavailable and block publication. The existing isolated retry path carries forward mandatory
+unavailable and block publication. The isolated retry path carries forward mandatory
 measurement contracts and invalid requests even when the associated finding disappears.
 
-Only literal digits in report text and missing narrative coverage of already selected evidence
-qualify for targeted correction. Every issue must qualify. The correction agent gets just the
-affected lines, relevant measurements, required citations and a draft digest. It can replace
-only those lines and append a finding for each omitted citation. The application preserves
-existing citation order, all selections, charts, unsupported items and mandatory limitations.
-The agent has no analytical tools. The SDK allows one request per synthesis attempt with
-output and HTTP retries disabled. Every corrected candidate is compiled and checked again.
-A failed correction cannot trigger a second correction in the same attempt.
+Before a retry invokes the Analyst, the application deterministically replays required
+measurement contracts from prior attempts against the current attempt's verified frames.
+Each replayed measurement receives a fresh attempt-scoped evidence record, and the mission
+result records replay outcomes in `measurement_replay`. Historical evidence IDs and references
+are never carried over as valid citations; a retry must cite current attempt references.
+
+Before compilation, deterministic selection reconciliation repairs bookkeeping between
+`selected_evidence` and cited references: it adds exact, current, eligible references already
+cited in the draft and prunes unreferenced profiler selections whose values independently
+recompute from the trusted frames. Reconciliation never edits text, never removes measurement
+evidence, and abstains completely—leaving the draft unchanged for validation—if any reference
+is malformed, ambiguous, historical or ineligible.
+
+When a compiled candidate fails only narrative coverage and every omitted claim is already
+bound to an answered analytical obligation, the application deterministically appends a
+`Supplementary evidence` list citing those claims and re-validates the complete report.
+Only remaining literal digits in report text and missing narrative coverage of already selected
+evidence qualify for targeted correction. Every issue must qualify. The correction agent gets
+just the affected lines, relevant measurements, required citations and a draft digest. It can
+replace only those lines and append a finding for each omitted citation. The application
+preserves existing citation order, all selections, charts, unsupported items and mandatory
+limitations. The agent has no analytical tools. The SDK allows one request per synthesis
+attempt with output and HTTP retries disabled. Every corrected candidate is compiled and
+checked again. A failed correction cannot trigger a second correction in the same attempt.
 
 The mission result exposes `revision_history`. It records correction outcomes and compares
 successive drafts, including fresh attempts. Findings are nonempty narrative lines. Exact
@@ -571,11 +587,18 @@ The measurement tool measures the reconciled source frame or an audited joined-r
 `claim`. Select the issued `report_refs` string for the finding. The application builds the
 claim directly from the current ledger during compilation.
 Failed, invalid and undefined responses return `spec`, `result` and `allowed_corrections` at the top level and a null `claim`.
-Existing calls with just a table or missing column retain the legacy count/percentage contract
-and two-decimal percentage display. The profiler and legacy calls issue separate `:count` and
-`:percent` references for the same record. Zero eligible rows allow only the count. Typed
-measurements have one reference with the original unit and scale. Each carries a validated specification and result, and
-numeric strings preserve precision through JSON, review and publication.
+The local profiler issues separate typed records for each table `row_count`, each eligible
+column `missing_count` and—when the eligible population is nonempty—each column
+`missing_percent`. Each typed profiler or measurement record has one current `report_ref`
+with its own unit and scale (suffixed `:count` or `:percent` citations are rejected on typed
+records); zero eligible rows omit `missing_percent`. Existing calls with just a table or
+missing column retain the legacy count/percentage contract and two-decimal percentage display,
+issuing separate `:count` and `:percent` references for the same record (with only `:count`
+when eligible rows are zero). Each typed record carries a validated specification and result,
+preserving stored precision through JSON, review and publication while distinguishing
+display-rounded percentage text from stored precision. Analyst prompts receive a compact
+`Current evidence:` projection grouping profiler records by table and column; canonical audit
+records and Critic review payloads retain full evidence metadata.
 
 * Basic methods are row_count, filtered_count, missing_count, nonmissing_count, missing_percent,
   event_count, event_rate, sum, mean, median, min and max. Filters are an AND of up to eight
