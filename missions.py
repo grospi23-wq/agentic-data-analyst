@@ -490,7 +490,7 @@ async def _shared_phase5_synthesis(
             or (rec.status != "computed" and rec.ratio_limitation() is None)
         ]
         prompt += "\nMeasurements to repeat in this attempt: " + json.dumps(repeat)
-        prompt += "\nCurrent evidence:\n" + json.dumps(draft_catalog(attempt.evidence))
+        prompt += "\nCurrent evidence:\n" + json.dumps(draft_catalog(attempt.evidence), separators=(",", ":"))
         if bridge:
             await bridge.emit(5, "Synthesis", "running", f"Analysis attempt {number}/4.")
         stage = "Analyst"

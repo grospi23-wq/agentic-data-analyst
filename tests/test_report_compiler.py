@@ -27,7 +27,7 @@ async def test_legacy_views_follow_the_evidence_across_reordering_and_removal():
     row = json.loads(await agents.measure_table(ctx, "Records", "amount"))
     count, percent = row["report_refs"]
     assert count.endswith(":count") and percent.endswith(":percent")
-    assert draft_catalog(ledger)[row["evidence_id"]]["report_refs"] == [count, percent]
+    assert any(item["report_refs"] == [count, percent] for item in draft_catalog(ledger)["measurements"])
     other = (await measure(ctx, "sum", column="amount"))["report_refs"][0]
     draft = draft_for(percent, "Missing", chart="bar")
     draft.hypothesis_validation = f"Coverage [[{percent}]]"
@@ -107,7 +107,7 @@ async def test_non_publishable_tools_issue_no_citable_references():
         with pytest.raises(CompilationError):
             compile_report(draft_for(evidence_ref(response["evidence_id"])), ledger)
     key = ledger.add(Evidence("python", "computed", scalar=1))
-    assert draft_catalog(ledger)[key]["report_refs"] == []
+    assert any(item["source"] == "python" and item["report_refs"] == [] for item in draft_catalog(ledger)["other"])
     with pytest.raises(CompilationError):
         compile_report(draft_for(evidence_ref(key)), ledger)
 
@@ -211,7 +211,7 @@ async def test_valid_draft_is_compiled_once_and_bound_to_critic(sources, runtime
 
     async def analyst(prompt, *, deps):
         catalog = json.loads(prompt.split("Current evidence:\n")[1])
-        assert any(item["report_refs"] for item in catalog.values())
+        assert catalog["profiler"]["Sales"]["row_count"]["report_ref"].startswith("ev:")
         row = await measure(SimpleNamespace(deps=deps), "sum", table="Sales", column="amount")
         return SimpleNamespace(output=draft_for(row["report_refs"][0], "Measured total"))
 

@@ -194,7 +194,7 @@ class ChartSpec(BaseModel):
     )
 
 class AggregateClaim(BaseModel):
-    """A whole-frame row count or column missing count, optionally expressed as a percent."""
+    """A legacy whole-frame row count or column missing count, optionally expressed as a percent."""
     model_config = ConfigDict(extra="forbid")
     population: str = Field(default="analytical_rows", description="Use analytical_rows for source frames and joined_rows for audited join output.")
     table: str
@@ -256,7 +256,9 @@ class ObligationResponse(BaseModel):
 class AnalystDraft(BaseModel):
     """Model-authored fields. Only the application can construct an AnalystOutput."""
     model_config = ConfigDict(extra="forbid", strict=True)
-    selected_evidence: list[str] = Field(description="Distinct current report_refs cited in the narrative.")
+    selected_evidence: list[str] = Field(
+        description="Distinct exact current report_refs (from Current evidence or measure_table) cited in the narrative."
+    )
     obligations: list[DraftObligation] = Field(
         default_factory=list,
         description="One entry per original CDO obligation_id, distinguishing answered, unresolved, and infeasible.",

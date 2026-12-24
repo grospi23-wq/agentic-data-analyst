@@ -138,7 +138,7 @@ async def test_transient_failed_measurement_recovers_on_retry(sources, runtime, 
     async def analyst(prompt, *, deps):
         prompts.append(prompt)
         row = await measure(SimpleNamespace(deps=deps), "sum", table="Sales", column="amount")
-        ref = row["report_refs"][0] if row["status"] == "computed" else evidence_ref(row_key(deps)) + ":count"
+        ref = row["report_refs"][0] if row["status"] == "computed" else evidence_ref(row_key(deps))
         return SimpleNamespace(output=draft_for(ref, "Total amount"))
 
     runtime.analyst.side_effect = analyst
@@ -198,7 +198,7 @@ async def test_terminal_blocker_is_surfaced_first_despite_other_validation_failu
         else:
             await measure(ctx, "event_rate", table="Sales")
         # Also trigger CompilationError AND unsupported_claims in the draft.
-        valid_ref = evidence_ref(row_key(deps)) + ":count"
+        valid_ref = evidence_ref(row_key(deps))
         return SimpleNamespace(output=AnalystDraft(
             selected_evidence=[valid_ref],
             unsupported_claims=["Open follow-up item."],
@@ -373,7 +373,7 @@ async def test_compilation_error_isolated_from_spurious_secondary_diagnostics(so
                       numerator_column="cost", denominator_column="amount",
                       missing_policy="complete_pairs", ratio_scale="percent",
                       grouping={"columns": ["team"], "missing": "exclude"})
-        valid_ref = evidence_ref(row_key(deps)) + ":count"
+        valid_ref = evidence_ref(row_key(deps))
         if len(prompts) == 1:
             # Malformed / unselected reference triggers CompilationError.
             return SimpleNamespace(output=AnalystDraft(
@@ -412,7 +412,7 @@ async def test_compilation_error_still_surfaces_real_blocking_obligation_issues(
     ctx = context(frame, "Sales")
     ctx.deps.evidence.add_profiles({"Sales": get_full_profile(frame)}, {"Sales": frame})
     await measure(ctx, "sum", table="Sales", column="absent")
-    valid_ref = evidence_ref(row_key(ctx.deps)) + ":count"
+    valid_ref = evidence_ref(row_key(ctx.deps))
     bad_draft = AnalystDraft(
         selected_evidence=[valid_ref],
         unsupported_claims=["Unresolved question."],
@@ -448,11 +448,26 @@ async def test_retry_review_context_exposes_current_profiler_report_refs_and_his
     m_resp = await measure(SimpleNamespace(deps=deps1), "sum", table="Sales", column="amount")
 
     ctx = retry_review_context(att1, att2)
-    old_row_key = next(k for k, r in att1.evidence.records.items() if r.source == "profiler" and r.missing_column is None)
+    old_row_key = next(
+        k for k, r in att1.evidence.records.items()
+        if r.source == "profiler" and r.spec and r.spec.method == "row_count"
+    )
     new_row_key = ctx["historical_profiler_evidence_to_current_id"][old_row_key]
     ref_map = ctx["historical_profiler_report_ref_to_current_ref"]
-    assert ref_map[evidence_ref(old_row_key) + ":count"] == evidence_ref(new_row_key) + ":count"
-    assert ref_map[evidence_ref(old_row_key) + ":percent"] == evidence_ref(new_row_key) + ":percent"
+    assert ref_map[evidence_ref(old_row_key)] == evidence_ref(new_row_key)
+    old_mc_key = next(
+        k for k, r in att1.evidence.records.items()
+        if r.source == "profiler" and r.spec and r.spec.method == "missing_count"
+    )
+    old_mp_key = next(
+        k for k, r in att1.evidence.records.items()
+        if r.source == "profiler" and r.spec and r.spec.method == "missing_percent"
+    )
+    new_mc_key = ctx["historical_profiler_evidence_to_current_id"][old_mc_key]
+    new_mp_key = ctx["historical_profiler_evidence_to_current_id"][old_mp_key]
+    assert ref_map[evidence_ref(old_mc_key)] == evidence_ref(new_mc_key)
+    assert ref_map[evidence_ref(old_mp_key)] == evidence_ref(new_mp_key)
+    assert new_mc_key != new_mp_key
     hist_meas = ctx["historical_evidence"][m_resp["evidence_id"]]
     assert hist_meas["historical_report_refs"] == m_resp["report_refs"]
     assert "not valid for citation" in ctx["historical_context_notice"]

@@ -153,9 +153,9 @@ def runtime(tmp_path, monkeypatch):
         mocks.append(run)
     async def supported_report(prompt, *, deps):
         key = next(k for k, v in deps.evidence.records.items()
-                   if v.source == "profiler" and v.table == "Sales" and v.missing_column is None)
+                   if v.source == "profiler" and v.table == "Sales" and v.spec and v.spec.method == "row_count")
         output = report.model_copy(deep=True)
-        ref = evidence_ref(key) + ":count"
+        ref = evidence_ref(key)
         output.final_report_markdown += f" [[{ref}]]"
         output.selected_evidence = [ref]
         return SimpleNamespace(output=output)
@@ -214,7 +214,10 @@ async def test_actual_routes(kind, sources, runtime):
     assert (result["analysis_status"], result["critic_decision"], result["critic_score"]) == ("completed", "approved", 0.82)
     assert result["presentation_status"] == "generated"
     assert len(Presentation(result["pptx_path"]).slides) == 5
-    assert result["reason"] is None and result["narrative"] == "Critic-reviewed interpretation\n\nSample report. Sales: rows (count): 2 (2/2)"
+    assert result["reason"] is None and result["narrative"] == (
+        "Critic-reviewed interpretation\n\nSample report. "
+        "Sales [analytical rows]: row count: 2 rows (2 eligible of 2 rows, 2 valid, 0 unknown, exact)"
+    )
     assert set(result["profile_results"]) == {"Sales"}
     runtime.analyst.assert_awaited_once()
     runtime.correction.assert_not_called()

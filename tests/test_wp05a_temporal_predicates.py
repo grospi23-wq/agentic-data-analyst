@@ -554,9 +554,10 @@ async def test_required_failed_temporal_measurement_retries_and_recovers(tmp_pat
         if res["status"] == "computed":
             ref = res["report_refs"][0]
         else:
-            key = next(k for k, rec in deps.evidence.records.items() if rec.source == "profiler" and rec.missing_column is None)
+            key = next(k for k, rec in deps.evidence.records.items()
+                       if rec.source == "profiler" and rec.spec and rec.spec.method == "row_count")
             from lib.report_compiler import evidence_ref
-            ref = evidence_ref(key) + ":count"
+            ref = evidence_ref(key)
         return SimpleNamespace(output=draft_for(ref, "Second-half sales"))
 
     runtime.analyst.side_effect = analyst

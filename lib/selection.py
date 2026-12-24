@@ -130,10 +130,11 @@ def reconcile_selection(
     text_cf = json.dumps(draft.model_dump(exclude={"selected_evidence"}), ensure_ascii=False).casefold()
     candidates = []
     for ref in selection:
-        record = ledger.records[index[ref]]
-        base_cf = ref.rsplit(":", 1)[0].casefold()
+        key = index[ref]
+        record = ledger.records[key]
+        alias_cf = evidence_ref(key).casefold()
         if (record.source == "profiler" and record.origin == "profiler" and record.spec is not None
-                and ref not in cited and ref.casefold() not in text_cf and base_cf not in text_cf):
+                and ref not in cited and ref.casefold() not in text_cf and alias_cf not in text_cf):
             candidates.append(ref)
     verified = verified_against_source([ledger.records[index[ref]] for ref in candidates], ledger, frames)
     pruned = [ref for ref, ok in zip(candidates, verified, strict=True) if ok]

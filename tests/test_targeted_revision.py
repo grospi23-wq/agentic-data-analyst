@@ -23,7 +23,7 @@ from test_validation_integrity import row_key
 
 
 def literal_draft(prompt, *, deps):
-    draft = draft_for(evidence_ref(row_key(deps)) + ":count", "1. Population")
+    draft = draft_for(evidence_ref(row_key(deps)), "1. Population")
     draft.final_report_markdown += "\nLeave this sentence unchanged."
     draft.validation_notes = ["Internal note excluded from correction."]
     return SimpleNamespace(output=draft)
@@ -96,7 +96,7 @@ async def test_disclosure_never_waives_a_question_or_subsequent_measurement(retr
         if first or retry != "omit":
             await group_ratio(deps, required=first or retry != "optional",
                               scale="ratio" if not first and retry == "other_scale" else "percent")
-        draft = draft_for(evidence_ref(row_key(deps)) + ":count")
+        draft = draft_for(evidence_ref(row_key(deps)))
         if retry == "unsupported":
             draft.unsupported_claims = ["The primary question remains unresolved."]
         return SimpleNamespace(output=draft)

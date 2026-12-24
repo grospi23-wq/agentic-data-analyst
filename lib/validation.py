@@ -3,7 +3,9 @@
 from collections import Counter
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from decimal import Context, Decimal, ROUND_HALF_EVEN, localcontext
 from enum import StrEnum
+from fractions import Fraction
 import hashlib
 import json
 import math
@@ -16,7 +18,10 @@ import pandas as pd
 
 from lib.evidence_charts import publication_chart
 from lib.joins import JoinAudit
-from lib.measurements import GroupedResult, GroupRow, MeasurementError, MeasurementResult, MeasurementSpec, ScalarClaim, calculate, count_and_population
+from lib.measurements import (
+    GroupedResult, GroupRow, MeasurementError, MeasurementResult, MeasurementSpec, ScalarClaim,
+    calculate, count_and_population, numeric_text, plain,
+)
 from lib.population import Population, ROW_SCOPE, frame_digest
 from generated_modules.data_profiler import ProfilerReport
 from schema import (
@@ -321,6 +326,15 @@ class Evidence:
     def is_legacy_count(self) -> bool:
         return self.legacy_count or (self.source == "measurement" and self.numerator is not None)
 
+    def is_typed_profiler(self) -> bool:
+        return (
+            self.source == "profiler"
+            and not self.legacy_count
+            and self.numerator is None
+            and self.denominator is None
+            and self.missing_column is None
+        )
+
     def digest_payload(self) -> dict:
         """Complete deterministic JSON-serializable representation for internal integrity hashing."""
         return {
@@ -354,7 +368,10 @@ class Evidence:
     def key_prefix(self) -> str:
         # Bind the cited ID to its issued request, independently of the scalar recomputation.
         request = self.spec.model_dump_json() if self.spec else self.invalid_key
-        identity = json.dumps([self.attempt_id, self.source, request, self.fingerprint, self.required])
+        parts: list[object] = [self.attempt_id, self.source, request, self.fingerprint, self.required]
+        if self.is_typed_profiler():
+            parts.append("profiler_v2")
+        identity = json.dumps(parts)
         digest = hashlib.sha256(identity.encode()).hexdigest()
         return f"{self.attempt_id}/{digest}/"
 
@@ -558,35 +575,53 @@ class EvidenceLedger:
             if name not in frames:
                 continue
             rows = len(frames[name])
+            population = "joined_rows" if name in self.join_audits else "analytical_rows"
             self.numeric_limitations.extend(f"{name}.{note}" for note in profile.numeric_limitations)
-            counts = [(None, rows)]
+            row_spec = MeasurementSpec(table=name, method="row_count", population=population)
+            # Retain what the profiler reported. Verification reads the trusted frame independently.
+            row_result = MeasurementResult(
+                source_rows=rows, eligible=rows, filter_unknown=0, valid=rows, unknown=0,
+                numerator=None, denominator=None, value=str(rows), unit="rows", precision="exact",
+            )
+            self.add(Evidence("profiler", "computed", name, spec=row_spec, result=row_result))
             for column, stats in profile.missing_data.column_stats.items():
                 count = stats.get("count")
-                if count is not None and math.isfinite(count) and int(count) == count and 0 <= count <= rows:
-                    counts.append((column, int(count)))
-            for column, count in counts:
-                missing = count if column is not None else 0
-                spec = MeasurementSpec(table=name, method="missing_count" if column is not None else "row_count",
-                                       column=column, population="joined_rows" if name in self.join_audits else "analytical_rows")
-                # Retain what the profiler reported. Verification reads the trusted frame independently.
-                result = MeasurementResult(source_rows=rows, eligible=rows, filter_unknown=0, valid=rows-missing,
-                                           unknown=missing, numerator=None, denominator=None, value=str(count),
-                                           unit="rows", precision="exact")
-                self.add(Evidence("profiler", "computed", name, column, count, rows, spec=spec, result=result))
+                if (count is None or isinstance(count, bool) or not math.isfinite(count)
+                        or int(count) != count or not 0 <= count <= rows):
+                    continue
+                missing = int(count)
+                count_spec = MeasurementSpec(
+                    table=name, method="missing_count", column=column, population=population,
+                )
+                count_result = MeasurementResult(
+                    source_rows=rows, eligible=rows, filter_unknown=0, valid=rows - missing, unknown=missing,
+                    numerator=None, denominator=None, value=str(missing), unit="rows", precision="exact",
+                )
+                self.add(Evidence("profiler", "computed", name, spec=count_spec, result=count_result))
+                if rows > 0:
+                    pct_spec = MeasurementSpec(
+                        table=name, method="missing_percent", column=column, population=population,
+                    )
+                    pct_value, pct_precision = numeric_text(Fraction(100 * missing, rows), False)
+                    pct_result = MeasurementResult(
+                        source_rows=rows, eligible=rows, filter_unknown=0, valid=rows - missing, unknown=missing,
+                        numerator=missing, denominator=rows, value=pct_value, unit="percent", precision=pct_precision,
+                    )
+                    self.add(Evidence("profiler", "computed", name, spec=pct_spec, result=pct_result))
 
 
 def _claim_matches_record(claim: dict, old_key: str, record: Evidence) -> str | None:
     """Return the exact historical report_ref if claim faithfully matches record, else None."""
-    from lib.report_compiler import evidence_ref, report_refs
+    from lib.report_compiler import report_ref_entries
 
-    refs = report_refs(old_key, record)
-    if not refs or record.spec is None or record.result is None:
+    entries = report_ref_entries(old_key, record)
+    if not entries or record.spec is None or record.result is None:
         return None
     if "spec" in claim and "result" in claim:
-        if (len(refs) == 1
+        if (len(entries) == 1 and entries[0][1] == "typed"
                 and claim.get("spec") == record.spec.model_dump(mode="json")
                 and claim.get("result") == record.result.model_dump(mode="json")):
-            return refs[0]
+            return entries[0][0]
         return None
     unit = claim.get("unit")
     if (unit in {"count", "percent"}
@@ -602,9 +637,10 @@ def _claim_matches_record(claim: dict, old_key: str, record: Evidence) -> str | 
         expected_value = record.numerator if unit == "count" else round(100 * record.numerator / record.denominator, 2)
         if claim.get("value") != expected_value:
             return None
-        ref = f"{evidence_ref(old_key)}:{unit}"
-        if ref in refs:
-            return ref
+        wanted = "legacy_percent" if unit == "percent" else "legacy_count"
+        for ref, presentation in entries:
+            if presentation == wanted:
+                return ref
     return None
 
 
@@ -620,7 +656,7 @@ def retry_review_context(previous: "Attempt", current: "Attempt") -> dict:
     undefined, optional, or changed-fingerprint record is retained. Historical IDs are context only,
     never citable.
     """
-    from lib.report_compiler import report_refs
+    from lib.report_compiler import report_ref_entries, report_refs
 
     old, new = previous.review_payload(), current.review_payload()
     context = dict(old)
@@ -670,17 +706,19 @@ def retry_review_context(previous: "Attempt", current: "Attempt") -> dict:
         if eligible:
             if has_ledgers:
                 old_rec = old_records.get(key)
-                old_refs = report_refs(key, old_rec) if old_rec is not None else []
-                if old_rec is not None and old_rec.fingerprint is not None and old_refs:
+                old_entries = report_ref_entries(key, old_rec) if old_rec is not None else []
+                if old_rec is not None and old_rec.fingerprint is not None and old_entries:
                     matches = index.get((canon(item), old_rec.fingerprint), [])
                     if len(matches) == 1:
                         candidate = matches[0]
                         new_rec = new_records.get(candidate)
-                        new_refs = report_refs(candidate, new_rec) if new_rec is not None else []
-                        if (len(old_refs) == len(new_refs)
-                                and [r.split(":")[2:] for r in old_refs] == [r.split(":")[2:] for r in new_refs]):
+                        new_entries = report_ref_entries(candidate, new_rec) if new_rec is not None else []
+                        if [p for _, p in old_entries] == [p for _, p in new_entries]:
                             matched_target = candidate
-                            matched_ref_pairs = list(zip(old_refs, new_refs))
+                            matched_ref_pairs = [
+                                (old_ref, new_ref)
+                                for (old_ref, _), (new_ref, _) in zip(old_entries, new_entries, strict=True)
+                            ]
             else:
                 matches = index.get((canon(item), None), [])
                 if len(matches) == 1:
@@ -775,6 +813,50 @@ def _ratio_details(result: MeasurementResult) -> str:
             f"{support.zero_denominators} paired zero denominators")
 
 
+def _display_percent(value: str, stored_precision: str) -> tuple[str, str]:
+    """Render a missing percentage readably while separating display precision from stored precision.
+
+    All Decimal operations are isolated from the ambient Decimal context.
+    Never labels a display-rounded value as exact.
+    """
+    work_prec = max(64, len(value) + 16)
+    with localcontext(Context(prec=work_prec, rounding=ROUND_HALF_EVEN)):
+        dec = Decimal(value)
+        if dec == 0:
+            display_dec = Decimal(0)
+            display_text = "0%"
+        elif dec == 100:
+            display_dec = Decimal(100)
+            display_text = "100%"
+        elif dec < Decimal("0.1"):
+            # Preserve at least 2 significant digits for small nonzero percentages (< 0.1%).
+            places = max(2, -dec.adjusted() + 1)
+            quant = Decimal(1).scaleb(-places)
+            display_dec = dec.quantize(quant, rounding=ROUND_HALF_EVEN)
+            display_text = f"{plain(display_dec)}%"
+        elif dec > Decimal("99.9"):
+            # Symmetrically preserve at least 2 significant digits of distance from 100% (> 99.9%).
+            gap = Decimal(100) - dec
+            places = max(2, -gap.adjusted() + 1)
+            quant = Decimal(1).scaleb(-places)
+            display_dec = dec.quantize(quant, rounding=ROUND_HALF_EVEN)
+            if display_dec >= 100:
+                places += 1
+                display_dec = dec.quantize(Decimal(1).scaleb(-places), rounding=ROUND_HALF_EVEN)
+            display_text = f"{plain(display_dec)}%"
+        else:
+            display_dec = dec.quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
+            display_text = f"{plain(display_dec)}%" if display_dec == dec else f"{display_dec}%"
+
+        display_rounded = display_dec != dec
+
+    if not display_rounded:
+        return display_text, stored_precision
+    if stored_precision == "exact":
+        return display_text, "display rounded; stored exact"
+    return display_text, f"display rounded; stored {stored_precision}"
+
+
 def describe_claim(claim: AggregateClaim | ScalarClaim) -> str:
     if isinstance(claim, ScalarClaim):
         r = claim.result
@@ -833,6 +915,10 @@ def describe_claim(claim: AggregateClaim | ScalarClaim) -> str:
             details.append("linear quartiles at (n-1)p")
         if claim.spec.method in {"outlier_count", "outlier_rate"}:
             details.append("strictly outside the 1.5 IQR fences")
+        if claim.spec.method == "missing_percent" and r.value is not None:
+            display_value, display_precision = _display_percent(r.value, r.precision)
+            details.append(display_precision)
+            return f"{claim.label}: {display_value} ({', '.join(details)})"
         details.append(r.precision)
         return f"{claim.label}: {r.value} {r.unit} ({', '.join(details)})"
     value = str(claim.numerator) if claim.unit == "count" else f"{claim.value:.2f}%"
@@ -1137,7 +1223,10 @@ def check_claims(report: AnalystOutput, ledger: EvidenceLedger, frames: dict[str
             issues.append(f"Claim {i} lacks matching current aggregate evidence.")
             continue
         if isinstance(claim, ScalarClaim):
-            if record.spec != claim.spec or record.result != claim.result or not _matches_recomputation(record, ledger, frames, recomputed):
+            if (record.legacy_count or record.numerator is not None or record.denominator is not None
+                    or record.missing_column is not None
+                    or record.spec != claim.spec or record.result != claim.result
+                    or not _matches_recomputation(record, ledger, frames, recomputed)):
                 issues.append(f"Claim {i} differs from the current verified scalar measurement.")
             continue
         expected_population = "joined_rows" if claim.table in ledger.join_audits else "analytical_rows"
@@ -1145,7 +1234,8 @@ def check_claims(report: AnalystOutput, ledger: EvidenceLedger, frames: dict[str
             issues.append(f"Claim {i} uses an unsupported business or entity population.")
             continue
         col = claim.missing_column
-        if (record.spec is None or record.spec.grouping is not None
+        if (record.numerator is None or record.denominator is None
+                or record.spec is None or record.spec.grouping is not None
                 or record.spec.method != ("missing_count" if col is not None else "row_count")
                 or record.spec.population != claim.population or record.spec.filters or record.spec.column != col
                 or record.table != claim.table or not _matches_recomputation(record, ledger, frames, recomputed)):

@@ -35,12 +35,13 @@ def test_contradictory_approval_becomes_rejection(block):
 
 
 def report_for(key):
-    return draft_for(evidence_ref(key) + ":count", "Coverage:")
+    return draft_for(evidence_ref(key), "Coverage:")
 
 
 def row_key(deps):
     return next(key for key, record in deps.evidence.records.items()
-                if record.table == "Sales" and record.source == "profiler" and record.missing_column is None)
+                if record.table == "Sales" and record.source == "profiler"
+                and record.spec and record.spec.method == "row_count")
 
 
 def warning():
@@ -104,15 +105,17 @@ async def test_bad_evidence_never_publishes(fault, sources, runtime, monkeypatch
     def tamper(report):
         claim = report.claims[0]
         if fault == "wrong_population":
-            claim.table = "Regions"
+            report.claims[0] = claim.model_copy(update={"spec": claim.spec.model_copy(update={"table": "Regions"})})
         elif fault == "wrong_count":
-            claim.numerator = 1
+            report.claims[0] = claim.model_copy(update={"result": claim.result.model_copy(update={"value": "1"})})
         elif fault == "wrong_percent":
-            claim.unit, claim.value = "percent", 50
+            report.claims[0] = claim.model_copy(
+                update={"result": claim.result.model_copy(update={"unit": "percent", "value": "50"})}
+            )
         elif fault == "bad_denominator":
-            claim.denominator = 4
+            report.claims[0] = claim.model_copy(update={"result": claim.result.model_copy(update={"eligible": 4})})
         elif fault.startswith("chart_"):
-            point = ChartDataPoint(label=claim.label, value=claim.value)
+            point = ChartDataPoint(label=claim.label, value=float(claim.result.value))
             if fault == "chart_value":
                 point.value += 1
             else:
@@ -147,7 +150,7 @@ async def test_retry_isolation_and_exact_decision(stage, sources, runtime):
             raise ValueError()
         first_evidence = first_evidence or row_key(deps)
         deps.dfs["Sales"].iloc[0, 1] = 99
-        report = draft_for(evidence_ref(row_key(deps)) + ":count", f"Draft {'A' if len(seen) == 1 else 'B'}")
+        report = draft_for(evidence_ref(row_key(deps)), f"Draft {'A' if len(seen) == 1 else 'B'}")
         if len(seen) > 1 and stage == "Targeted correction":
             report.final_report_markdown += " Literal 42."
         return SimpleNamespace(output=report)
@@ -194,7 +197,10 @@ async def test_modified_report_or_evidence_invalidates_review(part, monkeypatch,
         elif part == "charts":
             attempt.report.charts.append(ChartSpec(title="New chart", chart_type="bar", data_points=[]))
         elif part == "claim":
-            attempt.report.claims[0].value = 1
+            claim = attempt.report.claims[0]
+            attempt.report.claims[0] = claim.model_copy(
+                update={"result": claim.result.model_copy(update={"value": "1"})}
+            )
         elif part == "selection":
             attempt.selected_evidence = ()
         else:
@@ -364,12 +370,13 @@ async def test_profiler_percentage_uses_source_values_and_rounding(tmp_path, run
     pd.DataFrame({"amount": [1, 2, 3], "cost": [None, 3, 4]}).to_csv(path, index=False)
     def analyst(prompt, *, deps):
         key = next(k for k, item in deps.evidence.records.items()
-                   if item.table == "Sales" and item.missing_column == "cost")
-        report = draft_for(evidence_ref(key) + ":percent")
+                   if item.table == "Sales" and item.source == "profiler"
+                   and item.spec and item.spec.method == "missing_percent" and item.spec.column == "cost")
+        report = draft_for(evidence_ref(key))
         return SimpleNamespace(output=report)
     runtime.analyst.side_effect = analyst
     result = await missions.execute_analysis_mission(str(path))
-    assert result["analysis_status"] == "completed" and "33.33% (1/3)" in result["narrative"]
+    assert result["analysis_status"] == "completed" and "33.33%" in result["narrative"] and "1/3" in result["narrative"]
 
     original = missions._profile_sheet_async
     async def wrong_profile(*args):

@@ -119,7 +119,7 @@ async def test_omitted_obligation_blocks_before_critic(route, omit_id, sources, 
     runtime.multi.return_value.output.primary_questions = ["Q one?", "Q two?"]
 
     async def analyst(prompt, *, deps):
-        ref = evidence_ref(row_key(deps)) + ":count"
+        ref = evidence_ref(row_key(deps))
         all_obs = [ob for ob in obligations_for_prompt(prompt, [ref]) if ob.obligation_id != omit_id]
         return SimpleNamespace(output=draft_for(ref, "Coverage", obligations=all_obs))
 
@@ -139,7 +139,7 @@ async def test_omitted_obligation_recovers_on_retry(sources, runtime):
 
     async def analyst(prompt, *, deps):
         prompts.append(prompt)
-        ref = evidence_ref(row_key(deps)) + ":count"
+        ref = evidence_ref(row_key(deps))
         all_obs = obligations_for_prompt(prompt, [ref])
         if len(prompts) == 1:
             all_obs = [ob for ob in all_obs if ob.obligation_id != "Q2"]
@@ -166,7 +166,7 @@ async def test_unresolved_and_infeasible_obligations_block_without_partial_publi
     runtime.single.return_value.output.primary_questions = ["What is row count?", "What is causal discount lift?"]
 
     async def analyst(prompt, *, deps):
-        ref = evidence_ref(row_key(deps)) + ":count"
+        ref = evidence_ref(row_key(deps))
         obs = obligations_for_prompt(prompt, [ref])
         updated = [
             ob.model_copy(update={"status": status, "evidence_refs": [], "summary": "Cannot establish from data."})
@@ -232,7 +232,7 @@ async def test_tampered_compiled_obligations_fail_validation_and_invalidate_dige
     runtime.auto_obligations = False
 
     async def analyst(prompt, *, deps):
-        ref = evidence_ref(row_key(deps)) + ":count"
+        ref = evidence_ref(row_key(deps))
         return SimpleNamespace(output=draft_for(ref, "Coverage", obligations=obligations_for_prompt(prompt, [ref])))
 
     runtime.analyst.side_effect = analyst
@@ -260,7 +260,7 @@ async def test_targeted_correction_repairs_literal_digits_in_obligation_summary(
     runtime.auto_obligations = False
 
     async def analyst(prompt, *, deps):
-        ref = evidence_ref(row_key(deps)) + ":count"
+        ref = evidence_ref(row_key(deps))
         obs = obligations_for_prompt(prompt, [ref])
         obs[0] = obs[0].model_copy(update={"summary": f"1. Verified population [[{ref}]]."})
         return SimpleNamespace(output=draft_for(ref, "Coverage", obligations=obs))
@@ -364,7 +364,7 @@ async def test_critic_can_reject_inadequate_obligation_evidence_despite_valid_re
 
     async def analyst(prompt, *, deps):
         # Cites only trivial profiler row count for an analytical question.
-        ref = evidence_ref(row_key(deps)) + ":count"
+        ref = evidence_ref(row_key(deps))
         return SimpleNamespace(output=draft_for(ref, "Row count only", obligations=obligations_for_prompt(prompt, [ref])))
 
     runtime.analyst.side_effect = analyst
@@ -411,7 +411,7 @@ async def test_narrow_undefined_ratio_exception_preserves_obligation_boundary(q1
                       numerator_column="cost", denominator_column="amount",
                       missing_policy="complete_pairs", ratio_scale="percent",
                       grouping={"columns": ["team"], "missing": "exclude"})
-        ref = evidence_ref(row_key(deps)) + ":count"
+        ref = evidence_ref(row_key(deps))
         obs = obligations_for_prompt(prompt, [ref])
         if q1_status == "unresolved":
             obs = [
@@ -557,7 +557,7 @@ async def test_unknown_obligation_id_is_not_echoed_in_errors(sources, runtime):
     secret_id = "SECRET_OBLIGATION_TOKEN_999"
 
     async def analyst(prompt, *, deps):
-        ref = evidence_ref(row_key(deps)) + ":count"
+        ref = evidence_ref(row_key(deps))
         bad_obs = [
             *obligations_for_prompt(prompt, [ref]),
             DraftObligation(obligation_id=secret_id, status="answered", evidence_refs=[ref], summary="Extra."),

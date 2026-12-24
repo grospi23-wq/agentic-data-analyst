@@ -160,7 +160,11 @@ async def test_strategy_and_excluded_missingness(tmp_path, runtime, sheets):
     assert profile.missing_data.column_stats["id"] == {"count": 2, "pct": 66.67}
     assert set(profile.correlations) == {"amount", "cost"}
     deps = runtime.analyst.await_args.kwargs["deps"]
-    assert any(e.missing_column == "id" and e.result.value == "2" for e in deps.evidence.records.values())
+    assert any(
+        e.source == "profiler" and e.spec and e.spec.method == "missing_count"
+        and e.spec.column == "id" and e.result.value == "2"
+        for e in deps.evidence.records.values()
+    )
     prompt = (runtime.single if sheets == 1 else runtime.multi).await_args.args[0]
     assert "PRIVATE_SAMPLE" not in prompt and "sample_values" not in prompt and "sample_rows" not in prompt
     payload, _ = json.JSONDecoder().raw_decode(prompt[prompt.index("{"):])

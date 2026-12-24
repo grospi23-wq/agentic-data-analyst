@@ -32,8 +32,10 @@ def reviewed_csv(tmp_path, runtime, request, monkeypatch):
     pd.DataFrame({"amount": [1, 2, 3], "cost": [None, 3, 4]}).to_csv(path, index=False)
 
     def analyst(prompt, *, deps):
-        key = next(k for k, item in deps.evidence.records.items() if item.missing_column == "cost")
-        draft = draft_for(evidence_ref(key) + ":percent", "Missing cost:", chart=getattr(request, "param", "bar"))
+        key = next(k for k, item in deps.evidence.records.items()
+                   if item.source == "profiler" and item.spec
+                   and item.spec.method == "missing_percent" and item.spec.column == "cost")
+        draft = draft_for(evidence_ref(key), "Missing cost:", chart=getattr(request, "param", "bar"))
         draft.final_report_markdown += f". {WORDS}\n{CONCLUSION}"
         draft.hypothesis_validation = HYPOTHESIS
         draft.material_limitations = [LIMITATION]
@@ -84,13 +86,13 @@ async def test_publication_preserves_reviewed_prose_and_labels_only_checked_aggr
     assert len(sections) == 6
     assert HYPOTHESIS in sections[1] and "Critic-reviewed hypothesis assessment" in sections[1]
     assert all(text in sections[2] for text in ("Critic-reviewed interpretation", WORDS, CONCLUSION))
-    assert "Deterministically verified aggregates" in sections[3] and "33.33% (1/3)" in sections[3]
+    assert "Deterministically verified aggregates" in sections[3] and "33.33%" in sections[3] and "1/3" in sections[3]
     assert WORDS not in sections[3] and CONCLUSION not in sections[3]
-    assert "Whole-frame aggregate measurements" in sections[4]
+    assert "Verified scalar measurements" in sections[4]
     chart, = [s.chart for s in deck.slides[4].shapes if s.has_chart]
-    assert chart.series[0].name == "Whole-frame aggregate measurements"
-    assert [p.label for p in chart.plots[0].categories] == ["Sales: missing cost (percent)"]
-    assert list(chart.series[0].values) == [33.33]
+    assert chart.series[0].name == "Verified scalar measurements"
+    assert [p.label for p in chart.plots[0].categories] == ["Sales [analytical rows]: missing percent(cost)"]
+    assert list(chart.series[0].values) == [33.3333333333333]
     assert "Limitations and validation scope" in sections[5]
     assert all(text in sections[5] for text in (LIMITATION, VALIDATION_SCOPE, warning().reason))
     assert all(label not in "\n".join(sections) for label in (MISLEADING_TITLE, "Revenue loss"))

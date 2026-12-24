@@ -97,14 +97,16 @@ async def test_retry_prompt_compacts_and_recovers(kind, sources, runtime):
     context = json.loads(retry.split("Previous attempt:\n")[1].split("\nMeasurements to repeat")[0])
     current_evidence = json.loads(retry.split("Current evidence:\n")[1])
     mapping = context["historical_profiler_evidence_to_current_id"]
-    assert mapping[old_row] in current_evidence
+    ref_mapping = context["historical_profiler_report_ref_to_current_ref"]
+    assert old_row in mapping
+    assert current_evidence["profiler"]["Sales"]["row_count"]["report_ref"] in ref_mapping.values()
     assert old_row not in context["historical_evidence"]
     # Previously required legacy measurement was deterministically replayed, mapped, and compacted.
     meas_mapping = context["historical_measurement_evidence_to_current_id"]
     assert len(meas_mapping) == 1
-    replayed_key = next(iter(meas_mapping.values()))
-    assert current_evidence[replayed_key]["origin"] == "replay"
-    assert current_evidence[replayed_key]["spec"]["method"] == "missing_count"
+    replayed_items = [r for r in current_evidence["measurements"] if r["origin"] == "replay"]
+    assert len(replayed_items) == 1
+    assert replayed_items[0]["spec"]["method"] == "missing_count"
     assert not any(r["source"] == "measurement" for r in context["historical_evidence"].values())
     assert "populations" not in context and "Recheck the scope." in retry  # full decision still present
     assert '"missing_count"' in retry and "Measurements to repeat in this attempt: []" in retry

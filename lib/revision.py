@@ -7,7 +7,7 @@ import json
 
 import pandas as pd
 
-from lib.report_compiler import DRAFT_MARKER, report_refs
+from lib.report_compiler import DRAFT_MARKER, report_ref_entries
 from lib.validation import (
     EvidenceLedger, RAW_EVIDENCE_TOKEN, REFERENCE, describe_claim,
     disallowed_literal_digit_lines, grounded_digit_identifiers,
@@ -107,8 +107,11 @@ def apply_correction(draft: AnalystDraft, request: dict, correction: DraftCorrec
 
 def _identities(ledger: EvidenceLedger) -> dict[str, str]:
     # Equivalent fresh measurements compare equal across attempts, but cannot authorize citations.
-    return {ref: json.dumps([record.fingerprint, record.metric(), ref.split(":")[2:]])
-            for key, record in ledger.records.items() for ref in report_refs(key, record)}
+    return {
+        ref: json.dumps([record.fingerprint, record.metric(), presentation])
+        for key, record in ledger.records.items()
+        for ref, presentation in report_ref_entries(key, record)
+    }
 
 
 def revision_diff(before: AnalystDraft, after: AnalystDraft,

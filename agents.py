@@ -693,10 +693,10 @@ async def measure_table(ctx: RunContext[AnalystDeps], table: str, missing_column
     (use filters per cohort instead of grouping); grouped pearson supports view='rank' without comparison.
     For ratio_of_sums specify numerator_column, denominator_column, missing_policy (complete_pairs or all_eligible)
     and ratio_scale (ratio or percent). Use rank for grouping. Both sums use identical complete pairs.
-    Without it, return the legacy row or missing count.
-    Use existing eligible Current evidence (profiler counts/missingness where adequate and deterministically replayed
-    required measurements on retries) directly via their current report_refs; call measure_table only for new, failed,
-    or unrepaired measurements.
+    Without it, return the legacy row or missing count with explicit :count and :percent report_refs.
+    Use existing eligible Current evidence (typed profiler row_count, missing_count, and missing_percent where
+    adequate, and deterministically replayed required measurements on retries) directly via their exact current
+    report_refs; call measure_table only for new, failed, or unrepaired measurements.
     Use required=false only for optional exploratory questions. Cite exact strings from report_refs.
     Inspect the spec and result in claim. The application constructs the claims for publication.
     Failed, invalid and undefined responses return spec, result and allowed_corrections at the top level.

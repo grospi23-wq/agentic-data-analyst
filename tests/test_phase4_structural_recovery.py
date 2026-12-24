@@ -551,7 +551,7 @@ async def test_required_replayed_while_optional_not_replayed_and_preserved_in_hi
         _, rctx, repeat, curr = _parse_retry_sections(prompt)
         assert repeat == []
         # Only the 1 required measurement was replayed.
-        replayed = [r for r in curr.values() if r["source"] == "measurement" and r["origin"] == "replay"]
+        replayed = [r for r in curr.get("measurements", []) if r["source"] == "measurement" and r["origin"] == "replay"]
         assert len(replayed) == 1 and replayed[0]["required"] is True
         # Both optional measurements remain in historical_evidence, unmatched and uncompacted.
         hist_opt = [r for r in rctx["historical_evidence"].values() if r["source"] == "measurement"]
@@ -701,7 +701,7 @@ async def test_attempt1_exception_preserves_completed_measurements_for_attempt2_
         assert repeat2 == []
         assert rctx2["historical_evidence"] == {}
         replayed_refs = [
-            ref for rec in curr2.values()
+            ref for rec in curr2.get("measurements", [])
             if rec["source"] == "measurement" and rec["origin"] == "replay"
             for ref in rec["report_refs"]
         ]
@@ -746,9 +746,9 @@ async def test_failed_replay_is_observable_uncompacted_and_transient_failure_can
             assert len(diag2["measurement_replay"]["non_computed_entries"]) == 1
             assert any(spec["method"] == "sum" for spec in repeat2)
             assert any(r["status"] == "failed" for r in rctx2["historical_evidence"].values())
-            assert any(r["origin"] == "replay" and r["status"] == "failed" for r in curr2.values())
+            assert any(r["origin"] == "replay" and r["status"] == "failed" for r in curr2.get("measurements", []))
         row = await measure(ctx, "sum", table="Sales", column="amount")
-        ref = row["report_refs"][0] if row["status"] == "computed" else evidence_ref(row_key(deps)) + ":count"
+        ref = row["report_refs"][0] if row["status"] == "computed" else evidence_ref(row_key(deps))
         return SimpleNamespace(output=draft_for(ref, "Total"))
 
     runtime.analyst.side_effect = analyst
@@ -960,7 +960,7 @@ async def test_single_multi_and_sql_routes_recover_and_reject_stale_measurement_
         assert repeat3 == []
         assert "Selection lacks matching current aggregate evidence." in diag3["check_failures"]
         replayed_refs = [
-            ref for rec in curr3.values()
+            ref for rec in curr3.get("measurements", [])
             if rec["source"] == "measurement" and rec["origin"] == "replay"
             for ref in rec["report_refs"]
         ]
@@ -1437,7 +1437,7 @@ async def test_transient_failed_legacy_count_recovers_with_count_and_percent_ref
             return SimpleNamespace(output=report_for(row_key(deps)))
         _, _, repeat2, curr2 = _parse_retry_sections(prompt)
         assert repeat2 == []
-        replayed = [r for r in curr2.values() if r["source"] == "measurement" and r["origin"] == "replay"]
+        replayed = [r for r in curr2.get("measurements", []) if r["source"] == "measurement" and r["origin"] == "replay"]
         assert len(replayed) == 1 and replayed[0]["status"] == "computed"
         refs = replayed[0]["report_refs"]
         assert len(refs) == 2 and refs[0].endswith(":count") and refs[1].endswith(":percent")
@@ -1678,7 +1678,7 @@ async def test_retry_satisfies_obligations_with_replayed_and_profiler_evidence_w
         assert repeat2 == []
         assert any("optional measurement (required=false)" in issue for issue in diag2["check_failures"])
         replayed_sum_ref = rctx2["historical_measurement_report_ref_to_current_ref"][rctx2["selected_evidence"][0]]
-        profiler_count_ref = evidence_ref(row_key(deps)) + ":count"
+        profiler_count_ref = evidence_ref(row_key(deps))
         return SimpleNamespace(output=AnalystDraft(
             selected_evidence=[replayed_sum_ref, profiler_count_ref],
             obligations=[

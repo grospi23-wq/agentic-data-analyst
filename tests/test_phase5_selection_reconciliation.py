@@ -37,9 +37,10 @@ OBLIGATIONS = (AnalyticalObligation(obligation_id="Q1", kind="primary_question",
 # ---------------------------------------------------------------------------
 
 def profiler_counts(deps, table):
-    """Whole-frame profiler :count report_refs in ledger order (row count first, then columns)."""
-    return [evidence_ref(key) + ":count" for key, rec in deps.evidence.records.items()
-            if rec.source == "profiler" and rec.table == table]
+    """Typed whole-frame profiler report_refs in ledger order (row_count first, then missing_count)."""
+    return [evidence_ref(key) for key, rec in deps.evidence.records.items()
+            if rec.source == "profiler" and rec.table == table
+            and rec.spec and rec.spec.method in {"row_count", "missing_count"}]
 
 
 async def run12_draft(prompt, deps, *, table="Sales", selected_measures=1, unused_profiler=3, tail=""):
@@ -89,13 +90,13 @@ def reconciliations(attempt):
 FRAME = pd.DataFrame({"amount": [2, 5, None], "cost": [1, 4, 2], "units": [1, 1, 1], "void": [None, None, None]})
 
 
-def add_profiler(ctx, column=None, table="Sales"):
+def add_profiler(ctx, column=None, table="Sales", *, method=None):
     frame = ctx.frames[table]
-    spec = MeasurementSpec(table=table, method="missing_count" if column else "row_count",
+    resolved_method = method or ("missing_count" if column else "row_count")
+    spec = MeasurementSpec(table=table, method=resolved_method,
                            column=column, population="analytical_rows")
     result = calculate(spec, frame, None)
-    count, rows = count_and_population(result)
-    return ctx.deps.evidence.add(Evidence("profiler", "computed", table, column, count, rows, spec=spec, result=result))
+    return ctx.deps.evidence.add(Evidence("profiler", "computed", table, spec=spec, result=result))
 
 
 async def build_world():
@@ -105,9 +106,22 @@ async def build_world():
                                  ("rows", "row_count", {})):
         refs[name] = (await measure(ctx, method, table="Sales", **fields))["report_refs"][0]
     refs["units_optional"] = (await measure(ctx, "sum", table="Sales", column="units", required=False))["report_refs"][0]
-    keys = {name: add_profiler(ctx, column) for name, column in
-            (("prof_rows", None), ("prof_amount", "amount"), ("prof_cost", "cost"))}
-    refs.update({name: evidence_ref(key) + ":count" for name, key in keys.items()})
+    keys = {
+        "prof_rows": add_profiler(ctx, None),
+        "prof_amount": add_profiler(ctx, "amount"),
+        "prof_amount_pct": add_profiler(ctx, "amount", method="missing_percent"),
+        "prof_cost": add_profiler(ctx, "cost"),
+    }
+    refs.update({name: evidence_ref(key) for name, key in keys.items()})
+    # Also include a legacy dual-unit profiler-shaped record to verify bare-ref rejection & sibling retention.
+    legacy_spec = MeasurementSpec(table="Sales", method="row_count", population="analytical_rows")
+    legacy_res = calculate(legacy_spec, FRAME, None)
+    count, rows = count_and_population(legacy_res)
+    legacy_key = ctx.deps.evidence.add(
+        Evidence("profiler", "computed", "Sales", None, count, rows, spec=legacy_spec, result=legacy_res, legacy_count=True)
+    )
+    keys["legacy_prof_rows"] = legacy_key
+    refs["legacy_prof_rows"] = evidence_ref(legacy_key) + ":count"
     return SimpleNamespace(ctx=ctx, ledger=ctx.deps.evidence, frames=ctx.frames, keys=keys, **refs)
 
 
@@ -172,7 +186,7 @@ async def test_single_and_multi_table_missions_reconcile_against_their_own_table
     assert result["presentation_status"] == "generated", result["reason"]
     record, = reconciliations(last_attempt(runtime))
     assert len(record["added"]) == 2 and len(record["pruned"]) == 3
-    assert runtime.analyst.await_count == 1 and all(ref.endswith(":count") for ref in seen.unused[0])
+    assert runtime.analyst.await_count == 1 and all(not ref.endswith((":count", ":percent")) for ref in seen.unused[0])
 
 
 async def test_pruning_is_verified_by_fresh_recomputation_from_trusted_frames(runtime, sources, monkeypatch):
@@ -630,13 +644,13 @@ async def test_unit_audit_integrity_original_untouched_and_only_selection_change
 # ---------------------------------------------------------------------------
 
 def bad_ref_cases(w):
-    prof_key = w.keys["prof_rows"]
+    legacy_key = w.keys["legacy_prof_rows"]
     cost_key = next(k for k, r in w.ledger.records.items() if r.source == "measurement" and r.spec.column == "cost")
     return {
         "whitespace": (f" {w.cost}", "obligation", "surrounding whitespace"),
         "casing": (w.cost.upper(), "obligation", "casing differs from the exact current report_ref"),
         "raw_id": (cost_key, "obligation", "Raw evidence_id keys are not citable"),
-        "bare_count_ref": (evidence_ref(prof_key), "obligation", "Whole-frame count evidence requires an explicit"),
+        "bare_count_ref": (evidence_ref(legacy_key), "obligation", "Whole-frame count evidence requires an explicit"),
         "typed_suffix": (w.cost + ":count", "obligation", "Typed measurement report_refs must be cited exactly"),
         "positional": ("1", "obligation", "Positional numeric markers are not valid"),
         "bracketed": (f"[[{w.cost}]]", "obligation", "must be a bare report_ref without"),
@@ -793,7 +807,7 @@ async def test_unit_an_ineligible_existing_selection_blocks_reconciliation():
 # ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize("where", ["narrative", "hypothesis", "limitation", "obligation", "chart", "notes",
-                                   "unsupported", "base_reference", "upper_note"])
+                                   "unsupported", "upper_note"])
 async def test_unit_any_mention_of_a_profiler_selection_prevents_pruning(where):
     w = await build_world()
     mention = {"narrative": dict(md=f"Amount [[{w.amount}]]. Cost [[{w.cost}]]. Rows [[{w.prof_rows}]]."),
@@ -803,7 +817,6 @@ async def test_unit_any_mention_of_a_profiler_selection_prevents_pruning(where):
                "chart": dict(charts=[DraftChart(chart_type="bar", evidence_refs=[w.prof_rows])]),
                "notes": dict(notes=[f"Considered {w.prof_rows}."]),
                "unsupported": dict(unsupported=[f"Checked {w.prof_rows}."]),
-               "base_reference": dict(notes=[f"Considered {w.prof_rows.rsplit(':', 1)[0]}."]),
                "upper_note": dict(notes=[f"Considered {w.prof_rows.upper()}."])}[where]
     draft = make_draft(w, selected=[w.prof_rows, w.amount, w.cost], **mention)
     out, audit = reconcile(w, draft)
@@ -812,11 +825,11 @@ async def test_unit_any_mention_of_a_profiler_selection_prevents_pruning(where):
 
 async def test_unit_percent_citation_keeps_the_sibling_count_selection():
     w = await build_world()
-    percent = w.prof_rows.replace(":count", ":percent")
-    draft = make_draft(w, selected=[w.prof_rows, percent, w.amount, w.cost],
+    percent = w.legacy_prof_rows.replace(":count", ":percent")
+    draft = make_draft(w, selected=[w.legacy_prof_rows, percent, w.amount, w.cost],
                        md=f"Amount [[{w.amount}]]. Cost [[{w.cost}]]. Share [[{percent}]].")
     out, audit = reconcile(w, draft)
-    assert audit is None and out.selected_evidence == [w.prof_rows, percent, w.amount, w.cost]
+    assert audit is None and out.selected_evidence == [w.legacy_prof_rows, percent, w.amount, w.cost]
     assert issues(w, out) == [TextIssue.COVERAGE]
 
 
@@ -839,7 +852,7 @@ async def test_unit_tampered_profiler_evidence_is_kept_so_the_defect_stays_visib
     assert [a["ref"] for a in audit["pruned"]] == [w.prof_rows]
     assert w.prof_amount in out.selected_evidence
     found = issues(w, out)
-    assert "Claim 1 lacks matching current aggregate evidence." in found and TextIssue.COVERAGE in found
+    assert "Claim 1 differs from the current verified scalar measurement." in found and TextIssue.COVERAGE in found
 
 
 async def test_unit_changed_source_frames_disable_pruning():

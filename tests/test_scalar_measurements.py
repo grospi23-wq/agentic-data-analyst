@@ -399,20 +399,59 @@ async def test_cross_attempt_evidence_and_tiny_scalar_fabrication():
     assert check_claims(report_for(fresh["claim"]), ledger, frames, set())
 
 
-async def test_legacy_measurement_request_and_profiler_share_the_scalar_contract():
-    from lib.validation import check_claims
+async def test_missing_count_shared_result_and_distinct_claim_contracts():
     from generated_modules.data_profiler import get_full_profile
-    ctx = context(pd.DataFrame({"v":[1,None,3]}))
+    from lib.report_compiler import compile_report
+    from lib.validation import check_claims
+    from schema import AggregateClaim
+
+    ctx = context(pd.DataFrame({"v": [1, None, 3]}))
     ledger, frames = ctx.deps.evidence, ctx.frames
-    ledger.add_profiles({"Records":get_full_profile(frames["Records"])},frames)
+    ledger.add_profiles({"Records": get_full_profile(frames["Records"])}, frames)
+
     legacy = json.loads(await agents.measure_table(ctx, "Records", "v"))
-    row = await measure(ctx, "missing_count", column="v")
-    assert (legacy["numerator"],legacy["denominator"]) == (1,3)
-    claim = row["claim"]
-    for key, record in ledger.records.items():
-        if record.spec.method == "missing_count":
-            assert record.result.value == "1" and record.spec == ledger.records[row["evidence_id"]].spec
-            assert not check_claims(report_for(claim | {"evidence_id":key}), ledger, frames, set())
+    typed = await measure(ctx, "missing_count", column="v")
+    assert (legacy["numerator"], legacy["denominator"]) == (1, 3)
+
+    records = {
+        key: record for key, record in ledger.records.items()
+        if record.spec is not None and record.spec.method == "missing_count"
+    }
+    assert len(records) == 3
+    legacy_key = legacy["evidence_id"]
+    typed_key = typed["evidence_id"]
+    profiler_key, = [k for k, r in records.items() if r.source == "profiler"]
+    assert set(records) == {profiler_key, typed_key, legacy_key}
+
+    # All three paths agree on the underlying measurement.
+    for record in records.values():
+        assert record.spec == records[typed_key].spec
+        assert record.result == records[typed_key].result
+        assert record.result.value == "1"
+
+    # Typed evidence accepts the matching scalar claim.
+    for key in (profiler_key, typed_key):
+        report = report_for(typed["claim"] | {"evidence_id": key})
+        assert not check_claims(report, ledger, frames, set())
+
+    # Legacy evidence must reject a scalar claim, even for identical data.
+    forged = report_for(typed["claim"] | {"evidence_id": legacy_key})
+    assert check_claims(forged, ledger, frames, set()) == [
+        "Claim 1 differs from the current verified scalar measurement."
+    ]
+
+    # Both explicitly issued legacy presentations remain valid.
+    assert len(legacy["report_refs"]) == 2
+    for unit, value in (("count", 1), ("percent", 33.33)):
+        ref = evidence_ref(legacy_key) + ":" + unit
+        assert ref in legacy["report_refs"]
+        report = compile_report(draft_for(ref), ledger)
+        claim, = report.claims
+        assert isinstance(claim, AggregateClaim)
+        assert claim.evidence_id == legacy_key
+        assert (claim.unit, claim.value) == (unit, value)
+        assert (claim.numerator, claim.denominator) == (1, 3)
+        assert not check_claims(report, ledger, frames, set())
 
 
 @pytest.mark.parametrize("method,fields,value", [
