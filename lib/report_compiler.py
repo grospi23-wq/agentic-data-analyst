@@ -1,12 +1,17 @@
 """Compile each candidate's model citations into the publication contract."""
 
 from base64 import b32encode
+from collections.abc import Mapping, Sequence
 from hashlib import sha256
 import re
 from typing import Any, Literal
 
-from lib.measurements import MeasurementResult, ScalarClaim, count_and_population
-from lib.validation import Evidence, EvidenceLedger, RAW_EVIDENCE_TOKEN
+from lib.evidence_charts import publication_chart
+from lib.measurements import GroupedResult, MeasurementResult, ScalarClaim, count_and_population
+from lib.validation import (
+    Evidence, EvidenceLedger, GroundedIdentifiers, RAW_EVIDENCE_TOKEN,
+    disallowed_literal_digit_lines, grounded_digit_identifiers,
+)
 from schema import (
     AggregateClaim, AnalyticalObligation, AnalystDraft, AnalystOutput, ChartSpec, ObligationResponse,
 )
@@ -291,15 +296,23 @@ def compile_report(
         claims.append(_claim(ref, key, ledger))
         positions[ref] = len(claims)
 
-    def position(ref: str, field: str) -> int:
+    def position(ref: str, field: str, *, mandatory_obligation: bool = False) -> int:
         if ref not in positions:
+            if mandatory_obligation and ref in index:
+                rec = ledger.records[index[ref]]
+                if rec.source == "measurement" and not rec.required:
+                    raise CompilationError(
+                        f"An evidence reference in {field} is absent from selected_evidence "
+                        "(optional measurements also cannot back mandatory obligations; replace with a required measurement "
+                        "and include it in selected_evidence)."
+                    )
             raise CompilationError(_diagnose_missing_ref(
                 ref, field, index=index, aliases=aliases,
                 case_index=case_index, ledger=ledger, in_selection=False,
             ))
         return positions[ref]
 
-    def resolve(text: str, field: str) -> str:
+    def resolve(text: str, field: str, *, mandatory_obligation: bool = False) -> str:
         remainder = DRAFT_MARKER.sub("", text)
         if "[[" in remainder or "]]" in remainder:
             raise CompilationError(
@@ -309,7 +322,10 @@ def compile_report(
             raise CompilationError(
                 f"Unbracketed evidence reference token in {field}; enclose exact current report_refs in double brackets [[...]]."
             )
-        return DRAFT_MARKER.sub(lambda match: f"[[{position(match[1], field)}]]", text)
+        return DRAFT_MARKER.sub(
+            lambda match: f"[[{position(match[1], field, mandatory_obligation=mandatory_obligation)}]]",
+            text,
+        )
 
     expected_obligations = {ob.obligation_id: ob for ob in obligations}
     compiled_by_id: dict[str, ObligationResponse] = {}
@@ -321,8 +337,11 @@ def compile_report(
             raise CompilationError(f"Duplicate obligation accounting for {ob.obligation_id}.")
         if len(set(item.evidence_refs)) != len(item.evidence_refs):
             raise CompilationError(f"Evidence references for obligation {ob.obligation_id} must be distinct.")
-        claim_refs = [position(ref, f"obligation {ob.obligation_id} evidence_refs") for ref in item.evidence_refs]
-        summary = resolve(item.summary, f"obligation {ob.obligation_id} summary")
+        claim_refs = [
+            position(ref, f"obligation {ob.obligation_id} evidence_refs", mandatory_obligation=True)
+            for ref in item.evidence_refs
+        ]
+        summary = resolve(item.summary, f"obligation {ob.obligation_id} summary", mandatory_obligation=True)
         declared_refs = set(item.evidence_refs)
         if any(cited not in declared_refs for cited in DRAFT_MARKER.findall(item.summary)):
             raise CompilationError(
@@ -354,6 +373,401 @@ def compile_report(
         join_limitations=ledger.join_limitations(), population_limitations=ledger.population_limitations(),
         numeric_limitations=ledger.mandatory_numeric_limitations(),
     )
+
+
+_ROLE_CATEGORY_TOKEN = re.compile(r"\bcategory[ \t]+`[^`\r\n]+`(?!`)", re.IGNORECASE)
+
+
+def _historical_ref_sets(historical_evidence: Sequence[Any], current_index: Mapping[str, str]) -> tuple[set[str], set[str]]:
+    """Collect historical keys and report_refs from prior attempts that are not valid in the current attempt."""
+    hist_keys: set[str] = set()
+    hist_refs: set[str] = set()
+    for snap in historical_evidence:
+        records = getattr(snap, "records", None)
+        if not isinstance(records, Mapping):
+            continue
+        for key, rec in records.items():
+            if not isinstance(key, str) or not isinstance(rec, Evidence):
+                continue
+            hist_keys.add(key)
+            alias = evidence_ref(key)
+            if alias not in current_index:
+                hist_refs.add(alias)
+            for ref in report_refs(key, rec):
+                if ref not in current_index:
+                    hist_refs.add(ref)
+    return hist_keys, hist_refs
+
+
+def _diagnose_grounded_identifiers(
+    ledger: EvidenceLedger,
+    frames: Mapping[str, Any],
+    obligations: tuple[AnalyticalObligation, ...],
+) -> GroundedIdentifiers:
+    """Build grounded identifiers from reconciled frames, obligations, and current computed grouped records."""
+    grouped_claims: list[ScalarClaim] = []
+    for key, rec in ledger.records.items():
+        if rec.source in {"measurement", "profiler"} and rec.status == "computed" and isinstance(rec.result, GroupedResult):
+            for ref in report_refs(key, rec):
+                try:
+                    cl = _claim(ref, key, ledger)
+                except CompilationError:
+                    continue
+                if isinstance(cl, ScalarClaim):
+                    grouped_claims.append(cl)
+                break
+    dummy = AnalystOutput(
+        claims=grouped_claims,
+        obligations=[],
+        validation_notes=[],
+        hypothesis_validation="",
+        final_report_markdown="",
+    )
+    return grounded_digit_identifiers(dummy, frames, obligations)
+
+
+def diagnose_draft(
+    draft: AnalystDraft,
+    ledger: EvidenceLedger,
+    obligations: tuple[AnalyticalObligation, ...] = (),
+    *,
+    frames: Mapping[str, Any] | None = None,
+    historical_evidence: Sequence[Any] = (),
+    primary_error: str | None = None,
+    max_issues: int = 12,
+    max_total_chars: int = 2400,
+) -> list[str]:
+    """Collect independently identifiable draft defects fail-closed without mutating or authorizing anything.
+
+    Diagnostics are value-free, grouped by category and safe location, deduplicated, and bounded
+    round-robin across categories so repeated defects in one category never mask other categories.
+    """
+    categories: dict[str, list[str]] = {
+        "selection": [],
+        "references": [],
+        "obligations": [],
+        "charts": [],
+        "text": [],
+    }
+
+    def add(cat: str, msg: str) -> None:
+        if msg and msg not in categories[cat]:
+            categories[cat].append(msg)
+
+    index: dict[str, str] = {}
+    aliases: dict[str, str] = {}
+    ambiguous_aliases: set[str] = set()
+    ambiguous_refs: set[str] = set()
+    for key, record in ledger.records.items():
+        alias = evidence_ref(key)
+        if alias in aliases:
+            ambiguous_aliases.add(alias)
+        else:
+            aliases[alias] = key
+        for ref in report_refs(key, record):
+            if ref in index or ref in ambiguous_refs:
+                ambiguous_refs.add(ref)
+                index.pop(ref, None)
+            else:
+                index[ref] = key
+    for amb in ambiguous_aliases:
+        ambiguous_refs.add(amb)
+        index.pop(amb, None)
+        index.pop(f"{amb}:count", None)
+        index.pop(f"{amb}:percent", None)
+    if ambiguous_aliases or ambiguous_refs:
+        add("references", "Ambiguous evidence reference in the current attempt.")
+    case_index = {ref.casefold(): ref for ref in index}
+    hist_keys, hist_refs = _historical_ref_sets(historical_evidence, index)
+
+    # Resolve eligibility of each valid current ref once so we never fabricate claims.
+    claim_cache: dict[str, AggregateClaim | ScalarClaim | None] = {}
+    claim_error: dict[str, str] = {}
+
+    def resolve_claim(ref: str) -> AggregateClaim | ScalarClaim | None:
+        if ref in claim_cache:
+            return claim_cache[ref]
+        key = index.get(ref)
+        if key is None:
+            claim_cache[ref] = None
+            return None
+        try:
+            cl = _claim(ref, key, ledger)
+        except CompilationError as exc:
+            claim_cache[ref] = None
+            claim_error[ref] = str(exc)
+            return None
+        claim_cache[ref] = cl
+        return cl
+
+    def ref_error(ref: str, field: str, *, in_selection: bool) -> str | None:
+        if ref in ambiguous_refs or ref in ambiguous_aliases:
+            return "Ambiguous evidence reference in the current attempt."
+        if ref in index:
+            if resolve_claim(ref) is None:
+                return claim_error.get(ref) or "Selection lacks matching current aggregate evidence."
+            if not in_selection and ref not in valid_selected:
+                return f"A current report_ref cited in {field} is missing from selected_evidence; add it to selected_evidence."
+            return None
+        if ref in hist_refs or ref in hist_keys:
+            return (
+                f"A historical evidence reference from a prior attempt is cited in {field}; "
+                "replace it with the current attempt report_ref."
+            )
+        return _diagnose_missing_ref(
+            ref, field, index=index, aliases=aliases,
+            case_index=case_index, ledger=ledger, in_selection=in_selection,
+        )
+
+    # 1. Selection defects (distinctness, validity, eligibility).
+    seen_sel: set[str] = set()
+    valid_selected: set[str] = set()
+    dup_count = 0
+    sel_error_counts: dict[str, int] = {}
+    for ref in draft.selected_evidence:
+        if ref in seen_sel:
+            dup_count += 1
+            continue
+        seen_sel.add(ref)
+        err = ref_error(ref, "selected_evidence", in_selection=True)
+        if err is not None:
+            sel_error_counts[err] = sel_error_counts.get(err, 0) + 1
+        else:
+            valid_selected.add(ref)
+    if dup_count:
+        add("selection", "Selected evidence references must be distinct.")
+    for err, count in sel_error_counts.items():
+        suffix = f" ({count} entries)" if count > 1 else ""
+        add("selection", err + suffix)
+
+    # 2. Text marker & reference defects across narrative, hypothesis, limitations, obligations, charts.
+    expected_obligations = {ob.obligation_id: ob for ob in obligations}
+    has_unresolved_citations = bool(sel_error_counts)
+    missing_from_sel_fields: list[str] = []
+    text_checks: list[tuple[str, str]] = [
+        ("final_report_markdown", draft.final_report_markdown),
+        ("hypothesis_validation", draft.hypothesis_validation),
+        *[("material_limitations", text) for text in draft.material_limitations],
+    ]
+
+    def scan_text(text: str, field: str, *, mandatory_obligation: bool = False) -> list[str]:
+        nonlocal has_unresolved_citations
+        remainder = DRAFT_MARKER.sub("", text)
+        if "[[" in remainder or "]]" in remainder:
+            add(
+                "references",
+                f"Malformed evidence marker in {field}; use balanced [[...]] without nested or adjacent outer square brackets.",
+            )
+        if RAW_EVIDENCE_TOKEN.search(remainder):
+            add(
+                "references",
+                f"Unbracketed evidence reference token in {field}; enclose exact current report_refs in double brackets [[...]].",
+            )
+        refs = DRAFT_MARKER.findall(text)
+        for ref in refs:
+            err = ref_error(ref, field, in_selection=False)
+            if err is not None:
+                if ref in index and ref not in valid_selected:
+                    rec = ledger.records[index[ref]]
+                    if mandatory_obligation and rec.source == "measurement" and not rec.required:
+                        add(
+                            "obligations",
+                            f"Optional measurement evidence cannot back mandatory {field}; use required measurements.",
+                        )
+                        add(
+                            "references",
+                            f"An evidence reference in {field} is absent from selected_evidence "
+                            "(optional measurements also cannot back mandatory obligations; replace with a required measurement "
+                            "and include it in selected_evidence).",
+                        )
+                    elif field not in missing_from_sel_fields:
+                        missing_from_sel_fields.append(field)
+                else:
+                    has_unresolved_citations = True
+                    add("references", err)
+        return refs
+
+    for fname, txt in text_checks:
+        scan_text(txt, fname)
+
+    # 3. Obligation accounting & obligation-reference consistency.
+    seen_ob_ids: set[str] = set()
+    unknown_ob_count = 0
+    unresolved_ob_ids: list[str] = []
+    for item in draft.obligations:
+        ob = expected_obligations.get(item.obligation_id)
+        if ob is None:
+            unknown_ob_count += 1
+            safe_refs_field = "an unknown obligation evidence_refs"
+            safe_summary_field = "an unknown obligation summary"
+        else:
+            if ob.obligation_id in seen_ob_ids:
+                add("obligations", f"Duplicate obligation accounting for {ob.obligation_id}.")
+            seen_ob_ids.add(ob.obligation_id)
+            if item.status != "answered":
+                unresolved_ob_ids.append(ob.obligation_id)
+            safe_refs_field = f"obligation {ob.obligation_id} evidence_refs"
+            safe_summary_field = f"obligation {ob.obligation_id} summary"
+            text_checks.append((safe_summary_field, item.summary))
+
+        if len(set(item.evidence_refs)) != len(item.evidence_refs):
+            add("obligations", f"Evidence references for {safe_refs_field} must be distinct.")
+        declared_refs = set(item.evidence_refs)
+        for ref in item.evidence_refs:
+            rec = ledger.records[index[ref]] if ref in index else None
+            is_optional_meas = rec is not None and rec.source == "measurement" and not rec.required
+            if is_optional_meas:
+                add(
+                    "obligations",
+                    f"Optional measurement evidence cannot back mandatory {safe_refs_field}; use required measurements.",
+                )
+            err = ref_error(ref, safe_refs_field, in_selection=False)
+            if err is not None:
+                if ref in index and ref not in valid_selected:
+                    if is_optional_meas:
+                        add(
+                            "references",
+                            f"An evidence reference in {safe_refs_field} is absent from selected_evidence "
+                            "(optional measurements also cannot back mandatory obligations; replace with a required measurement "
+                            "and include it in selected_evidence).",
+                        )
+                    elif safe_refs_field not in missing_from_sel_fields:
+                        missing_from_sel_fields.append(safe_refs_field)
+                else:
+                    has_unresolved_citations = True
+                    add("references", err)
+        summary_refs = scan_text(item.summary, safe_summary_field, mandatory_obligation=True)
+        if any(cited not in declared_refs for cited in summary_refs):
+            add("obligations", f"Summary for {safe_summary_field.removesuffix(' summary')} cites evidence absent from its evidence_refs.")
+
+    if unknown_ob_count:
+        add("obligations", "An obligation response uses an unknown obligation_id.")
+    missing_obs = [ob.obligation_id for ob in obligations if ob.obligation_id not in seen_ob_ids]
+    if missing_obs:
+        add("obligations", f"Missing analytical obligation accounting for: {', '.join(missing_obs)}.")
+    if unresolved_ob_ids:
+        add("obligations", f"Analytical obligation(s) marked unresolved or infeasible: {', '.join(unresolved_ob_ids)}.")
+
+    # 4. Independently verifiable chart defects (reusing publication_chart; respecting group_series="measure" default).
+    for ci, ch in enumerate(draft.charts):
+        chart_label = f"Chart {ci + 1} ({ch.chart_type})"
+        has_dups = len(set(ch.evidence_refs)) != len(ch.evidence_refs)
+        if has_dups:
+            add("charts", f"{chart_label} is invalid: Chart references must be distinct valid claims without proposed data points.")
+        resolved_claims: list[AggregateClaim | ScalarClaim] = []
+        all_resolved = True
+        for ref in ch.evidence_refs:
+            err = ref_error(ref, "chart evidence_refs", in_selection=False)
+            if err is not None:
+                if ref in index and ref not in valid_selected:
+                    if "chart evidence_refs" not in missing_from_sel_fields:
+                        missing_from_sel_fields.append("chart evidence_refs")
+                else:
+                    has_unresolved_citations = True
+                    add("references", err)
+            cl = resolve_claim(ref)
+            if cl is None:
+                all_resolved = False
+            else:
+                resolved_claims.append(cl)
+        if all_resolved and not has_dups and resolved_claims:
+            temp_spec = ChartSpec(
+                chart_type=ch.chart_type,
+                title="",
+                group_series=ch.group_series,
+                claim_refs=list(range(1, len(resolved_claims) + 1)),
+            )
+            try:
+                publication_chart(temp_spec, resolved_claims)
+            except ValueError as exc:
+                add("charts", f"{chart_label} is invalid: {exc}")
+        elif resolved_claims:
+            # Partial resolution: only report defects verifiable independently of unresolved refs.
+            if len(ch.evidence_refs) > 1 and any(
+                isinstance(cl, ScalarClaim) and isinstance(cl.result, GroupedResult) for cl in resolved_claims
+            ):
+                add("charts", f"{chart_label} is invalid: A grouped series must come from one common measurement.")
+            if ch.chart_type == "pie" and any(
+                isinstance(cl, ScalarClaim) and cl.spec.method == "ratio_of_sums" for cl in resolved_claims
+            ):
+                add("charts", f"{chart_label} is invalid: Ratios are not additive parts of a whole.")
+
+    if missing_from_sel_fields:
+        for field in missing_from_sel_fields:
+            add("references", f"A current report_ref cited in {field} is missing from selected_evidence; add it to selected_evidence.")
+
+    # 5. Literal-digit check (only when frames context is available; respects grounded digit identifiers).
+    if frames is not None:
+        grounded = _diagnose_grounded_identifiers(ledger, frames, obligations)
+        literal_fields: list[str] = []
+        for fname, txt in text_checks:
+            bad_lines = disallowed_literal_digit_lines(txt, DRAFT_MARKER, grounded)
+            if has_unresolved_citations:
+                # Defer lines with role-bound category backticks when unresolved citations could supply categories.
+                bad_lines = [(i, line) for i, line in bad_lines if not _ROLE_CATEGORY_TOKEN.search(line)]
+            if bad_lines and fname not in literal_fields:
+                literal_fields.append(fname)
+        if literal_fields:
+            add(
+                "text",
+                f"Unreferenced literal digits detected in {', '.join(literal_fields)}; "
+                "use valid [[report_ref]] citations or grounded role-bound identifiers.",
+            )
+
+    # Category-fair round-robin assembly with explicit truncation notice.
+    result: list[str] = []
+    emitted: set[str] = set()
+    total_chars = 0
+    if primary_error:
+        result.append(primary_error)
+        emitted.add(primary_error)
+        total_chars += len(primary_error)
+
+    # Filter out duplicates of primary_error across all categories.
+    queues: list[tuple[str, list[str]]] = [
+        (cat, [m for m in msgs if m not in emitted])
+        for cat, msgs in categories.items()
+    ]
+    queues = [(cat, q) for cat, q in queues if q]
+
+    truncation_reserve_chars = 120
+    omitted_count = 0
+    omitted_cats: set[str] = set()
+
+    # Reserve 1 slot if total remaining exceeds max_issues.
+    total_remaining = sum(len(q) for _, q in queues)
+    limit = max(1, max_issues)
+    hard_item_cap = limit - 1 if (len(result) + total_remaining > limit) else limit
+
+    while queues:
+        next_queues: list[tuple[str, list[str]]] = []
+        for idx, (cat, q) in enumerate(queues):
+            msg = q.pop(0)
+            if msg in emitted:
+                if q:
+                    next_queues.append((cat, q))
+                continue
+            remaining_in_pass = sum(len(oq) for _, oq in queues[idx + 1:])
+            remaining_after = len(q) + sum(len(oq) for _, oq in next_queues) + remaining_in_pass
+            char_budget = max_total_chars - (truncation_reserve_chars if remaining_after else 0)
+            if len(result) < hard_item_cap and (total_chars + len(msg) <= char_budget or not result):
+                result.append(msg)
+                emitted.add(msg)
+                total_chars += len(msg)
+                if q:
+                    next_queues.append((cat, q))
+            else:
+                omitted_count += 1 + len(q)
+                omitted_cats.add(cat)
+        queues = next_queues
+
+    if omitted_count:
+        cat_word = "category" if len(omitted_cats) == 1 else "categories"
+        result.append(
+            f"Additional compilation diagnostics omitted ({omitted_count} more across {len(omitted_cats)} {cat_word}); "
+            "resolve reported defects first."
+        )
+    return result
 
 
 def unpublished_draft(draft: AnalystDraft, ledger: EvidenceLedger) -> AnalystOutput:

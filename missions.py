@@ -57,12 +57,12 @@ from lib.measurements import column_operand_kind
 from lib.population import PopulationError, PopulationOverrides
 from lib.profile_payload import model_profile
 from lib.presentation import default_layout, resolve_layout, reviewed_sections
-from lib.report_compiler import CompilationError, compile_report, draft_catalog, unpublished_draft
+from lib.report_compiler import CompilationError, compile_report, diagnose_draft, draft_catalog, unpublished_draft
 from lib.revision import apply_correction, correction_request, revision_diff, supplement_coverage
 from lib.selection import draft_digest, reconcile_selection
 from lib.validation import (
-    Attempt, EvidenceLedger, HistoricalAttemptEvidence, Metric, ReplayTarget, Review, TextIssue, check_claims,
-    immutable_blocker, render_claims, retry_review_context,
+    Attempt, EvidenceLedger, HistoricalAttemptEvidence, Metric, ReplayTarget, Review, TextIssue,
+    analyst_retry_context, check_claims, immutable_blocker, render_claims, retry_review_context,
 )
 from execution_backend import CodeExecutionBackend
 
@@ -91,13 +91,21 @@ def _validate_candidate(attempt: Attempt, draft: AnalystDraft, frames: dict[str,
     first_candidate = attempt.report is None
     attempt.selected_evidence = tuple(draft.selected_evidence)
     attempt.draft_obligations = tuple(draft.obligations)
+    attempt.draft_charts = tuple(draft.charts)
     issues: list[str] = []
     compiled = True
     try:
         attempt.report = compile_report(draft, attempt.evidence, attempt.obligations)
     except CompilationError as exc:
         compiled = False
-        issues.append(str(exc))
+        issues.extend(diagnose_draft(
+            draft,
+            attempt.evidence,
+            attempt.obligations,
+            frames=frames,
+            historical_evidence=attempt.evidence_history,
+            primary_error=str(exc),
+        ))
         attempt.report = unpublished_draft(draft, attempt.evidence)
     issues.extend(check_claims(attempt.report, attempt.evidence, frames, required, compiled=compiled,
                                obligations=attempt.obligations))
@@ -481,7 +489,7 @@ async def _shared_phase5_synthesis(
             prompt += "\n" + pb.build_retry_prompt(
                 _ANALYST_RETRY_TEMPLATE,
                 json.dumps(diagnostics),
-                json.dumps(retry_review_context(previous, attempt)),
+                json.dumps(analyst_retry_context(previous, attempt)),
             )
         current_required = attempt.evidence.required_records()
         repeat = [

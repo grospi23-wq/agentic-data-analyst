@@ -1,6 +1,6 @@
 Revise the preceding attempt using its decision, scope-check failures, replay summary and diagnostics.
 Previous evidence is historical context: identical populations and join audits are omitted, and identical profiler or
-deterministically replayed measurements are replaced by historical-to-current ID and report_ref maps.
+deterministically replayed measurements are replaced by historical-to-current report_ref maps.
 Previously required measurements are already recomputed locally against the trusted source frames in Current evidence
 (origin="replay") with fresh report_refs. Do NOT repeat satisfied measurements with measure_table; map prior citations
 through historical_profiler_report_ref_to_current_ref, historical_measurement_report_ref_to_current_ref and Current evidence.
@@ -12,11 +12,18 @@ Focus new tool calls on outstanding_obligations, Critic rewrites, entries in Mea
 explicitly choose a complete specification from its allowed_corrections; outstanding policies are never auto-resolved.
 Previously validated correction choices are preserved and replayed.
 Optional exploratory findings (required=false) are not replayed and may be re-measured or withdrawn when appropriate.
-Resolve each check failure, account for every original obligation_id in obligations, and reuse eligible current
-evidence already in Current evidence (profiler evidence where adequate and deterministically replayed required
-evidence, origin="replay", subject to obligation eligibility rules) instead of issuing new measure_table calls.
+Resolve every reported check failure while preserving relevant analytical coverage, dimension-level findings, verified
+missingness citations, and useful valid visual comparisons from the prior attempt—do not drop valid findings or charts
+merely to satisfy structural validation. Fix invalid multi-ref grouped charts by splitting each grouped claim into its
+own single-ref chart rather than removing charts altogether.
+Account for every original obligation_id in obligations, and reuse eligible current evidence already in Current evidence
+(profiler evidence where adequate and deterministically replayed required evidence, origin="replay", subject to
+obligation eligibility rules) instead of issuing new measure_table calls.
 Execute measure_table only for feasible missing, failed, or unrepaired required checks before submitting.
-Keep genuinely unresolved checks in unsupported_claims and mark obligations accordingly.
+Keep genuinely unresolved business obligations and unsupported material claims in unsupported_claims (and mark
+obligations accordingly); place methodological caveats and already application-disclosed permitted mathematical
+limitations (such as a narrow undefined ratio group with zero denominator) in material_limitations instead of
+unsupported_claims when obligations are genuinely answered.
 
 Previous decision and diagnostics:
 {revision_instructions}

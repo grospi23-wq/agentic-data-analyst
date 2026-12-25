@@ -304,7 +304,8 @@ async def test_realistic_function_model_recovers_incrementally_without_repeating
     assert "Q2" in diag2["outstanding_obligations"]
     assert repeat2 == []
     assert rctx2["historical_evidence"] == {}
-    assert len(rctx2["historical_measurement_evidence_to_current_id"]) == 4
+    assert "historical_measurement_evidence_to_current_id" not in rctx2
+    assert "historical_profiler_evidence_to_current_id" not in rctx2
     assert len(rctx2["historical_measurement_report_ref_to_current_ref"]) == 5  # 3 typed + 1 legacy (:count, :percent)
 
 

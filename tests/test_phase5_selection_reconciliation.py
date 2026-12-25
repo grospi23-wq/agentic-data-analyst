@@ -339,7 +339,8 @@ async def test_retry_cannot_cite_historical_evidence_and_is_not_reconciled(runti
     await run_route("csv", sources)
     attempts = [call.args[0] for call in runtime.validate.call_args_list]
     second = attempts[1]
-    assert second.issues == ("A reference in obligation H_business evidence_refs does not identify selected current evidence.",)
+    assert second.issues[0] == "A reference in obligation H_business evidence_refs does not identify selected current evidence."
+    assert any("historical evidence reference from a prior attempt" in issue for issue in second.issues)
     assert [r for r in second.revisions if r["attempt"] == 2 and r["stage"] == STAGE] == []
     assert second.original_draft is None
 
@@ -606,7 +607,10 @@ async def test_unit_optional_measurement_cited_in_narrative_is_eligible_but_not_
 
     bad = make_draft(w, selected=[w.amount, w.cost], obligation_refs=[w.amount, w.units_optional])
     assert reconcile(w, bad) == (bad, None)
-    with pytest.raises(CompilationError, match=MISSING_SELECTION.format(field="obligation Q1 evidence_refs")):
+    with pytest.raises(
+        CompilationError,
+        match=r"obligation Q1 evidence_refs is absent from selected_evidence.*replace with a required measurement",
+    ):
         compile_report(bad, w.ledger, OBLIGATIONS)
     forced = bad.model_copy(update={"selected_evidence": [w.amount, w.cost, w.units_optional]})
     assert ("Analytical obligation Q1 cites an optional measurement (required=false); "

@@ -145,7 +145,7 @@ async def test_retry_isolation_and_exact_decision(stage, sources, runtime):
         seen.append(deps.evidence.attempt_id)
         assert deps.dfs["Sales"]["amount"].tolist() == [2, 5]
         if len(seen) == 2:
-            assert first_evidence in prompt and "Recheck the scope." in prompt
+            assert first_evidence not in prompt and evidence_ref(first_evidence) in prompt and "Recheck the scope." in prompt
         if len(seen) > 1 and stage == "Analyst":
             raise ValueError()
         first_evidence = first_evidence or row_key(deps)

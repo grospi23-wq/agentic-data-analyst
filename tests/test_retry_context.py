@@ -96,14 +96,16 @@ async def test_retry_prompt_compacts_and_recovers(kind, sources, runtime):
     assert "Measurements to repeat in this attempt: []" in first
     context = json.loads(retry.split("Previous attempt:\n")[1].split("\nMeasurements to repeat")[0])
     current_evidence = json.loads(retry.split("Current evidence:\n")[1])
-    mapping = context["historical_profiler_evidence_to_current_id"]
+    assert "historical_profiler_evidence_to_current_id" not in context
+    assert "historical_measurement_evidence_to_current_id" not in context
     ref_mapping = context["historical_profiler_report_ref_to_current_ref"]
-    assert old_row in mapping
+    from lib.report_compiler import evidence_ref
+    assert evidence_ref(old_row) in ref_mapping
     assert current_evidence["profiler"]["Sales"]["row_count"]["report_ref"] in ref_mapping.values()
     assert old_row not in context["historical_evidence"]
     # Previously required legacy measurement was deterministically replayed, mapped, and compacted.
-    meas_mapping = context["historical_measurement_evidence_to_current_id"]
-    assert len(meas_mapping) == 1
+    meas_ref_mapping = context["historical_measurement_report_ref_to_current_ref"]
+    assert len(meas_ref_mapping) == 2
     replayed_items = [r for r in current_evidence["measurements"] if r["origin"] == "replay"]
     assert len(replayed_items) == 1
     assert replayed_items[0]["spec"]["method"] == "missing_count"
@@ -118,14 +120,16 @@ async def test_historical_ids_cannot_be_cited(sources, runtime):
     stale_review = json.loads(prompts[2].split("Previous attempt:\n")[1].split("\nMeasurements to repeat")[0])
     assert any("lacks matching current aggregate evidence" in issue for issue in stale_review["check_failures"])
     # The stale attempt cannot publish; only a later attempt citing current IDs can recover.
+    from lib.report_compiler import evidence_ref
     assert len(keys) == 3 and result["validation_status"] == "scoped_checks_passed"
-    assert keys[0] in prompts[1] and keys[0] not in run_retry.critic_payloads[1]["evidence"]
+    assert keys[0] not in prompts[1] and evidence_ref(keys[0]) in prompts[1]
+    assert keys[0] not in run_retry.critic_payloads[1]["evidence"]
 
 
 @pytest.mark.parametrize("kind", ["csv", "multi"])
 async def test_measured_retry_payload_reduction(kind, sources, runtime, monkeypatch, capsys):
     _, optimized, _ = await run_retry(kind, sources, runtime)
-    monkeypatch.setattr(missions, "retry_review_context", lambda previous, current: previous.review_payload())
+    monkeypatch.setattr(missions, "analyst_retry_context", lambda previous, current: previous.review_payload())
     _, original, _ = await run_retry(kind, sources, runtime)
     before, after = len(original[1]), len(optimized[1])
     with capsys.disabled():

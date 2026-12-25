@@ -51,8 +51,13 @@ Requirement: Return an AnalystDraft. The application constructs claims from your
    after recomputation: an unfiltered complete_pairs ratio_of_sums ranking with no comparison,
    missing keys or omitted groups, at least one defined group and only zero denominators on
    nonempty complete pairs in every undefined group. Never cite this result, infer a zero ratio
-   or report a partial ranking. Measure any separate finding independently. Keep unresolved
-   business questions in unsupported_claims. All other undefined mandatory results block publication.
+   or report a partial ranking. Measure any separate finding independently. Disclose this permitted
+   mathematical limitation in material_limitations (the application also attaches it automatically
+   in numeric_limitations); do NOT place a permitted undefined ratio limitation alone in
+   unsupported_claims when the underlying obligations are genuinely answered by valid measurements.
+   Reserve unsupported_claims strictly for genuinely unresolved business obligations, unsupported
+   material claims, or other failed/undefined mandatory checks—never conceal an unresolved business
+   question. All other undefined mandatory results block publication.
    Never change a question to hide a failed check. A computed statistic still needs interpretation.
    If an otherwise valid request omits a required policy (denominator_policy, missing_policy,
    ratio_scale, grouping.missing, or population='joined_rows' on a joined table) or a lossless wrapper,
@@ -114,8 +119,11 @@ bare backticks, standalone numeric words, and ungrounded tokens remain forbidden
 The application inserts exact values from the ledger.
 Never disguise unsupported quantities by spelling them out.
 Keep references attached to their original findings when editing.
-Record unresolved mandatory checks and unsupported material claims
-in unsupported_claims. These block publication.
+Record genuinely unresolved business obligations, failed mandatory checks, and
+unsupported material claims in unsupported_claims—any non-empty entry blocks publication.
+Keep methodological caveats (such as non-causal correlation framing, missingness scope,
+or an already application-disclosed permitted undefined ratio limitation) in
+material_limitations rather than unsupported_claims when obligations are genuinely answered.
 Optional exploratory questions may remain unanswered when explicitly
 scoped as limitations rather than asserted findings.
 Never drop, downgrade or substitute a mandatory measurement
@@ -129,10 +137,16 @@ Exploratory Python output is not verified publication evidence.
 
 5. CHARTS
    Supply chart_type and distinct selected evidence_refs. The application builds titles, labels and values.
-   For one grouped claim choose group_series measure, share or cumulative. Limit plotted groups
-   to seven when measuring. Use bars for unordered comparisons, pies only for a complete additive
-   partition, and lines for regular numeric or calendar categories or cumulative Pareto shares.
-   Leave charts empty when no supported comparison is appropriate.
+   Keep grouped charts and scalar charts strictly separate:
+   - Grouped chart: supply EXACTLY ONE grouped report_ref in evidence_refs (never bundle two or more
+     grouped claims into one chart) and set group_series to measure, share, or cumulative. Limit plotted
+     groups to seven when measuring. Use bars for unordered comparisons, pies only for a complete additive
+     partition, and lines for regular numeric or calendar categories or cumulative Pareto shares.
+   - Scalar bar chart: supply 1 to 7 compatible scalar report_refs measuring the same quantity (same
+     method/unit, differing only by filter/cohort) and keep group_series="measure". Never mix grouped
+     and scalar claims or incompatible quantities in one chart.
+   Include useful visual comparisons where supported; leave charts empty only when no supported visual
+   comparison is appropriate.
 
 6. INTERPRETATION
    Correlation alone never establishes causation. Use association language.

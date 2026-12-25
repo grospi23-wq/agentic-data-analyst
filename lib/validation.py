@@ -11,7 +11,7 @@ import json
 import math
 import re
 from types import MappingProxyType
-from typing import Literal
+from typing import Any, Literal, get_args
 from uuid import uuid4
 
 import pandas as pd
@@ -25,7 +25,7 @@ from lib.measurements import (
 from lib.population import Population, ROW_SCOPE, frame_digest
 from generated_modules.data_profiler import ProfilerReport
 from schema import (
-    AggregateClaim, AnalyticalObligation, AnalystDraft, AnalystOutput, ChartSpec, CriticReport, DraftObligation,
+    AggregateClaim, AnalyticalObligation, AnalystDraft, AnalystOutput, ChartSpec, CriticReport, DraftChart, DraftObligation,
 )
 
 Metric = str
@@ -795,6 +795,603 @@ def retry_review_context(previous: "Attempt", current: "Attempt") -> dict:
     return context
 
 
+_ALLOWED_CHART_TYPES = frozenset(get_args(DraftChart.model_fields["chart_type"].annotation))
+_ALLOWED_GROUP_SERIES = frozenset(get_args(DraftChart.model_fields["group_series"].annotation))
+_ALLOWED_STATIC_CITED_FIELDS = frozenset({
+    "final_report_markdown",
+    "hypothesis_validation",
+    "material_limitations",
+    "chart evidence_refs",
+})
+_AMBIGUOUS_SENTINEL = object()
+
+
+def _sanitize_cited_location(field: Any, trusted_obligation_ids: frozenset[str]) -> str:
+    """Restrict selection_reconciliation cited_in locations to allowlisted structural names and trusted obligation IDs."""
+    if not isinstance(field, str):
+        return "other_location"
+    if field in _ALLOWED_STATIC_CITED_FIELDS:
+        return field
+    for suffix in (" evidence_refs", " summary"):
+        if field.startswith("obligation ") and field.endswith(suffix):
+            oid = field[len("obligation "):-len(suffix)]
+            if oid in trusted_obligation_ids:
+                return field
+            return f"unknown obligation{suffix}"
+    return "other_location"
+
+
+def _extract_obligation_ids(entries: Any, trusted_obligation_ids: frozenset[str]) -> tuple[list[str], int]:
+    """Extract only trusted application-owned obligation IDs from revision_diff entries; count unknown ones."""
+    if not isinstance(entries, list):
+        return [], 0
+    ids: list[str] = []
+    unknown_count = 0
+    for raw in entries:
+        if not isinstance(raw, str):
+            unknown_count += 1
+            continue
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            unknown_count += 1
+            continue
+        if isinstance(parsed, list) and parsed and isinstance(parsed[0], str):
+            oid = parsed[0]
+            if oid in trusted_obligation_ids:
+                if oid not in ids:
+                    ids.append(oid)
+            else:
+                unknown_count += 1
+        else:
+            unknown_count += 1
+    return ids, unknown_count
+
+
+def _canon_evidence_record(record: Evidence) -> str:
+    """Canonical payload digest key matching retry_review_context (ignoring attempt_id and origin)."""
+    public = {
+        k: v
+        for k, v in vars(record).items()
+        if k not in {"fingerprint", "repair_options", "legacy_count", "replay_failure_kind", "attempt_id", "origin"}
+    }
+    for name in ("spec", "result"):
+        model = getattr(record, name)
+        public[name] = model.model_dump(mode="json") if model else None
+    return json.dumps(public, sort_keys=True)
+
+
+def _evidence_scope_summary(record: Evidence, presentation: str, current_ref: str | None) -> dict[str, Any]:
+    """Build a strictly value-free, schema-bound structural summary preserving presentation, unit and scope."""
+    summary: dict[str, Any] = {}
+    if current_ref is not None:
+        summary["current_report_ref"] = current_ref
+    else:
+        summary["status"] = "not_in_current_evidence"
+    spec = record.spec
+    if spec is not None:
+        summary["source"] = record.source
+        summary["table"] = spec.table
+        summary["population"] = spec.population
+        summary["method"] = spec.method
+        if spec.column is not None:
+            summary["column"] = spec.column
+        if spec.second_column is not None:
+            summary["second_column"] = spec.second_column
+        if spec.numerator_column is not None:
+            summary["numerator_column"] = spec.numerator_column
+        if spec.denominator_column is not None:
+            summary["denominator_column"] = spec.denominator_column
+        if spec.event is not None:
+            summary["event_column"] = spec.event.column
+        if spec.grouping is not None and spec.grouping.columns:
+            summary["grouping"] = list(spec.grouping.columns)
+            if spec.grouping.comparison is not None:
+                summary["comparison_operation"] = spec.grouping.comparison.operation
+        if spec.filters:
+            summary["filter_columns"] = sorted({f.column for f in spec.filters})
+    if presentation == "legacy_percent":
+        unit: str | None = "percent"
+    elif presentation == "legacy_count":
+        unit = "count"
+    elif isinstance(record.result, MeasurementResult):
+        unit = record.result.unit
+    elif isinstance(record.result, GroupedResult):
+        if record.result.comparison_unit is not None:
+            unit = record.result.comparison_unit
+        elif record.result.groups:
+            unit = record.result.groups[0].measure.unit
+        elif record.result.comparison_groups:
+            unit = record.result.comparison_groups[0].measure.unit
+        elif spec is not None and spec.method == "ratio_of_sums":
+            unit = spec.ratio_scale
+        else:
+            unit = None
+    else:
+        unit = None
+    if unit is not None:
+        summary["unit"] = unit
+    summary["presentation"] = presentation
+    return summary
+
+
+def _build_historical_ref_resolver(
+    previous: "Attempt",
+    current: "Attempt",
+) -> dict[str, tuple[Evidence, str, str | None]]:
+    """Map historical report_refs across prior snapshots to verified (record, presentation, current_report_ref).
+
+    Uses the exact same canonical-payload, source-fingerprint, presentation-equality and uniqueness checks
+    as retry_review_context. Never fabricates mappings and drops any ambiguous ref fail-closed.
+    """
+    from lib.report_compiler import report_ref_entries
+
+    new_ledger = getattr(current, "evidence", None)
+    new_records = getattr(new_ledger, "records", None)
+    has_new = isinstance(new_records, Mapping)
+
+    # Index eligible computed current records by (canonical_payload, fingerprint, presentation_tuple).
+    current_index: dict[tuple[str, str, tuple[str, ...]], list[list[tuple[str, str]]]] = {}
+    if has_new:
+        for key, rec in new_records.items():
+            if (
+                not isinstance(rec, Evidence)
+                or rec.source not in {"profiler", "measurement"}
+                or rec.status != "computed"
+                or rec.attempt_id != new_ledger.attempt_id
+                or not key.startswith(rec.key_prefix())
+                or rec.fingerprint is None
+                or rec.fingerprint != new_ledger.source_fingerprints.get(rec.table)
+            ):
+                continue
+            entries = report_ref_entries(key, rec)
+            if not entries:
+                continue
+            pres_tuple = tuple(p for _, p in entries)
+            current_index.setdefault((_canon_evidence_record(rec), rec.fingerprint, pres_tuple), []).append(entries)
+
+    # Gather historical record mappings from prior snapshots and previous.evidence (deduplicated by attempt_id).
+    record_sources: list[Mapping[str, Any]] = []
+    seen_attempt_ids: set[str] = set()
+    for snap in (*getattr(current, "evidence_history", ()), *getattr(previous, "evidence_history", ())):
+        recs = getattr(snap, "records", None)
+        aid = getattr(snap, "attempt_id", None)
+        if isinstance(recs, Mapping) and (aid is None or aid not in seen_attempt_ids):
+            record_sources.append(recs)
+            if isinstance(aid, str):
+                seen_attempt_ids.add(aid)
+    prev_ledger = getattr(previous, "evidence", None)
+    prev_records = getattr(prev_ledger, "records", None)
+    prev_aid = getattr(prev_ledger, "attempt_id", None)
+    if isinstance(prev_records, Mapping) and (prev_aid is None or prev_aid not in seen_attempt_ids):
+        record_sources.append(prev_records)
+
+    raw_lookup: dict[str, Any] = {}
+    for recs in record_sources:
+        for key, rec in recs.items():
+            if not isinstance(key, str) or not isinstance(rec, Evidence):
+                continue
+            entries = report_ref_entries(key, rec)
+            if not entries:
+                continue
+            pres_tuple = tuple(p for _, p in entries)
+            canon_key = _canon_evidence_record(rec)
+            matched_new_entries: list[tuple[str, str]] | None = None
+            if (
+                has_new
+                and rec.source in {"profiler", "measurement"}
+                and rec.status == "computed"
+                and rec.fingerprint is not None
+            ):
+                matches = current_index.get((canon_key, rec.fingerprint, pres_tuple), [])
+                if len(matches) == 1:
+                    matched_new_entries = matches[0]
+            for idx, (hist_ref, pres) in enumerate(entries):
+                cur_ref = matched_new_entries[idx][0] if matched_new_entries is not None else None
+                signature = (canon_key, rec.fingerprint, pres, cur_ref)
+                existing = raw_lookup.get(hist_ref)
+                if existing is None:
+                    raw_lookup[hist_ref] = (signature, rec, pres, cur_ref)
+                elif existing is not _AMBIGUOUS_SENTINEL and existing[0] != signature:
+                    raw_lookup[hist_ref] = _AMBIGUOUS_SENTINEL
+
+    return {
+        ref: (val[1], val[2], val[3])
+        for ref, val in raw_lookup.items()
+        if val is not _AMBIGUOUS_SENTINEL
+    }
+
+
+def _compact_lost_refs(
+    raw_refs: Sequence[Any],
+    resolver: Mapping[str, tuple[Evidence, str, str | None]],
+    *,
+    max_items: int = 8,
+) -> tuple[list[dict[str, Any]], int, int]:
+    """Resolve raw historical refs into bounded, deduplicated, strictly trusted scope summaries."""
+    items: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
+    unresolvable = 0
+    for ref in raw_refs:
+        if not isinstance(ref, str):
+            unresolvable += 1
+            continue
+        resolved = resolver.get(ref)
+        if resolved is None:
+            unresolvable += 1
+            continue
+        rec, pres, cur_ref = resolved
+        summary = _evidence_scope_summary(rec, pres, cur_ref)
+        dedup_key = json.dumps(summary, sort_keys=True)
+        if dedup_key not in seen_keys:
+            seen_keys.add(dedup_key)
+            items.append(summary)
+    omitted = max(0, len(items) - max_items)
+    if omitted:
+        items = items[:max_items]
+    return items, omitted, unresolvable
+
+
+def _compact_chart_proposal(
+    chart_type: Any,
+    group_series: Any,
+    raw_refs: Sequence[Any],
+    resolver: Mapping[str, tuple[Evidence, str, str | None]],
+) -> dict[str, Any]:
+    """Project a chart proposal into strictly allowlisted enums and verified current report_refs/scopes."""
+    safe_type = chart_type if isinstance(chart_type, str) and chart_type in _ALLOWED_CHART_TYPES else "unknown"
+    safe_series = group_series if isinstance(group_series, str) and group_series in _ALLOWED_GROUP_SERIES else "unknown"
+    current_refs: list[str] = []
+    scopes: list[dict[str, Any]] = []
+    unmapped = 0
+    for ref in raw_refs:
+        if not isinstance(ref, str):
+            unmapped += 1
+            continue
+        resolved = resolver.get(ref)
+        if resolved is None:
+            unmapped += 1
+            continue
+        rec, pres, cur_ref = resolved
+        if cur_ref is not None:
+            current_refs.append(cur_ref)
+        else:
+            unmapped += 1
+        scopes.append(_evidence_scope_summary(rec, pres, cur_ref))
+    out: dict[str, Any] = {
+        "chart_type": safe_type,
+        "group_series": safe_series,
+        "current_evidence_refs": current_refs,
+        "scopes": scopes,
+    }
+    if unmapped:
+        out["unmapped_evidence_count"] = unmapped
+    return out
+
+
+def _compact_revision_entry(
+    entry: dict,
+    *,
+    trusted_obligation_ids: frozenset[str] = frozenset(),
+    resolver: Mapping[str, tuple[Evidence, str, str | None]] = MappingProxyType({}),
+    max_lost_items: int = 8,
+    max_lost_charts: int = 6,
+) -> dict:
+    """Summarize one revision entry structurally for Analyst retry prompts without raw diff prose or untrusted IDs."""
+    from lib.report_compiler import DRAFT_MARKER
+
+    stage = entry.get("stage")
+    compact: dict[str, Any] = {"stage": stage}
+    if "attempt" in entry:
+        compact["attempt"] = entry["attempt"]
+    if "status" in entry:
+        compact["status"] = entry["status"]
+    if "issues" in entry and entry["issues"]:
+        compact["issues"] = [str(x) for x in entry["issues"]]
+    if "remaining_issues" in entry and entry["remaining_issues"]:
+        compact["remaining_issues"] = [str(x) for x in entry["remaining_issues"]]
+    if stage == "selection_reconciliation":
+        added = entry.get("added") or []
+        pruned = entry.get("pruned") or []
+        compact["added_count"] = len(added)
+        if added:
+            sanitized_locs: list[Any] = []
+            for item in added:
+                if not isinstance(item, dict) or not item.get("cited_in"):
+                    continue
+                raw_cited = item["cited_in"]
+                if isinstance(raw_cited, list):
+                    cleaned = list(dict.fromkeys(
+                        _sanitize_cited_location(loc, trusted_obligation_ids) for loc in raw_cited
+                    ))
+                    if cleaned:
+                        sanitized_locs.append(cleaned)
+                else:
+                    sanitized_locs.append(_sanitize_cited_location(raw_cited, trusted_obligation_ids))
+            if sanitized_locs:
+                compact["added_cited_in"] = sanitized_locs
+        compact["pruned_count"] = len(pruned)
+        return compact
+    if stage == "narrative_coverage":
+        if "appended_claim_refs" in entry:
+            compact["appended_claim_refs"] = list(entry["appended_claim_refs"])
+        return compact
+
+    # Retry and correction entries carry revision_diff lists; project to bounded actionable structural metadata.
+    changes: dict[str, Any] = {}
+    described_current_refs: set[str] = set()
+
+    # 1. Lost selected evidence (resolved to exact verified current report_refs & scopes).
+    rem_ev = entry.get("removed_evidence")
+    add_ev = entry.get("added_evidence")
+    if rem_ev or add_ev:
+        ev_change: dict[str, Any] = {
+            "removed": len(rem_ev) if isinstance(rem_ev, list) else 0,
+            "added": len(add_ev) if isinstance(add_ev, list) else 0,
+        }
+        if isinstance(rem_ev, list) and rem_ev:
+            lost_items, omitted, unres = _compact_lost_refs(rem_ev, resolver, max_items=max_lost_items)
+            if lost_items:
+                ev_change["lost_items"] = lost_items
+                for it in lost_items:
+                    if isinstance(it.get("current_report_ref"), str):
+                        described_current_refs.add(it["current_report_ref"])
+            if omitted:
+                ev_change["omitted_lost_items"] = omitted
+            if unres:
+                ev_change["unresolvable_lost_count"] = unres
+        changes["evidence"] = ev_change
+
+    # 2. Lost findings & narrative citations (zero prose; excludes refs still cited in added_findings).
+    rem_cit = entry.get("removed_citations")
+    add_cit = entry.get("added_citations")
+    if rem_cit or add_cit:
+        cit_change: dict[str, Any] = {
+            "removed": len(rem_cit) if isinstance(rem_cit, list) else 0,
+            "added": len(add_cit) if isinstance(add_cit, list) else 0,
+        }
+        if isinstance(rem_cit, list) and rem_cit:
+            lost_items, omitted, unres = _compact_lost_refs(rem_cit, resolver, max_items=max_lost_items)
+            compact_refs: list[str] = []
+            extra_items: list[dict[str, Any]] = []
+            for it in lost_items:
+                cref = it.get("current_report_ref")
+                if isinstance(cref, str) and cref in described_current_refs:
+                    compact_refs.append(cref)
+                else:
+                    extra_items.append(it)
+                    if isinstance(cref, str):
+                        described_current_refs.add(cref)
+            if extra_items:
+                cit_change["lost_items"] = extra_items
+            if compact_refs:
+                cit_change["lost_current_refs"] = compact_refs
+            if omitted:
+                cit_change["omitted_lost_items"] = omitted
+            if unres:
+                cit_change["unresolvable_lost_count"] = unres
+        changes["citations"] = cit_change
+
+    rem_find = entry.get("removed_findings")
+    add_find = entry.get("added_findings")
+    if rem_find or add_find:
+        find_change: dict[str, Any] = {
+            "removed": len(rem_find) if isinstance(rem_find, list) else 0,
+            "added": len(add_find) if isinstance(add_find, list) else 0,
+        }
+        if isinstance(rem_find, list) and rem_find:
+            added_marker_refs = {
+                r for line in (add_find if isinstance(add_find, list) else ())
+                if isinstance(line, str) for r in DRAFT_MARKER.findall(line)
+            }
+            added_current_refs = {
+                resolver[r][2] for r in added_marker_refs
+                if r in resolver and resolver[r][2] is not None
+            }
+            removed_marker_refs = [
+                r for line in rem_find if isinstance(line, str) for r in DRAFT_MARKER.findall(line)
+            ]
+            # Exclude refs merely rephrased into added_findings; keep genuinely dropped finding citations.
+            truly_lost_raw = [
+                r for r in removed_marker_refs
+                if r not in added_marker_refs
+                and not (r in resolver and resolver[r][2] is not None and resolver[r][2] in added_current_refs)
+            ]
+            if truly_lost_raw:
+                lost_items, omitted, unres = _compact_lost_refs(truly_lost_raw, resolver, max_items=max_lost_items)
+                compact_refs = []
+                extra_items = []
+                for it in lost_items:
+                    cref = it.get("current_report_ref")
+                    if isinstance(cref, str) and cref in described_current_refs:
+                        compact_refs.append(cref)
+                    else:
+                        extra_items.append(it)
+                        if isinstance(cref, str):
+                            described_current_refs.add(cref)
+                if extra_items:
+                    find_change["lost_items"] = extra_items
+                if compact_refs:
+                    find_change["lost_current_refs"] = compact_refs
+                if omitted:
+                    find_change["omitted_lost_items"] = omitted
+                if unres:
+                    find_change["unresolvable_lost_count"] = unres
+        changes["findings"] = find_change
+
+    # 3. Lost chart proposals (resolved to allowlisted enums + verified current report_refs & scopes).
+    rem_ch = entry.get("removed_charts")
+    add_ch = entry.get("added_charts")
+    if rem_ch or add_ch:
+        ch_change: dict[str, Any] = {
+            "removed": len(rem_ch) if isinstance(rem_ch, list) else 0,
+            "added": len(add_ch) if isinstance(add_ch, list) else 0,
+        }
+        if isinstance(rem_ch, list) and rem_ch:
+            lost_charts: list[dict[str, Any]] = []
+            malformed_charts = 0
+            for raw_ch in rem_ch:
+                if not isinstance(raw_ch, str):
+                    malformed_charts += 1
+                    continue
+                try:
+                    parsed = json.loads(raw_ch)
+                except ValueError:
+                    malformed_charts += 1
+                    continue
+                if isinstance(parsed, list) and len(parsed) == 3 and isinstance(parsed[2], list):
+                    lost_charts.append(_compact_chart_proposal(parsed[0], parsed[1], parsed[2], resolver))
+                else:
+                    malformed_charts += 1
+            omitted_ch = max(0, len(lost_charts) - max_lost_charts)
+            if omitted_ch:
+                lost_charts = lost_charts[:max_lost_charts]
+            if lost_charts:
+                ch_change["lost_charts"] = lost_charts
+            if omitted_ch:
+                ch_change["omitted_lost_charts"] = omitted_ch
+            if malformed_charts:
+                ch_change["unresolvable_chart_count"] = malformed_charts
+        changes["charts"] = ch_change
+
+    for field in ("limitations", "unsupported_claims"):
+        rem = entry.get(f"removed_{field}")
+        add = entry.get(f"added_{field}")
+        if rem or add:
+            changes[field] = {
+                "removed": len(rem) if isinstance(rem, list) else 0,
+                "added": len(add) if isinstance(add, list) else 0,
+            }
+
+    rem_obs = entry.get("removed_obligations")
+    add_obs = entry.get("added_obligations")
+    if rem_obs or add_obs:
+        affected, unk_rem = _extract_obligation_ids(rem_obs, trusted_obligation_ids)
+        add_ids, unk_add = _extract_obligation_ids(add_obs, trusted_obligation_ids)
+        for oid in add_ids:
+            if oid not in affected:
+                affected.append(oid)
+        ob_change: dict[str, Any] = {
+            "removed": len(rem_obs) if isinstance(rem_obs, list) else 0,
+            "added": len(add_obs) if isinstance(add_obs, list) else 0,
+            "affected_ids": affected,
+        }
+        unknown_total = unk_rem + unk_add
+        if unknown_total:
+            ob_change["unknown_obligation_id_count"] = unknown_total
+        changes["obligations"] = ob_change
+
+    if entry.get("removed_hypothesis") or entry.get("added_hypothesis"):
+        changes["hypothesis_changed"] = True
+    if changes:
+        compact["changes"] = changes
+    return compact
+
+
+def analyst_retry_context(
+    previous: "Attempt",
+    current: "Attempt",
+    *,
+    max_revisions: int = 8,
+    max_lost_items: int = 8,
+    max_lost_charts: int = 6,
+) -> dict:
+    """Build the compact Analyst-facing retry projection without altering canonical audit records.
+
+    Omits raw historical-to-current internal evidence_id maps only after verifying that every
+    mapped record has complete historical-to-current report_ref coverage, compacts cumulative
+    raw revision diffs into bounded actionable structural summaries (with verified current
+    report_refs, unit/presentation identity, scope, and trusted obligation IDs only), and
+    preserves prior chart proposals from failed compilation without authorizing historical refs.
+    """
+    from lib.report_compiler import report_ref_entries
+
+    context = retry_review_context(previous, current)
+    old_ledger = getattr(previous, "evidence", None)
+    new_ledger = getattr(current, "evidence", None)
+    old_records = getattr(old_ledger, "records", None)
+    new_records = getattr(new_ledger, "records", None)
+    has_ledgers = isinstance(old_records, Mapping) and isinstance(new_records, Mapping)
+
+    if has_ledgers:
+        for id_key, ref_key in (
+            ("historical_profiler_evidence_to_current_id", "historical_profiler_report_ref_to_current_ref"),
+            ("historical_measurement_evidence_to_current_id", "historical_measurement_report_ref_to_current_ref"),
+        ):
+            id_map = context.get(id_key)
+            ref_map = context.get(ref_key) or {}
+            if not isinstance(id_map, dict):
+                continue
+            if not id_map:
+                del context[id_key]
+                continue
+            # Verify complete report_ref resolution for every mapped record before dropping internal IDs.
+            complete = True
+            for old_id, new_id in id_map.items():
+                old_rec = old_records.get(old_id)
+                new_rec = new_records.get(new_id)
+                if old_rec is None or new_rec is None:
+                    complete = False
+                    break
+                old_entries = report_ref_entries(old_id, old_rec)
+                new_entries = report_ref_entries(new_id, new_rec)
+                if not old_entries or len(old_entries) != len(new_entries):
+                    complete = False
+                    break
+                if any(ref_map.get(old_ref) != new_ref for (old_ref, _), (new_ref, _) in zip(old_entries, new_entries, strict=True)):
+                    complete = False
+                    break
+            if complete:
+                del context[id_key]
+
+    trusted_obligation_ids = frozenset(
+        ob.obligation_id
+        for ob in (*getattr(previous, "obligations", ()), *getattr(current, "obligations", ()))
+        if isinstance(getattr(ob, "obligation_id", None), str)
+    )
+    resolver = _build_historical_ref_resolver(previous, current)
+
+    revisions = context.get("revisions")
+    if isinstance(revisions, list):
+        compacted = [
+            _compact_revision_entry(
+                r,
+                trusted_obligation_ids=trusted_obligation_ids,
+                resolver=resolver,
+                max_lost_items=max_lost_items,
+                max_lost_charts=max_lost_charts,
+            )
+            for r in revisions
+            if isinstance(r, dict)
+        ]
+        if len(compacted) > max_revisions:
+            omitted_n = len(compacted) - max_revisions
+            compacted = compacted[-max_revisions:]
+            context["omitted_earlier_revisions"] = omitted_n
+        context["revisions"] = compacted
+
+    prior_draft_charts = getattr(previous, "draft_charts", ())
+    prev_report = getattr(previous, "report", None)
+    if prior_draft_charts and (prev_report is None or not prev_report.charts):
+        proposals = [
+            _compact_chart_proposal(ch.chart_type, ch.group_series, ch.evidence_refs, resolver)
+            for ch in prior_draft_charts
+        ]
+        omitted_props = max(0, len(proposals) - max_lost_charts)
+        if omitted_props:
+            proposals = proposals[:max_lost_charts]
+            context["omitted_prior_chart_proposals"] = omitted_props
+        context["prior_chart_proposals"] = proposals
+
+    context["historical_context_notice"] = (
+        "Historical IDs, historical_report_refs, historical_draft_obligations refs and mapping keys are not valid for citation. "
+        "Mapping values and current_report_ref/current_evidence_refs fields in revisions or prior_chart_proposals give verified "
+        "current report_refs already in Current evidence. Use lost-item and chart-proposal summaries as informational context "
+        "to retain relevant valid findings and charts without forcing irrelevant or invalid items back; do not repeat satisfied measurements."
+    )
+    return context
+
+
 VALIDATION_SCOPE = (
     "Cited aggregates, group comparisons, dispersion, quartiles, outliers and Pearson association are recomputed on the stated population. "
     "Prose, including quantities in words, receives Critic review."
@@ -1280,6 +1877,7 @@ class Attempt:
     original_draft: AnalystDraft | None = None  # Analyst submission preserved when its selection was reconciled.
     coverage_source_json: str | None = None  # Private draft before a compiled narrative supplement.
     draft_obligations: tuple[DraftObligation, ...] = ()
+    draft_charts: tuple[DraftChart, ...] = ()
     revisions: list[dict] = field(default_factory=list)
     replay_summary: dict | None = None
     replay_history: list[dict] = field(default_factory=list)

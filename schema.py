@@ -217,8 +217,22 @@ class DraftChart(BaseModel):
     """The application derives all chart content from the selected evidence."""
     model_config = ConfigDict(extra="forbid", strict=True)
     chart_type: Literal["bar", "line", "pie"]
-    evidence_refs: list[str] = Field(min_length=1, max_length=7)
-    group_series: Literal["measure", "share", "cumulative"] = "measure"
+    evidence_refs: list[str] = Field(
+        min_length=1,
+        max_length=7,
+        description=(
+            "Distinct selected report_refs. Use exactly one grouped report_ref for a grouped chart "
+            "(never combine multiple grouped claims in one chart), or 1-7 compatible scalar report_refs "
+            "measuring the same quantity for a scalar bar chart."
+        ),
+    )
+    group_series: Literal["measure", "share", "cumulative"] = Field(
+        default="measure",
+        description=(
+            "Series to plot for a single grouped claim (measure, share, or cumulative). "
+            "Keep the default 'measure' for scalar bar charts."
+        ),
+    )
 
 
 ObligationKind = Literal["business_hypothesis", "cross_sheet_hypothesis", "primary_question"]
@@ -263,8 +277,23 @@ class AnalystDraft(BaseModel):
         default_factory=list,
         description="One entry per original CDO obligation_id, distinguishing answered, unresolved, and infeasible.",
     )
-    unsupported_claims: list[str] = Field(default_factory=list)
-    material_limitations: list[str] = Field(default_factory=list)
+    unsupported_claims: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Only genuinely unresolved CDO business obligations, failed mandatory checks, or unsupported "
+            "material claims (any non-empty entry blocks publication). Do NOT place methodological caveats "
+            "or already application-disclosed mathematical limitations (such as a permitted narrow undefined "
+            "ratio_of_sums limitation) here when obligations are otherwise answered."
+        ),
+    )
+    material_limitations: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Methodological caveats, missingness/coverage scope, non-causal framing, and disclosures of "
+            "permitted mathematical limitations (such as an undefined ratio group with zero denominator) "
+            "that bound interpretation without leaving an obligation unresolved."
+        ),
+    )
     validation_notes: list[str]
     hypothesis_validation: str
     final_report_markdown: str
