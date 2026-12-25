@@ -23,6 +23,8 @@ def load_agents(monkeypatch):
     monkeypatch.setattr(dotenv, "load_dotenv", lambda: False)
     for role in ("CDO", "ANALYST", "CRITIC"):
         monkeypatch.delenv(f"OPENROUTER_{role}_MODEL", raising=False)
+    monkeypatch.delenv("OPENROUTER_ANALYST_MAX_TOKENS", raising=False)
+    monkeypatch.delenv("OPENROUTER_CRITIC_MAX_TOKENS", raising=False)
     monkeypatch.delenv(EFFORT, raising=False)
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
 

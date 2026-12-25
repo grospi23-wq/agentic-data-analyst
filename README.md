@@ -146,7 +146,20 @@ OPENROUTER_CRITIC_REASONING_EFFORT=high
 Leave the effort variable unset to keep the provider default. An empty value or
 any value other than `high` raises a configuration error, as does enabling it
 with any other model, including `openrouter/auto`. The Critic keeps its
-5,000-token completion cap, and other agents keep their existing settings.
+5,000-token default completion cap, and other agents keep their existing settings.
+
+To opt in to custom per-request maximum output tokens for the Analyst or Critic,
+set either or both of these variables to an integer between `1000` and `16000`
+(for example, `16000`):
+
+```env
+OPENROUTER_ANALYST_MAX_TOKENS=16000
+OPENROUTER_CRITIC_MAX_TOKENS=16000
+```
+
+Leave them unset to preserve the defaults (`8000` for Analyst and `5000` for Critic).
+Empty, malformed, signed, whitespace-padded, or out-of-range values raise a
+configuration error. CDO (`8000`) and Correction (`2000`) keep their fixed caps.
 
 The following commands send requests to the configured model provider and may incur
 charges. The first uses a CSV included in the repository. For Excel, substitute your

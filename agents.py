@@ -163,12 +163,45 @@ CDO_MODEL = os.getenv("OPENROUTER_CDO_MODEL", DEFAULT_MODEL)
 ANALYST_MODEL = os.getenv("OPENROUTER_ANALYST_MODEL", DEFAULT_MODEL)
 CRITIC_MODEL = os.getenv("OPENROUTER_CRITIC_MODEL", DEFAULT_MODEL)
 
-# --- Heavy: High-capacity planning and synthesis (CDO, Analyst) ---
-# Used for complex schema mapping and long-form report writing.
-HEAVY_MODEL = ModelSettings(max_tokens=8000)
+# --- Heavy: High-capacity planning (CDO) ---
+# Used for complex schema mapping and strategy generation.
+DEFAULT_CDO_MAX_TOKENS = 8000
+DEFAULT_ANALYST_MAX_TOKENS = 8000
+DEFAULT_CRITIC_MAX_TOKENS = 5000
+DEFAULT_CORRECTION_MAX_TOKENS = 2000
+MIN_ROLE_MAX_TOKENS = 1000
+MAX_ROLE_MAX_TOKENS = 16000
+_CANONICAL_POSITIVE_INT = re.compile(r"^[1-9][0-9]*$")
+
+HEAVY_MODEL = ModelSettings(max_tokens=DEFAULT_CDO_MAX_TOKENS)
+
+
+def _parse_role_max_tokens(env_var: str, default: int) -> int:
+    raw = os.getenv(env_var)
+    if raw is None:
+        return default
+    if not raw.isascii() or len(raw) > 10 or not _CANONICAL_POSITIVE_INT.fullmatch(raw):
+        raise ValueError(
+            f"{env_var} must be unset or an integer between {MIN_ROLE_MAX_TOKENS} and {MAX_ROLE_MAX_TOKENS}."
+        )
+    value = int(raw)
+    if value < MIN_ROLE_MAX_TOKENS or value > MAX_ROLE_MAX_TOKENS:
+        raise ValueError(
+            f"{env_var} must be unset or an integer between {MIN_ROLE_MAX_TOKENS} and {MAX_ROLE_MAX_TOKENS}."
+        )
+    return value
+
+
+def _analyst_settings() -> ModelSettings:
+    return ModelSettings(
+        max_tokens=_parse_role_max_tokens("OPENROUTER_ANALYST_MAX_TOKENS", DEFAULT_ANALYST_MAX_TOKENS)
+    )
+
 
 def _critic_settings() -> ModelSettings:
-    settings = ModelSettings(max_tokens=5000)
+    settings = ModelSettings(
+        max_tokens=_parse_role_max_tokens("OPENROUTER_CRITIC_MAX_TOKENS", DEFAULT_CRITIC_MAX_TOKENS)
+    )
     effort = os.getenv("OPENROUTER_CRITIC_REASONING_EFFORT")
     if effort is None:
         return settings
@@ -200,7 +233,7 @@ analyst_agent: Agent[AnalystDeps, AnalystDraft] = Agent(
     deps_type=AnalystDeps,
     output_type=AnalystDraft,
     system_prompt=load_prompt("analyst_synthesis"),
-    model_settings=HEAVY_MODEL,
+    model_settings=_analyst_settings(),
 )
 
 # Separate output contract, no Analyst dependencies, conversation history or function tools.
@@ -208,7 +241,7 @@ correction_agent: Agent[None, DraftCorrection] = Agent(
     _configured_model(ANALYST_MODEL, single_request=True),
     output_type=DraftCorrection,
     system_prompt=load_prompt("self_validation"),
-    model_settings=ModelSettings(max_tokens=2000),
+    model_settings=ModelSettings(max_tokens=DEFAULT_CORRECTION_MAX_TOKENS),
     retries=0,
     output_retries=0,
 )
