@@ -58,7 +58,11 @@ from lib.population import PopulationError, PopulationOverrides
 from lib.profile_payload import model_profile
 from lib.presentation import default_layout, resolve_layout, reviewed_sections
 from lib.report_compiler import CompilationError, compile_report, diagnose_draft, draft_catalog, unpublished_draft
-from lib.revision import apply_correction, correction_request, revision_diff, supplement_coverage
+from lib.revision import (
+    apply_correction, apply_post_critic_revision, attribute_review_requirements,
+    build_full_recovery_resolution_request, build_outstanding_blockers, build_revision_resolution_request,
+    correction_request, plan_post_critic_revision, revision_diff, supplement_coverage,
+)
 from lib.selection import draft_digest, reconcile_selection
 from lib.validation import (
     Attempt, EvidenceLedger, HistoricalAttemptEvidence, Metric, ReplayTarget, Review, TextIssue,
@@ -386,6 +390,179 @@ def _compact_replay_diagnostic(summary: dict) -> dict:
     return compact
 
 
+def _clone_evidence_ledger(ledger: EvidenceLedger) -> EvidenceLedger:
+    """Clone attempt ledger containers for an evidence-preserving post-Critic revision without mutating the source."""
+    return EvidenceLedger(
+        attempt_id=ledger.attempt_id,
+        source_fingerprints=ledger.source_fingerprints.copy(),
+        join_audits=ledger.join_audits.copy(),
+        populations=ledger.populations.copy(),
+        records=dict(ledger.records),
+        numeric_limitations=list(ledger.numeric_limitations),
+        invalid_requests=ledger.invalid_requests.copy(),
+    )
+
+
+def _compact_outstanding_blockers_for_prompt(blockers: list[dict]) -> list[dict]:
+    """Compact unresolved blocker requirements for Analyst retry diagnostics without raw historical payloads."""
+    items: list[dict] = []
+    for entry in blockers:
+        item: dict = {
+            "finding_id": entry["finding_id"],
+            "source_attempt": entry["source_attempt"],
+            "finding_type": entry["finding_type"],
+            "affected_insight": entry["affected_insight"],
+            "reason": entry["reason"],
+        }
+        if entry.get("aligned_structural_failures"):
+            item["aligned_structural_failures"] = list(entry["aligned_structural_failures"])
+        if entry.get("fix_instructions"):
+            item["fix_instructions"] = list(entry["fix_instructions"])
+        src_instr = entry.get("source_revision_instructions")
+        if isinstance(src_instr, str) and src_instr.strip():
+            item["source_revision_instructions"] = src_instr
+        items.append(item)
+    return items
+
+
+def _finding_signature(finding_type: str, affected_insight: str, reason: str) -> tuple[str, str, str]:
+    """Preserve distinct blocking findings even when finding_type and affected_insight coincide."""
+    return (
+        finding_type.strip().casefold(),
+        " ".join(affected_insight.split()).casefold(),
+        " ".join(reason.split()).casefold(),
+    )
+
+
+def _compact_shared_requirements_for_prompt(shared_requirements: list[dict]) -> list[dict]:
+    """Project active review-level shared requirements concisely for Analyst retry diagnostics."""
+    items: list[dict] = []
+    for req in shared_requirements:
+        item: dict = {
+            "source_attempt": req["source_attempt"],
+            "linked_finding_ids": list(req["linked_finding_ids"]),
+        }
+        if req.get("structural_failures"):
+            item["structural_failures"] = list(req["structural_failures"])
+        if req.get("required_rewrites"):
+            item["required_rewrites"] = list(req["required_rewrites"])
+        src_instr = req.get("revision_instructions")
+        if isinstance(src_instr, str) and src_instr.strip():
+            item["revision_instructions"] = src_instr
+        items.append(item)
+    return items
+
+
+def _reconcile_outstanding_blockers(
+    outstanding_blockers: list[dict],
+    attempt: Attempt,
+    attempt_number: int,
+    next_blocker_seq: int,
+    shared_requirements: list[dict] | None = None,
+) -> tuple[list[dict], list[dict], int]:
+    """Update active mission blockers and shared review requirements fail-closed after a non-terminal attempt.
+
+    Separates authority to CLEAR existing blockers (requiring a complete, well-formed resolution set
+    matching every active finding_id) from the obligation to RECORD newly raised blocking findings and
+    review-level requirements from any valid paired Critic decision. Unavailable/unparseable reviews
+    and intermediate stage errors preserve active state unchanged without fabricating findings.
+    """
+    active_shared = list(shared_requirements or [])
+    if not outstanding_blockers:
+        return outstanding_blockers, active_shared, next_blocker_seq
+
+    decision = attempt.paired_decision()
+    if decision is None:
+        return outstanding_blockers, active_shared, next_blocker_seq
+
+    # 1. Authority to CLEAR existing blockers: ONLY when resolution set is complete and well-formed.
+    expected_ids = [entry["finding_id"] for entry in outstanding_blockers]
+    returned_ids = [res.finding_id for res in decision.blocking_resolutions]
+    can_clear = (
+        attempt.revision_resolution_request is not None
+        and len(returned_ids) == len(set(returned_ids))
+        and set(returned_ids) == set(expected_ids)
+    )
+    if can_clear:
+        by_id = {res.finding_id: res for res in decision.blocking_resolutions}
+        retained = [
+            entry for entry in outstanding_blockers
+            if not by_id[entry["finding_id"]].resolved or not by_id[entry["finding_id"]].rationale.strip()
+        ]
+    else:
+        retained = list(outstanding_blockers)
+
+    # 2. Obligation to RECORD newly raised blocking findings (even when resolution was missing/incomplete/unknown).
+    retained_sigs = {
+        _finding_signature(entry["finding_type"], str(entry["affected_insight"]), str(entry["reason"]))
+        for entry in retained
+    }
+    new_blocks = []
+    seen_new_sigs: set[tuple[str, str, str]] = set()
+    for finding in decision.findings:
+        if finding.severity != "block":
+            continue
+        sig = _finding_signature(finding.finding_type, finding.affected_insight, finding.reason)
+        if sig in retained_sigs or sig in seen_new_sigs:
+            continue
+        seen_new_sigs.add(sig)
+        new_blocks.append(finding)
+
+    # Attribute structural failures & required rewrites directly only when unambiguous; keep ambiguous ones shared.
+    per_sf, per_rw, shared_sf, shared_rw = attribute_review_requirements(
+        new_blocks,
+        decision.structural_failures,
+        decision.required_rewrites,
+        existing_blockers=retained,
+    )
+
+    new_records: list[dict] = []
+    for idx, finding in enumerate(new_blocks):
+        fid = f"BF{next_blocker_seq}"
+        next_blocker_seq += 1
+        rec = {
+            "finding_id": fid,
+            "source_attempt": attempt_number,
+            "source_review_digest": attempt.review.digest if attempt.review else None,
+            "finding_type": finding.finding_type,
+            "severity": finding.severity,
+            "affected_insight": finding.affected_insight,
+            "reason": finding.reason,
+            "aligned_structural_failures": per_sf[idx],
+            "fix_instructions": per_rw[idx],
+            "source_revision_instructions": decision.revision_instructions,
+            "original_text": finding.affected_insight,
+        }
+        new_records.append(rec)
+        retained.append(rec)
+
+    # 3. Preserve active shared review-level requirements until ALL linked blockers are cleared.
+    active_ids = {entry["finding_id"] for entry in retained}
+    kept_shared = [
+        req for req in active_shared
+        if any(fid in active_ids for fid in req.get("linked_finding_ids", ()))
+    ]
+
+    if retained and (shared_sf or shared_rw):
+        linked_ids = [entry["finding_id"] for entry in retained]
+        # Avoid duplicating identical shared requirements if the exact same review digest was already recorded.
+        review_digest = attempt.review.digest if attempt.review else None
+        if not any(req.get("source_review_digest") == review_digest and req.get("source_attempt") == attempt_number
+                   for req in kept_shared):
+            shared_entry: dict = {
+                "source_attempt": attempt_number,
+                "source_review_digest": review_digest,
+                "linked_finding_ids": linked_ids,
+                "structural_failures": shared_sf,
+                "required_rewrites": shared_rw,
+            }
+            if decision.revision_instructions and decision.revision_instructions.strip():
+                shared_entry["revision_instructions"] = decision.revision_instructions
+            kept_shared.append(shared_entry)
+
+    return retained, kept_shared, next_blocker_seq
+
+
 async def _shared_phase5_synthesis(
     deps: AnalystDeps,
     combined_reports: Dict[str, ProfilerReport],
@@ -421,142 +598,289 @@ async def _shared_phase5_synthesis(
         if bridge:
             await bridge.emit(5, "Synthesis", "error", pre_attempt.publication_blocker() or pre_blocker)
         return pre_attempt
-    previous = None
-    last_draft = None
+    previous: Attempt | None = None
+    last_draft: tuple[AnalystDraft, EvidenceLedger] | None = None
+    last_critic_attempt: tuple[int, Attempt] | None = None
+    last_validated_attempt: tuple[int, Attempt] | None = None
+    pending_targeted_revision: tuple[int, Attempt, AnalystDraft, dict, dict] | None = None
+    post_critic_revision_used = False
+    outstanding_blockers: list[dict] = []
+    shared_requirements: list[dict] = []
+    next_blocker_seq = 1
     for number in range(1, 5):
         attempt = Attempt(primary_questions=tuple(strategy.primary_questions),
                           business_hypothesis=strategy.business_hypothesis,
                           cross_sheet_hypothesis=strategy.cross_sheet_hypothesis,
                           analysis_mode=strategy.analysis_mode)
-        if previous is not None:
-            attempt.evidence.invalid_requests = previous.evidence.invalid_requests.copy()
-            attempt.revisions = previous.revisions.copy()
-            attempt.replay_history = previous.replay_history.copy()
+        if pending_targeted_revision is not None:
+            source_num, source_attempt, base_draft, request, meta = pending_targeted_revision
+            pending_targeted_revision = None
+            attempt.evidence = _clone_evidence_ledger(source_attempt.evidence)
+            attempt.revisions = source_attempt.revisions.copy()
+            attempt.replay_history = source_attempt.replay_history.copy()
             attempt.evidence_history = tuple(evidence_history)
-        attempt.evidence.join_audits = deps.evidence.join_audits.copy()
-        attempt.evidence.populations = deps.evidence.populations.copy()
-        attempt.evidence.source_fingerprints = deps.evidence.source_fingerprints.copy()
-        current = _execution_context(pickle.loads(snapshot), deps.executor)
-        current.bind_measurements(deps.dfs, attempt.evidence)
-        # Tools contribute measurements; the application owns the audit and fingerprint snapshot.
-        current.evidence_writer = attempt.evidence.add
-        current.evidence = EvidenceLedger(attempt_id=attempt.evidence.attempt_id, records=MappingProxyType(attempt.evidence.records),
-                                          populations=attempt.evidence.populations.copy(),
-                                          source_fingerprints=attempt.evidence.source_fingerprints.copy(),
-                                          join_audits=attempt.evidence.join_audits.copy())
-        attempt.evidence.add_profiles(combined_reports, deps.dfs)
-        if previous is not None:
-            ordered_targets = tuple(sorted(
-                required_replay_targets.values(),
-                key=lambda t: (t.spec_json, t.legacy, t.source_fingerprint or ""),
-            ))
-            replay_summary = await asyncio.to_thread(
-                replay_required_measurements,
-                current,
-                attempt.evidence,
-                ordered_targets,
-                attempt_number=number,
-                duplicates_deduplicated=pending_duplicates,
-            )
-            attempt.replay_summary = replay_summary
-            attempt.replay_history.append(replay_summary)
-            if (pre_retry_blocker := immutable_blocker(attempt.evidence, deps.dfs, required_measurements, missing_profile)) is not None:
-                attempt.issues = (pre_retry_blocker,)
+            attempt.original_draft = base_draft.model_copy(deep=True)
+            if (pre_rev_blocker := immutable_blocker(attempt.evidence, deps.dfs, required_measurements, missing_profile)) is not None:
+                attempt.issues = (pre_rev_blocker,)
                 if bridge:
-                    await bridge.emit(5, "Synthesis", "error", attempt.publication_blocker() or pre_retry_blocker)
+                    await bridge.emit(5, "Synthesis", "error", attempt.publication_blocker() or pre_rev_blocker)
                 return attempt
-        prompt = initial + "\nSource row populations: " + json.dumps(attempt.review_payload()["populations"])
-        prompt += "\nRequired analytical obligations: " + json.dumps(attempt.review_payload()["obligations"])
-        if attempt.evidence.join_audits:
-            prompt += ("\nUse population=joined_rows for aggregates over join outputs. "
-                       "Compute source-grain measures on the original table. Purpose is a planning assertion. "
-                       "Current join audits: " + json.dumps(attempt.review_payload()["join_audits"]))
-        if previous is not None:
-            decision = previous.paired_decision()
-            diagnostics: dict = {
-                "failure": previous.error,
-                "check_failures": list(previous.issues) if previous.issues is not None else None,
-                "decision": decision.model_dump() if decision else None,
+            if bridge:
+                await bridge.emit(5, "Synthesis", "running", f"Targeted post-Critic revision attempt {number}/4.")
+            source_decision = source_attempt.paired_decision()
+            change: dict = {
+                "stage": "post_critic_revision",
+                "attempt": number,
+                "source_attempt": source_num,
+                "source_draft_digest": request["base_digest"],
+                "source_review_digest": source_attempt.review.digest if source_attempt.review else None,
+                "source_critic_score": source_decision.score if source_decision else None,
+                "source_blocking_finding_ids": meta["blocking_finding_ids"],
+                "source_blocking_finding_types": meta["blocking_finding_types"],
+                "targets": sorted(request["targets"]),
+                "targeting_method": meta["targeting_method"],
+                "ignored_mismatched_insight_ids": meta["ignored_mismatched_insight_ids"],
+                "untouched_warnings": meta["untouched_warnings"],
+                "before": request["base_digest"],
+                "status": "failed",
             }
-            if attempt.replay_summary is not None:
-                diagnostics["measurement_replay"] = _compact_replay_diagnostic(attempt.replay_summary)
-            outstanding = _outstanding_obligations(previous, decision)
-            if outstanding:
-                diagnostics["outstanding_obligations"] = outstanding
-            unrepaired = _unrepaired_invalid_summary(attempt.evidence)
-            if unrepaired:
-                diagnostics["unrepaired_invalid_requests"] = unrepaired
-            prompt += "\n" + pb.build_retry_prompt(
-                _ANALYST_RETRY_TEMPLATE,
-                json.dumps(diagnostics),
-                json.dumps(analyst_retry_context(previous, attempt)),
-            )
-        current_required = attempt.evidence.required_records()
-        repeat = [
-            json.loads(key) for key in sorted(required_measurements)
-            if (rec := current_required.get(key)) is None
-            or (rec.status != "computed" and rec.ratio_limitation() is None)
-        ]
-        prompt += "\nMeasurements to repeat in this attempt: " + json.dumps(repeat)
-        prompt += "\nCurrent evidence:\n" + json.dumps(draft_catalog(attempt.evidence), separators=(",", ":"))
-        if bridge:
-            await bridge.emit(5, "Synthesis", "running", f"Analysis attempt {number}/4.")
-        stage = "Analyst"
-        draft = None
-        try:
-            initial_output = (await analyst_agent.run(prompt, deps=current)).output
-            draft = AnalystDraft.model_validate(initial_output.model_dump())
-            stage = "Selection reconciliation"
-            submitted = draft
-            draft, reconciliation = reconcile_selection(submitted, attempt.evidence, deps.dfs)
-            if reconciliation is not None:
-                attempt.original_draft = submitted.model_copy(deep=True)
-                attempt.revisions.append({**reconciliation, "attempt": number})
-            stage = "Aggregate validation"
-            if last_draft is not None:
-                prior, ledger = last_draft
-                attempt.revisions.append({"stage": "retry", "attempt": number,
-                                          **revision_diff(prior, draft, ledger, attempt.evidence)})
-            _validate_candidate(attempt, draft, deps.dfs, required_measurements, missing_profile)
-
-            if (attempt.report is not None and attempt.issues
-                    and all(isinstance(issue, TextIssue) for issue in attempt.issues)):
-                stage = "Targeted correction"
-                request = correction_request(draft, attempt.report, frames=deps.dfs, obligations=attempt.obligations)
-                change: dict = {"stage": "correction", "attempt": number, "issues": attempt.issues,
-                                "before": request["base_digest"], "status": "failed"}
-                attempt.revisions.append(change)
+            attempt.revisions.append(change)
+            stage = "Targeted post-Critic revision"
+            draft = None
+            try:
                 response = await correction_agent.run(
                     json.dumps(request, ensure_ascii=False),
                     usage_limits=UsageLimits(request_limit=1, tool_calls_limit=0),
                 )
-                revised = apply_correction(draft, request, response.output)
-                change.update(revision_diff(draft, revised, attempt.evidence, attempt.evidence))
+                change["proposed_edits"] = [edit.model_dump() for edit in response.output.edits]
+                change["reason"] = response.output.reason
+                try:
+                    revised = apply_post_critic_revision(base_draft, request, response.output)
+                except ValueError as exc:
+                    change["status"] = "rejected"
+                    change["rejection_reason"] = str(exc)
+                    raise
+                change.update(revision_diff(base_draft, revised, attempt.evidence, attempt.evidence))
                 draft = revised
                 stage = "Aggregate revalidation"
                 _validate_candidate(attempt, draft, deps.dfs, required_measurements, missing_profile)
-                change.update(reason=response.output.reason, status="invalid" if attempt.issues else "validated",
+                change.update(status="invalid" if attempt.issues else "validated",
                               remaining_issues=attempt.issues)
+                # No nested correction loop: a failed post-Critic revision falls back to full recovery.
+                if attempt.structural_blocker() is None and source_attempt.report is not None and attempt.report is not None:
+                    stage = "Critic"
+                    attempt.revision_resolution_request = build_revision_resolution_request(
+                        source_attempt.report,
+                        attempt.report,
+                        meta,
+                        revision_attempt=number,
+                        source_attempt=source_num,
+                        source_draft_digest=request["base_digest"],
+                        source_review_digest=source_attempt.review.digest if source_attempt.review else "",
+                        revised_draft_digest=draft_digest(draft),
+                    )
+                    digest = attempt.digest()
+                    review = json.dumps({"profiler": profiles, **attempt.review_payload()})
+                    decision = (await critic_agent.run(review)).output
+                    valid_decision = CriticReport.model_validate(decision.model_dump())
+                    attempt.review = Review(digest, valid_decision.model_dump_json())
+            except Exception:
+                attempt.error = f"{stage} failed on attempt {number}."
+                if draft is not None and attempt.report is None:
+                    attempt.report = unpublished_draft(draft, attempt.evidence)
+                logfire.error("Analysis attempt failed", stage=stage, attempt=number)
+        else:
+            if previous is not None:
+                attempt.evidence.invalid_requests = previous.evidence.invalid_requests.copy()
+                attempt.revisions = previous.revisions.copy()
+                prev_decision = previous.paired_decision()
+                if previous.revision_resolution_request is not None and prev_decision is not None:
+                    res_blocker = previous.resolution_blocker(prev_decision)
+                    attempt.revisions.append({
+                        "stage": "post_critic_review",
+                        "attempt": number - 1,
+                        "review_digest": previous.review.digest if previous.review else None,
+                        "approved": prev_decision.approved,
+                        "score": prev_decision.score,
+                        "resolution_blocker": res_blocker,
+                        "blocking_resolutions": [item.model_dump() for item in prev_decision.blocking_resolutions],
+                        "unresolved_finding_ids": [
+                            item.finding_id for item in prev_decision.blocking_resolutions if not item.resolved
+                        ],
+                    })
+                attempt.replay_history = previous.replay_history.copy()
+                attempt.evidence_history = tuple(evidence_history)
+            attempt.evidence.join_audits = deps.evidence.join_audits.copy()
+            attempt.evidence.populations = deps.evidence.populations.copy()
+            attempt.evidence.source_fingerprints = deps.evidence.source_fingerprints.copy()
+            current = _execution_context(pickle.loads(snapshot), deps.executor)
+            current.bind_measurements(deps.dfs, attempt.evidence)
+            # Tools contribute measurements; the application owns the audit and fingerprint snapshot.
+            current.evidence_writer = attempt.evidence.add
+            current.evidence = EvidenceLedger(attempt_id=attempt.evidence.attempt_id, records=MappingProxyType(attempt.evidence.records),
+                                              populations=attempt.evidence.populations.copy(),
+                                              source_fingerprints=attempt.evidence.source_fingerprints.copy(),
+                                              join_audits=attempt.evidence.join_audits.copy())
+            attempt.evidence.add_profiles(combined_reports, deps.dfs)
+            if previous is not None:
+                ordered_targets = tuple(sorted(
+                    required_replay_targets.values(),
+                    key=lambda t: (t.spec_json, t.legacy, t.source_fingerprint or ""),
+                ))
+                replay_summary = await asyncio.to_thread(
+                    replay_required_measurements,
+                    current,
+                    attempt.evidence,
+                    ordered_targets,
+                    attempt_number=number,
+                    duplicates_deduplicated=pending_duplicates,
+                )
+                attempt.replay_summary = replay_summary
+                attempt.replay_history.append(replay_summary)
+                if (pre_retry_blocker := immutable_blocker(attempt.evidence, deps.dfs, required_measurements, missing_profile)) is not None:
+                    attempt.issues = (pre_retry_blocker,)
+                    if bridge:
+                        await bridge.emit(5, "Synthesis", "error", attempt.publication_blocker() or pre_retry_blocker)
+                    return attempt
+            prompt = initial + "\nSource row populations: " + json.dumps(attempt.review_payload()["populations"])
+            prompt += "\nRequired analytical obligations: " + json.dumps(attempt.review_payload()["obligations"])
+            if attempt.evidence.join_audits:
+                prompt += ("\nUse population=joined_rows for aggregates over join outputs. "
+                           "Compute source-grain measures on the original table. Purpose is a planning assertion. "
+                           "Current join audits: " + json.dumps(attempt.review_payload()["join_audits"]))
+            if previous is not None:
+                decision = previous.paired_decision()
+                unresolved_decision = (
+                    last_critic_attempt[1].paired_decision()
+                    if decision is None and last_critic_attempt is not None
+                    else None
+                )
+                diagnostics: dict = {
+                    "failure": previous.error,
+                    "check_failures": list(previous.issues) if previous.issues is not None else None,
+                    "decision": decision.model_dump() if decision else None,
+                }
+                if decision is not None:
+                    res_issue = previous.resolution_blocker(decision)
+                    if res_issue is not None:
+                        diagnostics["resolution_failure"] = res_issue
+                if unresolved_decision is not None and last_critic_attempt is not None:
+                    diagnostics["unresolved_critic_feedback"] = {
+                        "attempt": last_critic_attempt[0],
+                        "decision": unresolved_decision.model_dump(),
+                    }
+                if outstanding_blockers:
+                    diagnostics["outstanding_blockers"] = _compact_outstanding_blockers_for_prompt(outstanding_blockers)
+                if shared_requirements:
+                    diagnostics["shared_outstanding_requirements"] = _compact_shared_requirements_for_prompt(
+                        shared_requirements
+                    )
+                if attempt.replay_summary is not None:
+                    diagnostics["measurement_replay"] = _compact_replay_diagnostic(attempt.replay_summary)
+                use_validated_context = (
+                    previous.report is None
+                    and not previous.draft_obligations
+                    and last_validated_attempt is not None
+                )
+                obligation_source = last_validated_attempt[1] if use_validated_context and last_validated_attempt is not None else previous
+                outstanding = _outstanding_obligations(obligation_source, decision or unresolved_decision)
+                if outstanding:
+                    diagnostics["outstanding_obligations"] = outstanding
+                unrepaired = _unrepaired_invalid_summary(attempt.evidence)
+                if unrepaired:
+                    diagnostics["unrepaired_invalid_requests"] = unrepaired
+                if use_validated_context and last_validated_attempt is not None:
+                    retry_ctx = analyst_retry_context(last_validated_attempt[1], attempt)
+                    retry_ctx["validated_context_attempt"] = last_validated_attempt[0]
+                    retry_ctx["latest_execution_error"] = {
+                        "attempt": number - 1,
+                        "error": previous.error,
+                        "check_failures": list(previous.issues) if previous.issues is not None else None,
+                    }
+                    if len(previous.revisions) > len(last_validated_attempt[1].revisions):
+                        prev_revisions = analyst_retry_context(previous, attempt).get("revisions")
+                        if isinstance(prev_revisions, list):
+                            retry_ctx["revisions"] = prev_revisions
+                else:
+                    retry_ctx = analyst_retry_context(previous, attempt)
+                prompt += "\n" + pb.build_retry_prompt(
+                    _ANALYST_RETRY_TEMPLATE,
+                    json.dumps(diagnostics),
+                    json.dumps(retry_ctx),
+                )
+            current_required = attempt.evidence.required_records()
+            repeat = [
+                json.loads(key) for key in sorted(required_measurements)
+                if (rec := current_required.get(key)) is None
+                or (rec.status != "computed" and rec.ratio_limitation() is None)
+            ]
+            prompt += "\nMeasurements to repeat in this attempt: " + json.dumps(repeat)
+            prompt += "\nCurrent evidence:\n" + json.dumps(draft_catalog(attempt.evidence), separators=(",", ":"))
+            if bridge:
+                await bridge.emit(5, "Synthesis", "running", f"Analysis attempt {number}/4.")
+            stage = "Analyst"
+            draft = None
+            try:
+                initial_output = (await analyst_agent.run(prompt, deps=current)).output
+                draft = AnalystDraft.model_validate(initial_output.model_dump())
+                stage = "Selection reconciliation"
+                submitted = draft
+                draft, reconciliation = reconcile_selection(submitted, attempt.evidence, deps.dfs)
+                if reconciliation is not None:
+                    attempt.original_draft = submitted.model_copy(deep=True)
+                    attempt.revisions.append({**reconciliation, "attempt": number})
+                stage = "Aggregate validation"
+                if last_draft is not None:
+                    prior, ledger = last_draft
+                    attempt.revisions.append({"stage": "retry", "attempt": number,
+                                              **revision_diff(prior, draft, ledger, attempt.evidence)})
+                _validate_candidate(attempt, draft, deps.dfs, required_measurements, missing_profile)
 
-            if attempt.structural_blocker() is None:
-                stage = "Critic"
-                digest = attempt.digest()
-                review = json.dumps({"profiler": profiles, **attempt.review_payload()})
-                decision = (await critic_agent.run(review)).output
-                valid_decision = CriticReport.model_validate(decision.model_dump())
-                attempt.review = Review(digest, valid_decision.model_dump_json())
-        except Exception:
-            attempt.error = f"{stage} failed on attempt {number}."
-            if draft is not None and attempt.report is None:
-                attempt.report = unpublished_draft(draft, attempt.evidence)
-            if attempt.issues is None and any(
-                r.source == "measurement" and r.required and r.status != "computed"
-                and r.ratio_limitation() is None
-                and not (r.status == "invalid" and (req := attempt.evidence.invalid_requests.get(k)) is not None and req.corrected_by is not None)
-                for k, r in attempt.evidence.records.items()
-            ):
-                attempt.issues = ("A required measurement did not complete successfully.",)
-            logfire.error("Analysis attempt failed", stage=stage, attempt=number)
+                if (attempt.report is not None and attempt.issues
+                        and all(isinstance(issue, TextIssue) for issue in attempt.issues)):
+                    stage = "Targeted correction"
+                    request = correction_request(draft, attempt.report, frames=deps.dfs, obligations=attempt.obligations)
+                    change = {"stage": "correction", "attempt": number, "issues": attempt.issues,
+                              "before": request["base_digest"], "status": "failed"}
+                    attempt.revisions.append(change)
+                    response = await correction_agent.run(
+                        json.dumps(request, ensure_ascii=False),
+                        usage_limits=UsageLimits(request_limit=1, tool_calls_limit=0),
+                    )
+                    revised = apply_correction(draft, request, response.output)
+                    change.update(revision_diff(draft, revised, attempt.evidence, attempt.evidence))
+                    draft = revised
+                    stage = "Aggregate revalidation"
+                    _validate_candidate(attempt, draft, deps.dfs, required_measurements, missing_profile)
+                    change.update(reason=response.output.reason, status="invalid" if attempt.issues else "validated",
+                                  remaining_issues=attempt.issues)
+
+                if attempt.structural_blocker() is None:
+                    stage = "Critic"
+                    if outstanding_blockers and draft is not None:
+                        attempt.revision_resolution_request = build_full_recovery_resolution_request(
+                            outstanding_blockers,
+                            review_attempt=number,
+                            current_draft_digest=draft_digest(draft),
+                            shared_requirements=shared_requirements,
+                        )
+                    digest = attempt.digest()
+                    review = json.dumps({"profiler": profiles, **attempt.review_payload()})
+                    decision = (await critic_agent.run(review)).output
+                    valid_decision = CriticReport.model_validate(decision.model_dump())
+                    attempt.review = Review(digest, valid_decision.model_dump_json())
+            except Exception:
+                attempt.error = f"{stage} failed on attempt {number}."
+                if draft is not None and attempt.report is None:
+                    attempt.report = unpublished_draft(draft, attempt.evidence)
+                if attempt.issues is None and any(
+                    r.source == "measurement" and r.required and r.status != "computed"
+                    and r.ratio_limitation() is None
+                    and not (r.status == "invalid" and (req := attempt.evidence.invalid_requests.get(k)) is not None and req.corrected_by is not None)
+                    for k, r in attempt.evidence.records.items()
+                ):
+                    attempt.issues = ("A required measurement did not complete successfully.",)
+                logfire.error("Analysis attempt failed", stage=stage, attempt=number)
         terminal = immutable_blocker(attempt.evidence, deps.dfs, required_measurements, missing_profile)
         if terminal is not None:
             if attempt.issues is None or terminal not in attempt.issues:
@@ -584,6 +908,42 @@ async def _shared_phase5_synthesis(
         required_measurements.update(attempt.evidence.requested_measurements())
         if draft is not None:
             last_draft = (draft, attempt.evidence)
+        if attempt.structural_blocker() is None and attempt.report is not None:
+            last_validated_attempt = (number, attempt)
+        if outstanding_blockers:
+            outstanding_blockers, shared_requirements, next_blocker_seq = _reconcile_outstanding_blockers(
+                outstanding_blockers, attempt, number, next_blocker_seq, shared_requirements,
+            )
+        attempt_decision = attempt.paired_decision()
+        if attempt_decision is not None:
+            last_critic_attempt = (number, attempt)
+            if (
+                number < 4
+                and not post_critic_revision_used
+                and attempt.structural_blocker() is None
+                and attempt.report is not None
+                and draft is not None
+                and attempt.coverage_source_json is None
+                and not attempt_decision.approved
+            ):
+                plan = plan_post_critic_revision(
+                    draft, attempt.report, attempt_decision,
+                    frames=deps.dfs, obligations=attempt.obligations,
+                    start_finding_seq=next_blocker_seq,
+                )
+                if plan.eligible and plan.request is not None:
+                    outstanding_blockers = build_outstanding_blockers(
+                        attempt.report,
+                        plan.metadata,
+                        source_attempt=number,
+                        source_draft_digest=plan.request["base_digest"],
+                        source_review_digest=attempt.review.digest if attempt.review else "",
+                    )
+                    next_blocker_seq += len(outstanding_blockers)
+                    pending_targeted_revision = (
+                        number, attempt, draft.model_copy(deep=True), plan.request, plan.metadata,
+                    )
+                    post_critic_revision_used = True
         previous = attempt
     return attempt
 
@@ -894,14 +1254,15 @@ async def _mission(route: MissionRoute, source: str | Path, target_sheet: str | 
                                            (attempt.review is not None and critic is None) else "scoped_checks_passed")
         if critic is not None:
             result["critic_score"] = critic.score
-            result["critic_decision"] = "approved" if critic.approved else "rejected"
+            resolution_issue = attempt.resolution_blocker(critic)
+            result["critic_decision"] = "approved" if (critic.approved and resolution_issue is None) else "rejected"
         if report is not None:
             result["narrative"] = render_claims(report.final_report_markdown, report)
         if blocker:
             if report is not None:
                 result["narrative"] = "Unpublished draft\n\n" + result["narrative"]
             result["reason"] = blocker
-            if critic is not None and not critic.approved:
+            if critic is not None and (not critic.approved or attempt.resolution_blocker(critic) is not None):
                 result["analysis_status"] = "rejected"
         else:
             result["narrative"] = "Critic-reviewed interpretation\n\n" + result["narrative"]

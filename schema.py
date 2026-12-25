@@ -98,6 +98,21 @@ class RevisionRewrite(BaseModel):
     fix_instruction: str = Field(..., description="Specific, actionable instruction for the Analyst.")
 
 
+class BlockingFindingResolution(BaseModel):
+    """Structured Critic determination for one application-owned original blocking finding."""
+    model_config = ConfigDict(extra="forbid", strict=True)
+    finding_id: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)] = Field(
+        description="Exact application-owned blocking finding_id from revision_resolution_request (e.g. 'BF1')."
+    )
+    resolved: bool = Field(
+        strict=True,
+        description="True only if the revised text genuinely resolves this original blocking finding using verified current evidence.",
+    )
+    rationale: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)] = Field(
+        description="Concise explanation of why the original blocking finding is or is not resolved."
+    )
+
+
 class CriticalFinding(BaseModel):
     finding_type: Literal[
         "id_column_misuse",
@@ -126,6 +141,13 @@ class CriticReport(BaseModel):
     structural_failures: List[str] = Field(default_factory=list, description="Descriptions of hard structural errors (math, ID misuse, hallucination).")
     required_rewrites: List[RevisionRewrite] = Field(default_factory=list, description="Structured revision instructions for retry attempts.")
     revision_instructions: Optional[str] = None
+    blocking_resolutions: List[BlockingFindingResolution] = Field(
+        default_factory=list,
+        description=(
+            "Required when revision_resolution_request is present in the review payload: "
+            "exactly one resolution entry per listed blocking finding_id. Leave empty on ordinary reviews."
+        ),
+    )
 
     @model_validator(mode="before")
     @classmethod
@@ -144,6 +166,13 @@ class CriticReport(BaseModel):
             raise ValueError("Scored insight IDs must be unique.")
         return scores
 
+    @field_validator("blocking_resolutions")
+    @classmethod
+    def distinct_blocking_resolutions(cls, items: List[BlockingFindingResolution]) -> List[BlockingFindingResolution]:
+        if len({item.finding_id for item in items}) != len(items):
+            raise ValueError("Blocking finding resolution IDs must be unique.")
+        return items
+
     @computed_field
     @property
     def overall_value_score(self) -> Optional[float]:
@@ -159,10 +188,11 @@ class CriticReport(BaseModel):
     @model_validator(mode="after")
     def enforce_score_consistency(self) -> "CriticReport":
         has_block = any(f.severity == "block" for f in self.findings)
-        if has_block or self.structural_failures:
+        has_unresolved = any(not item.resolved for item in self.blocking_resolutions)
+        if has_block or has_unresolved or self.structural_failures:
             self.approved = False
         if not self.approved:
-            self.score = min(self.score, 0.30 if has_block else 0.50)
+            self.score = min(self.score, 0.30 if (has_block or has_unresolved) else 0.50)
         elif self.findings:
             self.score = min(self.score, 0.85)
         return self

@@ -176,3 +176,20 @@ measurements (origin="replay") freshly recomputed against the trusted source fra
 measurements (origin="tool"); all are independently verified current evidence subject to existing obligation
 eligibility rules. Earlier versions and their references are historical context only. Assess the final claims
 against current evidence.
+
+OUTSTANDING BLOCKER RESOLUTION REVIEW:
+When the review payload contains revision_resolution_request, you are reviewing either a targeted
+revision (mode="targeted_revision") or a subsequent full recovery attempt (mode="full_recovery")
+with unresolved blocking findings from an earlier review. In addition to your normal independent
+Track 1 and Track 2 audit of the complete current report and current evidence, evaluate every entry
+in revision_resolution_request.blocking_findings — including its reason, aligned_structural_failures,
+fix_instructions, any source_revision_instructions, and any shared_requirements. Return one BlockingFindingResolution in
+blocking_resolutions for every listed finding_id (no missing, duplicate, or unknown IDs), setting
+resolved=true only when the CURRENT validated report and CURRENT verified evidence genuinely resolve
+that requirement without introducing a new unsupported claim or distortion. On full_recovery attempts,
+a blocker may be resolved legitimately through corrected wording, removal of the unsupported assertion,
+or replacement with supported analysis; do not require identical wording, line positions, or historical
+evidence IDs. Cosmetic, evasive, meaningless, or wording-only edits that leave an analytical or
+evidence requirement unsatisfied do not resolve a blocking finding (set resolved=false and
+approved=false). On ordinary reviews without revision_resolution_request, leave blocking_resolutions
+empty.

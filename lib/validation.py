@@ -269,7 +269,7 @@ class ReplayTarget:
 
 @dataclass(frozen=True)
 class HistoricalAttemptEvidence:
-    """Immutable application-owned snapshot of one prior attempt's complete evidence ledger."""
+    """Immutable application-owned snapshot of one prior attempt's complete evidence and review audit state."""
     attempt_number: int
     attempt_id: str
     records: Mapping[str, "Evidence"]
@@ -277,6 +277,9 @@ class HistoricalAttemptEvidence:
     source_fingerprints: Mapping[str, str]
     replay_linkage: Mapping[str, str] = field(default_factory=dict)
     original_draft_json: str | None = None
+    review_digest: str | None = None
+    review_decision_json: str | None = None
+    revision_resolution_request: Mapping[str, Any] | None = None
 
     def digest_payload(self) -> dict:
         """Complete deterministic JSON-serializable representation for attempt digest binding."""
@@ -288,6 +291,13 @@ class HistoricalAttemptEvidence:
             "source_fingerprints": dict(sorted(self.source_fingerprints.items())),
             "replay_linkage": dict(sorted(self.replay_linkage.items())),
             "original_draft_json": self.original_draft_json,
+            "review_digest": self.review_digest,
+            "review_decision_json": self.review_decision_json,
+            "revision_resolution_request": (
+                json.loads(json.dumps(self.revision_resolution_request))
+                if self.revision_resolution_request is not None
+                else None
+            ),
         }
 
 
@@ -1116,6 +1126,25 @@ def _compact_revision_entry(
         if "appended_claim_refs" in entry:
             compact["appended_claim_refs"] = list(entry["appended_claim_refs"])
         return compact
+    if stage == "post_critic_revision":
+        if "source_attempt" in entry:
+            compact["source_attempt"] = entry["source_attempt"]
+        if isinstance(entry.get("targets"), list):
+            compact["target_count"] = len(entry["targets"])
+        if isinstance(entry.get("source_blocking_finding_ids"), list):
+            compact["blocking_finding_ids"] = list(entry["source_blocking_finding_ids"])
+        if isinstance(entry.get("rejection_reason"), str) and entry["rejection_reason"]:
+            compact["rejection_reason"] = entry["rejection_reason"]
+    if stage == "post_critic_review":
+        if "approved" in entry:
+            compact["approved"] = entry["approved"]
+        if "score" in entry:
+            compact["score"] = entry["score"]
+        if isinstance(entry.get("resolution_blocker"), str) and entry["resolution_blocker"]:
+            compact["resolution_blocker"] = entry["resolution_blocker"]
+        if isinstance(entry.get("unresolved_finding_ids"), list) and entry["unresolved_finding_ids"]:
+            compact["unresolved_finding_ids"] = list(entry["unresolved_finding_ids"])
+        return compact
 
     # Retry and correction entries carry revision_diff lists; project to bounded actionable structural metadata.
     changes: dict[str, Any] = {}
@@ -1307,6 +1336,8 @@ def analyst_retry_context(
     from lib.report_compiler import report_ref_entries
 
     context = retry_review_context(previous, current)
+    # Strip raw Critic resolution checklists from Analyst retry prompts to avoid duplicating historical text.
+    context.pop("revision_resolution_request", None)
     old_ledger = getattr(previous, "evidence", None)
     new_ledger = getattr(current, "evidence", None)
     old_records = getattr(old_ledger, "records", None)
@@ -1879,6 +1910,7 @@ class Attempt:
     draft_obligations: tuple[DraftObligation, ...] = ()
     draft_charts: tuple[DraftChart, ...] = ()
     revisions: list[dict] = field(default_factory=list)
+    revision_resolution_request: dict | None = None
     replay_summary: dict | None = None
     replay_history: list[dict] = field(default_factory=list)
     evidence_history: tuple[HistoricalAttemptEvidence, ...] = ()
@@ -1895,7 +1927,7 @@ class Attempt:
         return None
 
     def snapshot_evidence(self, attempt_number: int) -> HistoricalAttemptEvidence:
-        """Capture an immutable snapshot of this attempt's complete evidence ledger."""
+        """Capture an immutable snapshot of this attempt's complete evidence and review audit state."""
         linkage = (
             dict(self.replay_summary.get("replay_linkage", {}))
             if self.replay_summary is not None
@@ -1906,6 +1938,11 @@ class Attempt:
             if self.original_draft is not None
             else self.coverage_source_json
         )
+        res_req = (
+            json.loads(json.dumps(self.revision_resolution_request))
+            if self.revision_resolution_request is not None
+            else None
+        )
         return HistoricalAttemptEvidence(
             attempt_number=attempt_number,
             attempt_id=self.evidence.attempt_id,
@@ -1914,6 +1951,9 @@ class Attempt:
             source_fingerprints=MappingProxyType(dict(self.evidence.source_fingerprints)),
             replay_linkage=MappingProxyType(linkage),
             original_draft_json=original_draft_json,
+            review_digest=self.review.digest if self.review is not None else None,
+            review_decision_json=self.review.decision_json if self.review is not None else None,
+            revision_resolution_request=res_req,
         )
 
     @property
@@ -1953,6 +1993,8 @@ class Attempt:
         }
         if self.replay_summary is not None:
             payload["measurement_replay"] = self.replay_summary
+        if self.revision_resolution_request is not None:
+            payload["revision_resolution_request"] = self.revision_resolution_request
         return payload
 
     def digest(self) -> str:
@@ -1994,6 +2036,73 @@ class Attempt:
             return "All original CDO obligations must be answered for publication."
         return None
 
+    def resolution_blocker(self, critic: CriticReport) -> str | None:
+        """Enforce explicit, complete, non-contradictory Critic resolution of original blocking findings."""
+        if self.revision_resolution_request is None:
+            unresolved = [item.finding_id for item in critic.blocking_resolutions if not item.resolved]
+            if unresolved:
+                return f"Unresolved blocking finding resolution(s): {', '.join(unresolved)}."
+            return None
+
+        req = self.revision_resolution_request
+        raw_items = req.get("blocking_findings")
+        if not isinstance(raw_items, list) or not raw_items:
+            return "Post-Critic revision resolution request is missing expected blocking findings."
+        expected_ids: list[str] = []
+        for item in raw_items:
+            fid = item.get("finding_id") if isinstance(item, dict) else None
+            if not isinstance(fid, str) or not fid.strip() or fid in expected_ids:
+                return "Post-Critic revision resolution request has invalid or duplicate finding IDs."
+            expected_ids.append(fid)
+
+        # Bind the resolution requirement to the reviewed draft for both targeted revision and full recovery.
+        mode = req.get("mode", "targeted_revision")
+        if mode == "targeted_revision":
+            rev_entries = [r for r in self.revisions if isinstance(r, dict) and r.get("stage") == "post_critic_revision"]
+            if not rev_entries:
+                return "Post-Critic revision audit record is missing for resolution verification."
+            latest_rev = rev_entries[-1]
+            if (latest_rev.get("status") != "validated"
+                    or not isinstance(req.get("revised_draft_digest"), str)
+                    or latest_rev.get("after") != req.get("revised_draft_digest")
+                    or latest_rev.get("source_review_digest") != req.get("source_review_digest")):
+                return "Post-Critic revision resolution request does not match the reviewed revised draft."
+        elif mode == "full_recovery":
+            current_digest = req.get("current_draft_digest")
+            review_attempt = req.get("review_attempt")
+            if not isinstance(current_digest, str) or not current_digest.strip():
+                return "Full recovery resolution request is missing current_draft_digest."
+            attempt_after = [
+                r.get("after") for r in self.revisions
+                if isinstance(r, dict) and r.get("attempt") == review_attempt and isinstance(r.get("after"), str)
+            ]
+            if attempt_after and attempt_after[-1] != current_digest:
+                return "Full recovery resolution request does not match the reviewed current draft."
+        else:
+            return "Unknown resolution request mode."
+
+        seen_ids: list[str] = []
+        by_id: dict[str, Any] = {}
+        for entry in critic.blocking_resolutions:
+            if entry.finding_id in by_id:
+                return f"Duplicate blocking finding resolution ID: {entry.finding_id}."
+            seen_ids.append(entry.finding_id)
+            by_id[entry.finding_id] = entry
+
+        expected_set = set(expected_ids)
+        seen_set = set(seen_ids)
+        missing = [fid for fid in expected_ids if fid not in seen_set]
+        if missing:
+            return f"Critic review is missing required blocking finding resolution(s): {', '.join(missing)}."
+        unknown = [fid for fid in seen_ids if fid not in expected_set]
+        if unknown:
+            return f"Critic review returned unknown blocking finding resolution(s): {', '.join(unknown)}."
+
+        unresolved = [fid for fid in expected_ids if not by_id[fid].resolved or not by_id[fid].rationale.strip()]
+        if unresolved:
+            return f"Original blocking finding(s) remain unresolved: {', '.join(unresolved)}."
+        return None
+
     def publication_blocker(self) -> str | None:
         blocker = self.structural_blocker()
         if blocker:
@@ -2001,6 +2110,9 @@ class Attempt:
         critic = self.paired_decision()
         if critic is None:
             return "No Critic decision is bound to the current report and evidence."
+        resolution_issue = self.resolution_blocker(critic)
+        if resolution_issue:
+            return resolution_issue
         if (not critic.approved or critic.structural_failures or any(f.severity == "block" for f in critic.findings)
                 or not 0 <= critic.score <= 1):
             return "The Critic decision does not authorize publication."

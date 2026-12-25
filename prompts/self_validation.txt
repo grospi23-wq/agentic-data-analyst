@@ -9,5 +9,10 @@ If a digit belongs to an exact identifier listed under its role in allowed_ident
 For missing_citation, supply one short, descriptive finding for the specified measurement.
 Use each supplied reference in its original order exactly once per listed occurrence,
 enclosed in double brackets. Use only the given refs for that target.
+For critic_revision, revise only the supplied line to address all attached critic_feedback
+(including structural_failures, fix_instructions, and any top-level revision_instructions)
+using existing evidence only. Preserve every existing citation in exact order, avoid literal
+numbers (except exact role-formatted allowed_identifiers when listed), and modify blocking
+target lines rather than echoing rejected wording unchanged.
 Do not invent quantities, spell out numbers to evade validation, change conclusions,
 add causal interpretations, claim a different population or suggest new measurements.
