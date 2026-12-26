@@ -25,7 +25,9 @@ from lib.revision import _digest
 from lib.selection import STAGE, draft_digest, reconcile_selection
 from lib.validation import Evidence, TextIssue, check_claims
 from schema import AnalyticalObligation, AnalystDraft, CriticReport, DraftChart, DraftCorrection, DraftObligation
-from test_mission_reliability import corrupt_compiled, obligations_for_prompt, run_route, runtime, sources  # noqa: F401
+from test_mission_reliability import (  # noqa: F401
+    corrupt_compiled, evidence_check_responses_for, obligations_for_prompt, run_route, runtime, sources,
+)
 from test_scalar_measurements import context, measure
 
 MISSING_SELECTION = "A current report_ref cited in {field} is missing from selected_evidence; add it to selected_evidence."
@@ -72,6 +74,11 @@ def script(runtime, **options):
         return SimpleNamespace(output=draft)
 
     runtime.analyst.side_effect = analyst
+    if runtime.critic.side_effect is None and runtime.critic.return_value.output.approved:
+        runtime.critic.side_effect = lambda prompt: SimpleNamespace(output=CriticReport(
+            approved=True, score=0.82, findings=[],
+            evidence_check_responses=evidence_check_responses_for(json.loads(prompt)),
+        ))
     return seen
 
 
@@ -347,10 +354,22 @@ async def test_retry_cannot_cite_historical_evidence_and_is_not_reconciled(runti
 
 async def test_retry_history_keeps_each_attempts_audit_and_original_draft(runtime, sources):
     seen = script(runtime)
-    runtime.critic.side_effect = [
-        SimpleNamespace(output=CriticReport(approved=False, score=0.3, findings=[], revision_instructions="Retry.")),
-        SimpleNamespace(output=CriticReport(approved=True, score=0.8, findings=[])),
-    ]
+    calls = 0
+
+    def critic(prompt):
+        nonlocal calls
+        calls += 1
+        ev = evidence_check_responses_for(json.loads(prompt))
+        if calls == 1:
+            return SimpleNamespace(output=CriticReport(
+                approved=False, score=0.3, findings=[], revision_instructions="Retry.",
+                evidence_check_responses=ev,
+            ))
+        return SimpleNamespace(output=CriticReport(
+            approved=True, score=0.8, findings=[], evidence_check_responses=ev,
+        ))
+
+    runtime.critic.side_effect = critic
     result = await run_route("csv", sources)
     assert result["presentation_status"] == "generated", result["reason"]
     first, second = (call.args[0] for call in runtime.validate.call_args_list[:2])
@@ -440,11 +459,19 @@ async def test_final_attempt_retains_historical_original_drafts_and_binds_digest
         ))
 
     runtime.analyst.side_effect = analyst
-    runtime.critic.side_effect = [
-        SimpleNamespace(output=CriticReport(approved=False, score=0.3, findings=[], revision_instructions="Retry 1.")),
-        SimpleNamespace(output=CriticReport(approved=False, score=0.4, findings=[], revision_instructions="Retry 2.")),
-        SimpleNamespace(output=CriticReport(approved=True, score=0.85, findings=[])),
-    ]
+    critic_calls = 0
+
+    def critic_three(prompt):
+        nonlocal critic_calls
+        critic_calls += 1
+        ev = evidence_check_responses_for(json.loads(prompt))
+        if critic_calls == 1:
+            return SimpleNamespace(output=CriticReport(approved=False, score=0.3, findings=[], revision_instructions="Retry 1.", evidence_check_responses=ev))
+        if critic_calls == 2:
+            return SimpleNamespace(output=CriticReport(approved=False, score=0.4, findings=[], revision_instructions="Retry 2.", evidence_check_responses=ev))
+        return SimpleNamespace(output=CriticReport(approved=True, score=0.85, findings=[], evidence_check_responses=ev))
+
+    runtime.critic.side_effect = critic_three
 
     result = await run_route("csv", sources)
     assert result["presentation_status"] == "generated", result["reason"]
@@ -546,10 +573,17 @@ async def test_final_attempt_without_reconciliation_still_retains_prior_reconcil
         ))
 
     runtime.analyst.side_effect = analyst
-    runtime.critic.side_effect = [
-        SimpleNamespace(output=CriticReport(approved=False, score=0.3, findings=[], revision_instructions="Retry.")),
-        SimpleNamespace(output=CriticReport(approved=True, score=0.9, findings=[])),
-    ]
+    critic_two_calls = 0
+
+    def critic_two(prompt):
+        nonlocal critic_two_calls
+        critic_two_calls += 1
+        ev = evidence_check_responses_for(json.loads(prompt))
+        if critic_two_calls == 1:
+            return SimpleNamespace(output=CriticReport(approved=False, score=0.3, findings=[], revision_instructions="Retry.", evidence_check_responses=ev))
+        return SimpleNamespace(output=CriticReport(approved=True, score=0.9, findings=[], evidence_check_responses=ev))
+
+    runtime.critic.side_effect = critic_two
 
     result = await run_route("csv", sources)
     assert result["presentation_status"] == "generated", result["reason"]

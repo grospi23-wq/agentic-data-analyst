@@ -52,8 +52,10 @@ import prompt_builders as pb
 from lib.path_utils import SourcePathError, resolve_file_path, resolve_sql_connection, sqlite_source_path
 from lib.data_discovery_lib import load_file_discovery, load_sql_discovery, GlobalDiscoveryMap
 from lib.csv_ingestion import CsvMissingValues, CsvSchema
+from lib.evidence_checks import evidence_check_requires_analytical_recovery
 from lib.joins import JoinAudit, JoinBatch, JoinError, run_join_plan
 from lib.measurements import column_operand_kind
+from lib.planning_profile import build_planning_summary
 from lib.population import PopulationError, PopulationOverrides
 from lib.profile_payload import model_profile
 from lib.presentation import default_layout, resolve_layout, reviewed_sections
@@ -150,6 +152,11 @@ def _validate_candidate(attempt: Attempt, draft: AnalystDraft, frames: dict[str,
                 })
             attempt.report = revised
             attempt.issues = ()
+    if compiled and attempt.report is not None:
+        attempt.bind_evidence_checks(frames)
+    else:
+        attempt.evidence_checks = []
+        attempt._evidence_checks_report_digest = None
 
 
 def _repeated_columns(audit: JoinAudit | None) -> set[str]:
@@ -196,7 +203,8 @@ async def _shared_phase2_strategy(
     memory_store: AnalystMemoryStore, 
     agent_deps: AgentDeps, 
     mission_label: str = "Mission",
-    bridge: UIBridge | None = None
+    bridge: UIBridge | None = None,
+    planning_summary: dict | None = None,
 ) -> MultiSheetStrategy | None:
     """Shared Phase 2: High-level orchestration and adaptive pruning."""
     if bridge:
@@ -211,7 +219,8 @@ async def _shared_phase2_strategy(
         input_text = pb.build_cdo_multisheet_prompt(
             pruned_map=pruned_map, 
             memory_context=memory_store.to_cdo_context_block(), 
-            lean_mode=lean_mode
+            lean_mode=lean_mode,
+            planning_summary=planning_summary,
         )
         
         try:
@@ -475,13 +484,15 @@ def _reconcile_outstanding_blockers(
     if decision is None:
         return outstanding_blockers, active_shared, next_blocker_seq
 
-    # 1. Authority to CLEAR existing blockers: ONLY when resolution set is complete and well-formed.
+    # 1. Authority to CLEAR existing blockers: ONLY when resolution set is complete and well-formed
+    # AND all application-owned evidence checks passed.
     expected_ids = [entry["finding_id"] for entry in outstanding_blockers]
     returned_ids = [res.finding_id for res in decision.blocking_resolutions]
     can_clear = (
         attempt.revision_resolution_request is not None
         and len(returned_ids) == len(set(returned_ids))
         and set(returned_ids) == set(expected_ids)
+        and attempt.evidence_check_blocker(decision) is None
     )
     if can_clear:
         by_id = {res.finding_id: res for res in decision.blocking_resolutions}
@@ -577,6 +588,7 @@ async def _shared_phase5_synthesis(
     initial = pb.build_analyst_mission_prompt(
         template, strategy.business_hypothesis, strategy.primary_questions,
         json.dumps(profiles), schema_context, strategy.analysis_mode, strategy.cross_sheet_hypothesis,
+        exploration=strategy.exploration,
     )
     # Only round-trip process-owned, freshly loaded frames. Pandas deep copies share object cells.
     snapshot = pickle.dumps(deps.dfs, protocol=pickle.HIGHEST_PROTOCOL)
@@ -588,7 +600,8 @@ async def _shared_phase5_synthesis(
     pre_attempt = Attempt(primary_questions=tuple(strategy.primary_questions),
                           business_hypothesis=strategy.business_hypothesis,
                           cross_sheet_hypothesis=strategy.cross_sheet_hypothesis,
-                          analysis_mode=strategy.analysis_mode)
+                          analysis_mode=strategy.analysis_mode,
+                          exploration=strategy.exploration)
     pre_attempt.evidence.join_audits = deps.evidence.join_audits.copy()
     pre_attempt.evidence.populations = deps.evidence.populations.copy()
     pre_attempt.evidence.source_fingerprints = deps.evidence.source_fingerprints.copy()
@@ -611,7 +624,8 @@ async def _shared_phase5_synthesis(
         attempt = Attempt(primary_questions=tuple(strategy.primary_questions),
                           business_hypothesis=strategy.business_hypothesis,
                           cross_sheet_hypothesis=strategy.cross_sheet_hypothesis,
-                          analysis_mode=strategy.analysis_mode)
+                          analysis_mode=strategy.analysis_mode,
+                          exploration=strategy.exploration)
         if pending_targeted_revision is not None:
             source_num, source_attempt, base_draft, request, meta = pending_targeted_revision
             pending_targeted_revision = None
@@ -696,6 +710,7 @@ async def _shared_phase5_synthesis(
                 prev_decision = previous.paired_decision()
                 if previous.revision_resolution_request is not None and prev_decision is not None:
                     res_blocker = previous.resolution_blocker(prev_decision)
+                    ev_blocker = previous.evidence_check_blocker(prev_decision)
                     attempt.revisions.append({
                         "stage": "post_critic_review",
                         "attempt": number - 1,
@@ -703,6 +718,7 @@ async def _shared_phase5_synthesis(
                         "approved": prev_decision.approved,
                         "score": prev_decision.score,
                         "resolution_blocker": res_blocker,
+                        "evidence_check_blocker": ev_blocker,
                         "blocking_resolutions": [item.model_dump() for item in prev_decision.blocking_resolutions],
                         "unresolved_finding_ids": [
                             item.finding_id for item in prev_decision.blocking_resolutions if not item.resolved
@@ -764,6 +780,9 @@ async def _shared_phase5_synthesis(
                     res_issue = previous.resolution_blocker(decision)
                     if res_issue is not None:
                         diagnostics["resolution_failure"] = res_issue
+                    ev_issue = previous.evidence_check_blocker(decision)
+                    if ev_issue is not None:
+                        diagnostics["evidence_check_failure"] = ev_issue
                 if unresolved_decision is not None and last_critic_attempt is not None:
                     diagnostics["unresolved_critic_feedback"] = {
                         "attempt": last_critic_attempt[0],
@@ -917,6 +936,18 @@ async def _shared_phase5_synthesis(
         attempt_decision = attempt.paired_decision()
         if attempt_decision is not None:
             last_critic_attempt = (number, attempt)
+            active_checks = attempt.active_evidence_checks()
+            checks_allow_targeted = (
+                not active_checks
+                or (
+                    {r.check_id for r in attempt_decision.evidence_check_responses}
+                    == {c["check_id"] for c in active_checks}
+                    and len(attempt_decision.evidence_check_responses) == len(active_checks)
+                    and not evidence_check_requires_analytical_recovery(
+                        active_checks, attempt_decision.evidence_check_responses
+                    )
+                )
+            )
             if (
                 number < 4
                 and not post_critic_revision_used
@@ -925,6 +956,7 @@ async def _shared_phase5_synthesis(
                 and draft is not None
                 and attempt.coverage_source_json is None
                 and not attempt_decision.approved
+                and checks_allow_targeted
             ):
                 plan = plan_post_critic_revision(
                     draft, attempt.report, attempt_decision,
@@ -1079,7 +1111,16 @@ def _single_strategy(sheet: str, strategy: AnalysisStrategy) -> MultiSheetStrate
         primary_questions=strategy.primary_questions, reasoning=strategy.reasoning,
         specialist_type=strategy.specialist_type, per_sheet_plans=[plan],
         joins_to_execute=[], cross_sheet_hypothesis="",
+        exploration=strategy.exploration,
     )
+
+
+async def _build_planning_context(
+    discovery: GlobalDiscoveryMap,
+    dfs: Dict[str, pd.DataFrame],
+) -> dict:
+    """Shared read-only preliminary planning summary built before single or relational CDO calls."""
+    return await asyncio.to_thread(build_planning_summary, discovery, dfs)
 
 
 async def _single_analysis(
@@ -1087,7 +1128,9 @@ async def _single_analysis(
 ) -> Attempt:
     meta = next(iter(discovery.sheets.values()))
     metadata = meta.model_dump_json(exclude=_PRIVATE_SHEET_FIELDS)
-    response = await orchestrator_agent.run(f"Define strategy for {meta.name}: {metadata}")
+    planning_summary = await _build_planning_context(discovery, deps.dfs)
+    strategy_prompt = pb.build_cdo_single_prompt(meta.name, metadata, planning_summary)
+    response = await orchestrator_agent.run(strategy_prompt)
     original = response.output
     strategy = _single_strategy(meta.name, original)
     result["strategy"] = strategy
@@ -1147,8 +1190,10 @@ async def _relational_analysis(
     key = mission_memory_key(discovery.model_dump(), manager.source_path,
                              deps.evidence.source_fingerprints, refresh_family)
     async with _optional_history(manager, key, result) as store:
+        planning_summary = await _build_planning_context(discovery, deps.dfs)
         strategy = await _shared_phase2_strategy(
-            discovery, store, AgentDeps(memory_store=store, schema_hash=store.schema_hash), label, bridge
+            discovery, store, AgentDeps(memory_store=store, schema_hash=store.schema_hash), label, bridge,
+            planning_summary=planning_summary,
         )
         result["strategy"] = strategy
         if strategy is None:
@@ -1255,14 +1300,23 @@ async def _mission(route: MissionRoute, source: str | Path, target_sheet: str | 
         if critic is not None:
             result["critic_score"] = critic.score
             resolution_issue = attempt.resolution_blocker(critic)
-            result["critic_decision"] = "approved" if (critic.approved and resolution_issue is None) else "rejected"
+            evidence_issue = attempt.evidence_check_blocker(critic)
+            result["critic_decision"] = (
+                "approved"
+                if (critic.approved and resolution_issue is None and evidence_issue is None)
+                else "rejected"
+            )
         if report is not None:
             result["narrative"] = render_claims(report.final_report_markdown, report)
         if blocker:
             if report is not None:
                 result["narrative"] = "Unpublished draft\n\n" + result["narrative"]
             result["reason"] = blocker
-            if critic is not None and (not critic.approved or attempt.resolution_blocker(critic) is not None):
+            if critic is not None and (
+                not critic.approved
+                or attempt.resolution_blocker(critic) is not None
+                or attempt.evidence_check_blocker(critic) is not None
+            ):
                 result["analysis_status"] = "rejected"
         else:
             result["narrative"] = "Critic-reviewed interpretation\n\n" + result["narrative"]

@@ -136,17 +136,26 @@ OPENROUTER_API_KEY=your_key_here
 EXECUTION_BACKEND=local
 ```
 
-To opt in to high reasoning effort for the Critic, set both of these variables.
+To opt in to role-level reasoning effort on `openai/gpt-5.4-mini`, set the corresponding
+role model and effort variables independently. Both CDO planner routes share CDO settings,
+and Correction uses `OPENROUTER_ANALYST_MODEL` while keeping its own effort setting and
+2,000-token single-request cap.
 
 ```env
+OPENROUTER_CDO_MODEL=openai/gpt-5.4-mini
+OPENROUTER_CDO_REASONING_EFFORT=medium
+OPENROUTER_ANALYST_MODEL=openai/gpt-5.4-mini
+OPENROUTER_ANALYST_REASONING_EFFORT=medium
 OPENROUTER_CRITIC_MODEL=openai/gpt-5.4-mini
 OPENROUTER_CRITIC_REASONING_EFFORT=high
+# Leave OPENROUTER_CORRECTION_REASONING_EFFORT unset for provider default, or set none/low.
 ```
 
-Leave the effort variable unset to keep the provider default. An empty value or
-any value other than `high` raises a configuration error, as does enabling it
-with any other model, including `openrouter/auto`. The Critic keeps its
-5,000-token default completion cap, and other agents keep their existing settings.
+Leave any effort variable unset to keep the provider default (distinct from explicit `none`,
+which sends `{"reasoning": {"effort": "none"}}`). Supported explicit values are `none`, `low`,
+`medium`, and `high` for CDO and Analyst, `high` only for Critic, and `none` or `low` for
+Correction. Empty, malformed, or unsupported values—or enabling reasoning effort with any
+other model, including `openrouter/auto`—raise a configuration error.
 
 To opt in to custom per-request maximum output tokens for the Analyst or Critic,
 set either or both of these variables to an integer between `1000` and `16000`

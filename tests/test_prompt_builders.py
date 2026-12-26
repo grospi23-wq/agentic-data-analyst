@@ -11,8 +11,10 @@ from prompt_builders import (
     build_analyst_mission_prompt,
     build_retry_prompt,
     build_self_validation_prompt,
+    build_cdo_single_prompt,
     build_cdo_multisheet_prompt,
 )
+from schema import StrategyExploration
 
 
 # ---------------------------------------------------------------------------
@@ -329,3 +331,31 @@ async def test_cdo_memory_context_sent_exactly_once(populated):
     assert request_text.count(block) == 1
     if populated:
         assert request_text.count("UNIQUE_MARK_COL") == 1
+
+
+def test_build_cdo_single_and_multisheet_planning_summary_preserve_first_json_object():
+    summary = {"citable": False, "tables": [{"table": "Sales", "row_count": 10}]}
+    single = build_cdo_single_prompt("Sales", '{"name":"Sales","row_count":10}', summary)
+    first_single, _ = json.JSONDecoder().raw_decode(single[single.index("{"):])
+    assert first_single == {"name": "Sales", "row_count": 10}
+    assert "PRELIMINARY PLANNING SUMMARY (read-only, non-citable hints):" in single
+
+    multi = build_cdo_multisheet_prompt({"sheets": {"Sales": {}}}, "MEMORY", lean_mode=True, planning_summary=summary)
+    first_multi, _ = json.JSONDecoder().raw_decode(multi[multi.index("{"):])
+    assert first_multi == {"sheets": {"Sales": {}}}
+    assert "PRELIMINARY PLANNING SUMMARY (read-only, non-citable hints):" in multi
+    assert multi.endswith("MEMORY")
+
+
+def test_build_analyst_mission_prompt_includes_optional_exploration_only_when_supplied():
+    template = "H: {hypothesis}\nQ:\n{questions}\nD: {data}\nM: {analysis_mode}\nX: {cross_sheet_hypothesis}"
+    without = build_analyst_mission_prompt(template, "H", ["Q1"], "{}", "ctx")
+    assert "OPTIONAL EXPLORATORY CHECK" not in without
+    exp = StrategyExploration(
+        competing_explanation="Mix differences could shift the pooled rate.",
+        discriminating_check="Compare grouped rates across strata.",
+    )
+    with_exp = build_analyst_mission_prompt(template, "H", ["Q1"], "{}", "ctx", exploration=exp)
+    assert "OPTIONAL EXPLORATORY CHECK" in with_exp
+    assert exp.competing_explanation in with_exp
+    assert exp.discriminating_check in with_exp

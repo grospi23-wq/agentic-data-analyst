@@ -18,8 +18,10 @@ from execution_backend import AsyncSandbox, LocalExecBackend
 from memory_manager import MemoryManager
 from lib.report_compiler import evidence_ref
 from schema import (
-    AnalysisStrategy, AnalystDraft, DraftChart, DraftObligation, CriticReport, JoinInstruction, MultiSheetStrategy,
-    SheetAnalysisPlan, SpecialistType, mission_result,
+    AnalysisStrategy, AnalystDraft, AssertedAssociation, AssociationCheckResponse,
+    ComparableSumsCheckResponse, CriticReport, DraftChart, DraftObligation,
+    EvidenceCheckResponse, JoinInstruction, MultiSheetStrategy, SheetAnalysisPlan,
+    SpecialistType, mission_result,
 )
 from service_layer import run_analysis_pipeline
 
@@ -92,6 +94,47 @@ def obligations_for_prompt(prompt: str, refs: list[str] | tuple[str, ...] = ()) 
         )
         for ob in json.loads(line)
     ]
+
+
+def evidence_check_responses_for(payload: dict) -> list[EvidenceCheckResponse]:
+    """Build truthful Critic check attestations matching the application's evidence_checks payload."""
+    responses: list[EvidenceCheckResponse] = []
+    for check in payload.get("evidence_checks") or ():
+        kind = check["kind"]
+        if kind == "comparable_sums":
+            responses.append(ComparableSumsCheckResponse(
+                check_id=check["check_id"],
+                separate_claim_refs=list(check["claim_refs"]),
+                recommendation_respects_scope=True,
+                rationale="Comparable sums are reported over their stated row coverage.",
+            ))
+        elif kind == "association":
+            asserted = []
+            is_grouped = check.get("grouping") is not None
+            for item in check["measured_pairs"]:
+                if not is_grouped:
+                    asserted.append(AssertedAssociation(
+                        columns=[item["columns"][0], item["columns"][1]],
+                        direction=item["sign"],
+                        claim_refs=[item["claim_ref"]],
+                        group_scope="ungrouped",
+                    ))
+                else:
+                    for g in item.get("group_signs", ()):
+                        asserted.append(AssertedAssociation(
+                            columns=[item["columns"][0], item["columns"][1]],
+                            direction=g["sign"],
+                            claim_refs=[item["claim_ref"]],
+                            group_scope="specific_groups",
+                            group_keys=[g["group_key"]],
+                        ))
+            responses.append(AssociationCheckResponse(
+                check_id=check["check_id"],
+                asserted_associations=asserted,
+                missing_pairs=[],
+                rationale="Asserted associations match measured Pearson pairs and directions.",
+            ))
+    return responses
 
 
 def draft_for(ref, text="Measurement", *, chart=None, series="measure", obligations=None):

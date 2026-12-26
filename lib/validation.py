@@ -25,7 +25,8 @@ from lib.measurements import (
 from lib.population import Population, ROW_SCOPE, frame_digest
 from generated_modules.data_profiler import ProfilerReport
 from schema import (
-    AggregateClaim, AnalyticalObligation, AnalystDraft, AnalystOutput, ChartSpec, CriticReport, DraftChart, DraftObligation,
+    AggregateClaim, AnalyticalObligation, AnalystDraft, AnalystOutput, ChartSpec, CriticReport, DraftChart,
+    DraftObligation, StrategyExploration,
 )
 
 Metric = str
@@ -280,6 +281,7 @@ class HistoricalAttemptEvidence:
     review_digest: str | None = None
     review_decision_json: str | None = None
     revision_resolution_request: Mapping[str, Any] | None = None
+    evidence_checks: tuple[Mapping[str, Any], ...] = ()
 
     def digest_payload(self) -> dict:
         """Complete deterministic JSON-serializable representation for attempt digest binding."""
@@ -298,6 +300,7 @@ class HistoricalAttemptEvidence:
                 if self.revision_resolution_request is not None
                 else None
             ),
+            "evidence_checks": json.loads(json.dumps(list(self.evidence_checks))),
         }
 
 
@@ -1142,6 +1145,8 @@ def _compact_revision_entry(
             compact["score"] = entry["score"]
         if isinstance(entry.get("resolution_blocker"), str) and entry["resolution_blocker"]:
             compact["resolution_blocker"] = entry["resolution_blocker"]
+        if isinstance(entry.get("evidence_check_blocker"), str) and entry["evidence_check_blocker"]:
+            compact["evidence_check_blocker"] = entry["evidence_check_blocker"]
         if isinstance(entry.get("unresolved_finding_ids"), list) and entry["unresolved_finding_ids"]:
             compact["unresolved_finding_ids"] = list(entry["unresolved_finding_ids"])
         return compact
@@ -1336,8 +1341,9 @@ def analyst_retry_context(
     from lib.report_compiler import report_ref_entries
 
     context = retry_review_context(previous, current)
-    # Strip raw Critic resolution checklists from Analyst retry prompts to avoid duplicating historical text.
+    # Strip raw Critic checklists from Analyst retry prompts to avoid duplicating historical text.
     context.pop("revision_resolution_request", None)
+    context.pop("evidence_checks", None)
     old_ledger = getattr(previous, "evidence", None)
     new_ledger = getattr(current, "evidence", None)
     old_records = getattr(old_ledger, "records", None)
@@ -1897,6 +1903,17 @@ class Review:
     decision_json: str
 
 
+def _report_binding_digest(report: AnalystOutput | None, ledger: EvidenceLedger) -> str | None:
+    if report is None:
+        return None
+    data = json.dumps(
+        [report.model_dump(mode="json"), ledger.attempt_id, ledger.source_fingerprints],
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(data.encode()).hexdigest()
+
+
 @dataclass
 class Attempt:
     evidence: EvidenceLedger = field(default_factory=EvidenceLedger)
@@ -1911,6 +1928,8 @@ class Attempt:
     draft_charts: tuple[DraftChart, ...] = ()
     revisions: list[dict] = field(default_factory=list)
     revision_resolution_request: dict | None = None
+    evidence_checks: list[dict] = field(default_factory=list)
+    _evidence_checks_report_digest: str | None = field(default=None, repr=False, compare=False)
     replay_summary: dict | None = None
     replay_history: list[dict] = field(default_factory=list)
     evidence_history: tuple[HistoricalAttemptEvidence, ...] = ()
@@ -1918,6 +1937,26 @@ class Attempt:
     business_hypothesis: str = ""
     cross_sheet_hypothesis: str = ""
     analysis_mode: str = ""
+    exploration: StrategyExploration | None = None
+
+    def bind_evidence_checks(self, frames: Mapping[str, pd.DataFrame] | None) -> list[dict]:
+        """Compute and bind application-owned evidence checks against trusted frames for the current report."""
+        from lib.evidence_checks import build_evidence_checks
+
+        self.evidence_checks = build_evidence_checks(self.report, self.evidence, frames)
+        self._evidence_checks_report_digest = _report_binding_digest(self.report, self.evidence)
+        return self.evidence_checks
+
+    def active_evidence_checks(self) -> list[dict]:
+        """Return current report-bound evidence checks, recomputing fail-closed if unbound or stale."""
+        from lib.evidence_checks import build_evidence_checks
+
+        if self.report is None:
+            return []
+        current_digest = _report_binding_digest(self.report, self.evidence)
+        if self._evidence_checks_report_digest is not None and self._evidence_checks_report_digest == current_digest:
+            return self.evidence_checks
+        return build_evidence_checks(self.report, self.evidence, None)
 
     def historical_record(self, evidence_id: str) -> Evidence | None:
         """Look up an underlying historical evidence record across all prior attempts."""
@@ -1943,6 +1982,8 @@ class Attempt:
             if self.revision_resolution_request is not None
             else None
         )
+        active_checks = self.active_evidence_checks()
+        saved_checks = tuple(json.loads(json.dumps(active_checks))) if active_checks else ()
         return HistoricalAttemptEvidence(
             attempt_number=attempt_number,
             attempt_id=self.evidence.attempt_id,
@@ -1954,6 +1995,7 @@ class Attempt:
             review_digest=self.review.digest if self.review is not None else None,
             review_decision_json=self.review.decision_json if self.review is not None else None,
             revision_resolution_request=res_req,
+            evidence_checks=saved_checks,
         )
 
     @property
@@ -1991,10 +2033,15 @@ class Attempt:
             "publication_charts": charts,
             "check_failures": self.issues,
         }
+        if self.exploration is not None:
+            payload["exploration"] = self.exploration.model_dump()
         if self.replay_summary is not None:
             payload["measurement_replay"] = self.replay_summary
         if self.revision_resolution_request is not None:
             payload["revision_resolution_request"] = self.revision_resolution_request
+        active_checks = self.active_evidence_checks()
+        if active_checks:
+            payload["evidence_checks"] = active_checks
         return payload
 
     def digest(self) -> str:
@@ -2103,6 +2150,15 @@ class Attempt:
             return f"Original blocking finding(s) remain unresolved: {', '.join(unresolved)}."
         return None
 
+    def evidence_check_blocker(self, critic: CriticReport) -> str | None:
+        """Enforce complete, unique, evidence-consistent Critic attestations for all applicable checks."""
+        from lib.evidence_checks import verify_evidence_check_responses
+
+        return verify_evidence_check_responses(
+            self.active_evidence_checks(),
+            critic.evidence_check_responses,
+        )
+
     def publication_blocker(self) -> str | None:
         blocker = self.structural_blocker()
         if blocker:
@@ -2113,6 +2169,9 @@ class Attempt:
         resolution_issue = self.resolution_blocker(critic)
         if resolution_issue:
             return resolution_issue
+        evidence_issue = self.evidence_check_blocker(critic)
+        if evidence_issue and (critic.approved or critic.evidence_check_responses):
+            return evidence_issue
         if (not critic.approved or critic.structural_failures or any(f.severity == "block" for f in critic.findings)
                 or not 0 <= critic.score <= 1):
             return "The Critic decision does not authorize publication."

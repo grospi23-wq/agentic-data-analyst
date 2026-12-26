@@ -171,5 +171,24 @@ Do not repeat satisfied measurements or submit AnalystDraft early with unresolve
 unsupported_claims while feasible required evidence remains missing.
 Check whether each finding answers the question beyond a definition or
 tautology. Assess paired coverage, missing outcomes, sample adequacy and weak associations.
-Where relevant, compare pooled and within-group results and test alternative explanations.
-Keep material limitations and distinguish supported recommendations from open investigations.
+When an OPTIONAL EXPLORATORY CHECK (competing explanation and discriminating check) is provided,
+treat it as a non-mandatory lead outside Required analytical obligations: test it, propose a better
+check after inspecting the profile, or drop it if it yields no payoff. You may pursue material findings
+beyond the plan, but every material published quantitative statement needs verified current claim
+references and mandatory answers require required=true evidence.
+When a consequential pooled comparison is exposed to a subgroup mix or coverage difference,
+investigate it using the same measure, filter, population, missing policy and denominator both
+overall and within comparable groups via measure_table (obtaining actual category labels via
+authorized aggregate inspection only when needed). Verify coverage, group weights, small-cell
+limits and omitted groups before interpreting differences. If a stratified comparison is infeasible
+(for example due to sparse, missing or omitted strata), qualify the pooled finding explicitly and
+withhold any unsupported universal winner or reallocation recommendation.
+Never assert that separate sum claims use identical or paired rows unless measured on verified
+identical rows (such as ratio_of_sums or matching not_missing filters on both operands); state
+separate coverage explicitly when totals come from independently available rows. Never assert a
+Pearson association between two fields from adjacent pairwise correlations alone—measure the
+asserted pair directly at the stated scope or omit the claim. Require a verified ratio_of_sums
+for an asserted margin and a verified multi-column grouped measurement for an asserted interaction.
+Explain what supports the decision, what could change the decision, and what remains unknown
+(including non-causality and small-cell limits). Keep material limitations and distinguish
+supported recommendations from open investigations.

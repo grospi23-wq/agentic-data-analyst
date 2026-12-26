@@ -173,7 +173,13 @@ MIN_ROLE_MAX_TOKENS = 1000
 MAX_ROLE_MAX_TOKENS = 16000
 _CANONICAL_POSITIVE_INT = re.compile(r"^[1-9][0-9]*$")
 
-HEAVY_MODEL = ModelSettings(max_tokens=DEFAULT_CDO_MAX_TOKENS)
+SUPPORTED_REASONING_MODEL = "openai/gpt-5.4-mini"
+ROLE_REASONING_EFFORTS: Mapping[str, tuple[str, ...]] = MappingProxyType({
+    "CDO": ("none", "low", "medium", "high"),
+    "ANALYST": ("none", "low", "medium", "high"),
+    "CRITIC": ("high",),
+    "CORRECTION": ("none", "low"),
+})
 
 
 def _parse_role_max_tokens(env_var: str, default: int) -> int:
@@ -192,28 +198,64 @@ def _parse_role_max_tokens(env_var: str, default: int) -> int:
     return value
 
 
+def _parse_role_reasoning_effort(role: str, env_var: str, model_env_var: str, model: str) -> str | None:
+    effort = os.getenv(env_var)
+    if effort is None:
+        return None
+    allowed = ROLE_REASONING_EFFORTS[role]
+    if effort not in allowed:
+        if len(allowed) == 1:
+            raise ValueError(f"{env_var} must be unset or set to {allowed[0]}.")
+        raise ValueError(f"{env_var} must be unset or one of: {', '.join(allowed)}.")
+    if model != SUPPORTED_REASONING_MODEL:
+        raise ValueError(f"{env_var} requires {model_env_var}={SUPPORTED_REASONING_MODEL}.")
+    return effort
+
+
+def _apply_reasoning_effort(settings: ModelSettings, effort: str | None) -> ModelSettings:
+    if effort is not None:
+        # OpenAI Chat Completions forwards extra_body as top-level OpenRouter JSON.
+        settings["extra_body"] = {"reasoning": {"effort": effort}}
+    return settings
+
+
+def _cdo_settings() -> ModelSettings:
+    settings = ModelSettings(max_tokens=DEFAULT_CDO_MAX_TOKENS)
+    effort = _parse_role_reasoning_effort(
+        "CDO", "OPENROUTER_CDO_REASONING_EFFORT", "OPENROUTER_CDO_MODEL", CDO_MODEL
+    )
+    return _apply_reasoning_effort(settings, effort)
+
+
 def _analyst_settings() -> ModelSettings:
-    return ModelSettings(
+    settings = ModelSettings(
         max_tokens=_parse_role_max_tokens("OPENROUTER_ANALYST_MAX_TOKENS", DEFAULT_ANALYST_MAX_TOKENS)
     )
+    effort = _parse_role_reasoning_effort(
+        "ANALYST", "OPENROUTER_ANALYST_REASONING_EFFORT", "OPENROUTER_ANALYST_MODEL", ANALYST_MODEL
+    )
+    return _apply_reasoning_effort(settings, effort)
+
+
+def _correction_settings() -> ModelSettings:
+    settings = ModelSettings(max_tokens=DEFAULT_CORRECTION_MAX_TOKENS)
+    effort = _parse_role_reasoning_effort(
+        "CORRECTION", "OPENROUTER_CORRECTION_REASONING_EFFORT", "OPENROUTER_ANALYST_MODEL", ANALYST_MODEL
+    )
+    return _apply_reasoning_effort(settings, effort)
 
 
 def _critic_settings() -> ModelSettings:
     settings = ModelSettings(
         max_tokens=_parse_role_max_tokens("OPENROUTER_CRITIC_MAX_TOKENS", DEFAULT_CRITIC_MAX_TOKENS)
     )
-    effort = os.getenv("OPENROUTER_CRITIC_REASONING_EFFORT")
-    if effort is None:
-        return settings
-    if effort != "high":
-        raise ValueError("OPENROUTER_CRITIC_REASONING_EFFORT must be unset or set to high.")
-    if CRITIC_MODEL != "openai/gpt-5.4-mini":
-        raise ValueError(
-            "OPENROUTER_CRITIC_REASONING_EFFORT requires OPENROUTER_CRITIC_MODEL=openai/gpt-5.4-mini."
-        )
-    # OpenAI Chat Completions forwards extra_body as top-level OpenRouter JSON.
-    settings["extra_body"] = {"reasoning": {"effort": effort}}
-    return settings
+    effort = _parse_role_reasoning_effort(
+        "CRITIC", "OPENROUTER_CRITIC_REASONING_EFFORT", "OPENROUTER_CRITIC_MODEL", CRITIC_MODEL
+    )
+    return _apply_reasoning_effort(settings, effort)
+
+
+HEAVY_MODEL = _cdo_settings()
 
 # ---------------------------------------------------------------------------
 # Agent Definitions
@@ -241,7 +283,7 @@ correction_agent: Agent[None, DraftCorrection] = Agent(
     _configured_model(ANALYST_MODEL, single_request=True),
     output_type=DraftCorrection,
     system_prompt=load_prompt("self_validation"),
-    model_settings=ModelSettings(max_tokens=DEFAULT_CORRECTION_MAX_TOKENS),
+    model_settings=_correction_settings(),
     retries=0,
     output_retries=0,
 )

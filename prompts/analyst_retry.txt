@@ -11,7 +11,12 @@ Focus new tool calls on outstanding_obligations, Critic rewrites, entries in Mea
 (such as failed replays), and unrepaired_invalid_requests. For any unrepaired required invalid_measurement_requests,
 explicitly choose a complete specification from its allowed_corrections; outstanding policies are never auto-resolved.
 Previously validated correction choices are preserved and replayed.
-Optional exploratory findings (required=false) are not replayed and may be re-measured or withdrawn when appropriate.
+Optional exploratory findings (required=false) and any OPTIONAL EXPLORATORY CHECK from the planner are not
+mandatory obligations and may be refined, re-measured, or dropped if they yield no payoff.
+If diagnostics include evidence_check_failure (such as an unmeasured Pearson pair, contradictory association
+direction, unverified margin, unverified interaction, or unsupported paired-row assertion across separate sums),
+resolve it rigorously: measure missing pairs, ratios, or aligned-row totals with measure_table when needed for
+analytical recovery, or correct overstated scope wording explicitly without inventing unsupported claims.
 Resolve every reported check failure while preserving relevant analytical coverage, dimension-level findings, verified
 missingness citations, and useful valid visual comparisons from the prior attempt—do not drop valid findings or charts
 merely to satisfy structural validation. Fix invalid multi-ref grouped charts by splitting each grouped claim into its

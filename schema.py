@@ -9,7 +9,7 @@ from pydantic import (
 )
 
 from lib.joins import JoinAudit, JoinInstruction, JoinRejection
-from lib.measurements import ScalarClaim
+from lib.measurements import Predicate, PredicateOperand, ScalarClaim
 from lib.population import Population
 from generated_modules.data_profiler import ProfilerReport
 
@@ -24,6 +24,17 @@ class SpecialistType(str, Enum):
     GENERAL = "GENERAL"
 
 
+class StrategyExploration(BaseModel):
+    """Optional, compact CDO exploratory check for a competing explanation. Outside mandatory obligations."""
+    model_config = ConfigDict(extra="forbid")
+    competing_explanation: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)] = Field(
+        description="Plausible alternative explanation (such as mix or coverage differences) that could change the decision."
+    )
+    discriminating_check: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)] = Field(
+        description="Feasible check using existing schema columns and supported methods that could distinguish the alternative."
+    )
+
+
 class AnalysisStrategy(BaseModel):
     run_outlier_detection: bool
     target_columns_for_outliers: List[str]
@@ -35,6 +46,7 @@ class AnalysisStrategy(BaseModel):
     excluded_from_profiling: List[str]
     correlation_columns: List[str]
     specialist_type: SpecialistType = SpecialistType.GENERAL
+    exploration: Optional[StrategyExploration] = None
 
 
 UnitScore = Annotated[float, Field(ge=0, le=1, allow_inf_nan=False, strict=True)]
@@ -113,6 +125,281 @@ class BlockingFindingResolution(BaseModel):
     )
 
 
+ColumnPair = Annotated[
+    list[Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]],
+    Field(min_length=2, max_length=2),
+]
+
+GroupKeyList = Annotated[
+    list[Optional[PredicateOperand]],
+    Field(min_length=1, max_length=3),
+]
+
+InteractionMethod = Literal[
+    "pearson",
+    "ratio_of_sums",
+    "event_rate",
+    "mean",
+    "median",
+    "sum",
+    "min",
+    "max",
+    "variance_population",
+    "variance_sample",
+    "std_population",
+    "std_sample",
+    "q1",
+    "q3",
+    "iqr",
+    "outlier_rate",
+]
+
+
+class AssertedRatio(BaseModel):
+    """One ratio or margin asserted in report prose, bound to its full verified ratio_of_sums contract."""
+    model_config = ConfigDict(extra="forbid")
+    numerator_column: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1), Field(strict=True)] = Field(
+        description="Exact numerator column name of the asserted ratio/margin."
+    )
+    denominator_column: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1), Field(strict=True)] = Field(
+        description="Exact denominator column name of the asserted ratio/margin."
+    )
+    ratio_scale: Literal["ratio", "percent"] = Field(
+        description="Asserted scale: 'percent' for percentage/margin or 'ratio' for unscaled ratio.",
+    )
+    population: Literal["analytical_rows", "joined_rows"] = Field(
+        description="Population grain of the asserted ratio.",
+    )
+    filters: list[Predicate] = Field(
+        default_factory=list,
+        description="Exact filter predicates defining the asserted ratio's population (empty if unfiltered).",
+    )
+    grouping_columns: list[Annotated[str, StringConstraints(strip_whitespace=True, min_length=1), Field(strict=True)]] = Field(
+        default_factory=list,
+        description="Exact ordered grouping column names for a grouped ratio (empty if ungrouped).",
+    )
+    grouping_missing: Optional[Literal["include", "exclude"]] = Field(
+        default=None,
+        description="Required ('include' or 'exclude') when grouping_columns is non-empty; None when ungrouped.",
+    )
+    missing_policy: Literal["complete_pairs", "all_eligible"] = Field(
+        description="Missingness policy for the asserted ratio ('complete_pairs' or 'all_eligible').",
+    )
+    claim_ref: Optional[Annotated[int, Field(strict=True, ge=1)]] = Field(
+        default=None,
+        description="One-based claim number of the verified ratio_of_sums claim matching all fields above (None if unmeasured).",
+    )
+
+    @model_validator(mode="after")
+    def validate_ratio_fields(self) -> "AssertedRatio":
+        if self.numerator_column == self.denominator_column:
+            raise ValueError("Asserted ratio numerator and denominator columns must be distinct.")
+        if bool(self.grouping_columns) != (self.grouping_missing is not None):
+            raise ValueError("grouping_missing must be set if and only if grouping_columns is non-empty.")
+        if len(set(self.grouping_columns)) != len(self.grouping_columns):
+            raise ValueError("Asserted ratio grouping_columns must be distinct.")
+        return self
+
+
+class AssertedInteraction(BaseModel):
+    """One subgroup interaction asserted in report prose, bound to the actual measured relationship and dimensions."""
+    model_config = ConfigDict(extra="forbid", strict=True)
+    method: InteractionMethod = Field(
+        description="Measurement method of the relationship/outcome asserted to interact (never row_count or missingness)."
+    )
+    outcome_columns: list[Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]] = Field(
+        min_length=1,
+        max_length=2,
+        description=(
+            "Exact measured outcome/relationship column(s): [col_a, col_b] for pearson, "
+            "[numerator, denominator] for ratio_of_sums, or [column] for single-column outcomes/event_rate."
+        ),
+    )
+    dimensions: list[Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]] = Field(
+        min_length=1,
+        max_length=3,
+        description=(
+            "Exact interacting/moderating dimension column(s) across which the relationship is asserted to vary "
+            "(>=1 moderating dimension for pearson; >=2 interacting dimensions for non-pearson outcomes)."
+        ),
+    )
+    population: Literal["analytical_rows", "joined_rows"] = Field(
+        description="Population grain across which the interaction is asserted."
+    )
+    claim_refs: list[Annotated[int, Field(strict=True, ge=1)]] = Field(
+        default_factory=list,
+        description="One-based claim numbers measuring this exact relationship across the asserted dimensions (empty if unsupported).",
+    )
+
+    @model_validator(mode="after")
+    def validate_interaction_fields(self) -> "AssertedInteraction":
+        if len(set(self.outcome_columns)) != len(self.outcome_columns):
+            raise ValueError("Asserted interaction outcome_columns must be distinct.")
+        if len(set(self.dimensions)) != len(self.dimensions):
+            raise ValueError("Asserted interaction dimensions must be distinct.")
+        if set(self.outcome_columns) & set(self.dimensions):
+            raise ValueError("Asserted interaction outcome_columns and dimensions must be disjoint.")
+        if self.method in {"pearson", "ratio_of_sums"}:
+            if len(self.outcome_columns) != 2:
+                raise ValueError(f"Asserted interaction for {self.method} requires exactly two outcome_columns.")
+        elif len(self.outcome_columns) != 1:
+            raise ValueError(f"Asserted interaction for {self.method} requires exactly one outcome column.")
+        if self.method != "pearson" and len(self.dimensions) < 2:
+            raise ValueError("Non-pearson interaction requires at least two interacting dimensions.")
+        if len(set(self.claim_refs)) != len(self.claim_refs):
+            raise ValueError("Asserted interaction claim_refs must be unique.")
+        return self
+
+
+class AssertedAssociation(BaseModel):
+    """One field-to-field association asserted in report text at a checked scope."""
+    model_config = ConfigDict(extra="forbid")
+    columns: Annotated[
+        list[Annotated[str, StringConstraints(strip_whitespace=True, min_length=1), Field(strict=True)]],
+        Field(min_length=2, max_length=2),
+    ] = Field(
+        description="The two distinct column names whose association is asserted in report prose."
+    )
+    direction: Literal["positive", "negative", "zero", "unspecified"] = Field(
+        description="Direction asserted in prose ('positive', 'negative', 'zero'), or 'unspecified' if unstated.",
+    )
+    claim_refs: list[Annotated[int, Field(strict=True, ge=1)]] = Field(
+        default_factory=list,
+        description="One-based claim numbers cited in the report supporting this pair (empty if unsupported).",
+    )
+    group_scope: Literal["ungrouped", "specific_groups", "all_groups"] = Field(
+        default="ungrouped",
+        description=(
+            "Use 'ungrouped' for ungrouped Pearson checks. For grouped Pearson checks, MUST be "
+            "'specific_groups' (with exact typed group_keys) or 'all_groups' (only when prose asserts the "
+            "direction holds across every group)."
+        ),
+    )
+    group_keys: list[GroupKeyList] = Field(
+        default_factory=list,
+        description=(
+            "Required when group_scope='specific_groups': exact typed group keys matching the grouping columns "
+            "(e.g. [[{'kind': 'text', 'value': 'SegmentA'}]]). Must be empty for 'ungrouped' or 'all_groups'."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def validate_pair(self) -> "AssertedAssociation":
+        if self.columns[0] == self.columns[1]:
+            raise ValueError("An asserted association must name two distinct columns.")
+        if len(set(self.claim_refs)) != len(self.claim_refs):
+            raise ValueError("Asserted association claim_refs must be unique.")
+        if self.group_scope == "specific_groups" and not self.group_keys:
+            raise ValueError("group_scope='specific_groups' requires at least one typed group key in group_keys.")
+        if self.group_scope != "specific_groups" and self.group_keys:
+            raise ValueError("group_keys may only be supplied when group_scope='specific_groups'.")
+        return self
+
+
+class ComparableSumsCheckResponse(BaseModel):
+    """Typed Critic determination for one application-issued comparable_sums evidence check."""
+    model_config = ConfigDict(extra="forbid")
+    check_id: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1), Field(strict=True)] = Field(
+        description="Exact application-owned check_id from evidence_checks (e.g. 'EC1')."
+    )
+    kind: Literal["comparable_sums"] = Field(default="comparable_sums")
+    paired_claim_refs: list[Annotated[int, Field(strict=True, ge=1)]] = Field(
+        default_factory=list,
+        description="Claim numbers described in prose as using identical/paired rows (empty or at least 2).",
+    )
+    separate_claim_refs: list[Annotated[int, Field(strict=True, ge=1)]] = Field(
+        default_factory=list,
+        description="Claim numbers described in prose as separate/independently available totals.",
+    )
+    incomparable_claim_refs: list[Annotated[int, Field(strict=True, ge=1)]] = Field(
+        default_factory=list,
+        description="Claim numbers described in prose as incomparable or qualified as non-comparable.",
+    )
+    recommendation_respects_scope: bool = Field(
+        strict=True,
+        description="True only if the interpretation and recommendation respect actual row-support scope.",
+    )
+    asserts_margin: bool = Field(
+        default=False,
+        strict=True,
+        description="True if prose asserts a ratio or margin derived from these sums (requires exact asserted_ratios entries).",
+    )
+    asserted_ratios: list[AssertedRatio] = Field(
+        default_factory=list,
+        description="Every ratio or margin asserted in prose for these amounts, bound to its exact verified ratio_of_sums contract.",
+    )
+    asserts_interaction: bool = Field(
+        default=False,
+        strict=True,
+        description="True if prose asserts a multi-dimension interaction for these amounts (requires exact asserted_interactions entries).",
+    )
+    asserted_interactions: list[AssertedInteraction] = Field(
+        default_factory=list,
+        description="Every subgroup interaction asserted in prose for these amounts, bound to actual supporting measurements.",
+    )
+    rationale: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1), Field(strict=True)] = Field(
+        description="Concise explanation of how prose characterizes these sums and whether recommendations respect scope."
+    )
+
+    @model_validator(mode="after")
+    def validate_partition(self) -> "ComparableSumsCheckResponse":
+        for refs in (self.paired_claim_refs, self.separate_claim_refs, self.incomparable_claim_refs):
+            if len(set(refs)) != len(refs):
+                raise ValueError("Claim references within each category must be unique.")
+        paired, separate, incomparable = (
+            set(self.paired_claim_refs),
+            set(self.separate_claim_refs),
+            set(self.incomparable_claim_refs),
+        )
+        if (paired & separate) or (paired & incomparable) or (separate & incomparable):
+            raise ValueError("Each claim reference may appear in only one support category.")
+        if len(paired) == 1:
+            raise ValueError("paired_claim_refs must be empty or name at least two claims.")
+        return self
+
+
+class AssociationCheckResponse(BaseModel):
+    """Typed Critic determination for one application-issued association evidence check."""
+    model_config = ConfigDict(extra="forbid")
+    check_id: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1), Field(strict=True)] = Field(
+        description="Exact application-owned check_id from evidence_checks (e.g. 'EC2')."
+    )
+    kind: Literal["association"] = Field(default="association")
+    asserted_associations: list[AssertedAssociation] = Field(
+        default_factory=list,
+        description="Each field-pair association asserted in prose at this scope, bound to direction, group scope/keys, and claim_refs.",
+    )
+    missing_pairs: list[ColumnPair] = Field(
+        default_factory=list,
+        description="Distinct column pairs whose association is asserted in prose without a defined Pearson claim at this scope.",
+    )
+    asserts_interaction: bool = Field(
+        default=False,
+        strict=True,
+        description="True if prose asserts a subgroup interaction beyond pairwise associations (requires exact asserted_interactions entries).",
+    )
+    asserted_interactions: list[AssertedInteraction] = Field(
+        default_factory=list,
+        description="Every subgroup interaction asserted in prose at this scope, bound to actual supporting measurements.",
+    )
+    rationale: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1), Field(strict=True)] = Field(
+        description="Concise explanation of asserted associations, group-bound directions, interactions, and any missing pair."
+    )
+
+    @model_validator(mode="after")
+    def validate_missing_pairs(self) -> "AssociationCheckResponse":
+        for left, right in self.missing_pairs:
+            if left == right:
+                raise ValueError("Each missing pair must name two distinct columns.")
+        return self
+
+
+EvidenceCheckResponse = Annotated[
+    ComparableSumsCheckResponse | AssociationCheckResponse,
+    Field(discriminator="kind"),
+]
+
+
 class CriticalFinding(BaseModel):
     finding_type: Literal[
         "id_column_misuse",
@@ -148,6 +435,13 @@ class CriticReport(BaseModel):
             "exactly one resolution entry per listed blocking finding_id. Leave empty on ordinary reviews."
         ),
     )
+    evidence_check_responses: List[EvidenceCheckResponse] = Field(
+        default_factory=list,
+        description=(
+            "Required when evidence_checks is present in the review payload: "
+            "exactly one typed response per listed check_id. Leave empty when evidence_checks is absent."
+        ),
+    )
 
     @model_validator(mode="before")
     @classmethod
@@ -173,6 +467,13 @@ class CriticReport(BaseModel):
             raise ValueError("Blocking finding resolution IDs must be unique.")
         return items
 
+    @field_validator("evidence_check_responses")
+    @classmethod
+    def distinct_evidence_check_responses(cls, items: List[EvidenceCheckResponse]) -> List[EvidenceCheckResponse]:
+        if len({item.check_id for item in items}) != len(items):
+            raise ValueError("Evidence check response IDs must be unique.")
+        return items
+
     @computed_field
     @property
     def overall_value_score(self) -> Optional[float]:
@@ -189,10 +490,35 @@ class CriticReport(BaseModel):
     def enforce_score_consistency(self) -> "CriticReport":
         has_block = any(f.severity == "block" for f in self.findings)
         has_unresolved = any(not item.resolved for item in self.blocking_resolutions)
-        if has_block or has_unresolved or self.structural_failures:
+        has_evidence_check_fail = any(
+            (
+                isinstance(item, ComparableSumsCheckResponse)
+                and (
+                    not item.recommendation_respects_scope
+                    or (item.asserts_margin and not item.asserted_ratios)
+                    or any(r.claim_ref is None for r in item.asserted_ratios)
+                    or (item.asserts_interaction and not item.asserted_interactions)
+                    or any(not inter.claim_refs for inter in item.asserted_interactions)
+                )
+            )
+            or (
+                isinstance(item, AssociationCheckResponse)
+                and (
+                    bool(item.missing_pairs)
+                    or any(not assoc.claim_refs for assoc in item.asserted_associations)
+                    or (item.asserts_interaction and not item.asserted_interactions)
+                    or any(not inter.claim_refs for inter in item.asserted_interactions)
+                )
+            )
+            for item in self.evidence_check_responses
+        )
+        if has_block or has_unresolved or has_evidence_check_fail or self.structural_failures:
             self.approved = False
         if not self.approved:
-            self.score = min(self.score, 0.30 if (has_block or has_unresolved) else 0.50)
+            self.score = min(
+                self.score,
+                0.30 if (has_block or has_unresolved or has_evidence_check_fail) else 0.50,
+            )
         elif self.findings:
             self.score = min(self.score, 0.85)
         return self
@@ -394,6 +720,7 @@ class MultiSheetStrategy(BaseModel):
     cross_sheet_hypothesis: str
     reasoning: str
     specialist_type: SpecialistType = SpecialistType.GENERAL
+    exploration: Optional[StrategyExploration] = None
 
 
 class SlideContent(BaseModel):

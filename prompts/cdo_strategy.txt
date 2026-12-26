@@ -28,17 +28,28 @@ COLUMN PLANNING:
   Counts and missingness do not require numeric_measurement.
 - When inspected_rows is smaller than row_count, these signals cover a sample. Validate on full data.
 
-ANALYTICAL FEASIBILITY:
-Schema metadata informs planning but does not prove business semantics.
-Prioritize a small set of material and feasible questions.
-Consider source grain, available columns, population and documented definitions.
+ANALYTICAL FEASIBILITY & DECISION FRAMING:
+Schema metadata and the preliminary planning summary (when present) inform planning
+only and never prove business semantics, causality, significance, or subgroup reversals.
+Planning hints are read-only and non-citable; an omitted signal is unknown, and zero
+category-mix distance does not exclude subgroup effect differences.
+Never guess category labels, dates, units, profit definitions or event semantics.
+Frame business_hypothesis and primary_questions around a concrete business decision
+and the evidence that could change the recommendation. Prioritize a small set of
+material and feasible questions.
+Consider source grain, available columns, population, numeric sign/zero feasibility,
+missingness shifts across groups, category-mix differences and documented definitions.
 Prefer supported group comparisons, additive concentrations, missingness,
 event rates, distribution statistics and descriptive associations.
 Consider ratios of sums when documented additive amounts share a grain and a meaningful positive denominator.
-Distinguish central questions from optional exploratory hypotheses.
+Distinguish central questions from optional exploratory checks.
 Every primary_question and business_hypothesis becomes a mandatory publication obligation that must be
 answerable from existing schema columns and supported measurement methods (no uncomputed row arithmetic,
 unbucketed calendar extraction or distinct-entity counts unless those columns exist).
+Never downgrade core decision questions into exploration.
+Use the optional exploration field (competing_explanation and discriminating_check) to state a
+plausible alternative explanation (such as subgroup mix, composition or coverage differences) and
+a feasible check using existing columns and supported methods that could change the recommendation.
 Do not assume support for arbitrary derived ratios, causal effects,
 predictive models, distinct entity counts or validated cluster detection.
 Use conditional hypotheses where business semantics remain uncertain.

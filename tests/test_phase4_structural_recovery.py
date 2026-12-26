@@ -31,7 +31,9 @@ from schema import (
     AnalystDraft, CriticalFinding, CriticReport, DraftObligation,
     MultiSheetStrategy, SheetAnalysisPlan, SpecialistType,
 )
-from test_mission_reliability import draft_for, obligations_for_prompt, run_route, runtime, sources  # noqa: F401
+from test_mission_reliability import (  # noqa: F401
+    draft_for, evidence_check_responses_for, obligations_for_prompt, run_route, runtime, sources,
+)
 from test_scalar_measurements import context, measure, pred, report_for
 from test_validation_integrity import row_key
 
@@ -1191,9 +1193,11 @@ async def test_measured_retry_context_size_before_and_after_phase4(tmp_path, run
     async def critic(prompt):
         nonlocal critic_calls
         critic_calls += 1
+        payload = json.loads(prompt)
         return SimpleNamespace(output=CriticReport(
             approved=critic_calls > 1, score=0.88 if critic_calls > 1 else 0.35,
             findings=[], revision_instructions=None if critic_calls > 1 else "Sharpen business implications.",
+            evidence_check_responses=evidence_check_responses_for(payload),
         ))
 
     runtime.auto_obligations = False
@@ -1398,6 +1402,10 @@ async def test_multi_table_function_model_recovers_after_compilation_error_and_c
         return res
 
     monkeypatch.setattr(missions.analyst_agent, "run", spying_run)
+    runtime.critic.side_effect = lambda prompt: SimpleNamespace(output=CriticReport(
+        approved=True, score=0.82, findings=[],
+        evidence_check_responses=evidence_check_responses_for(json.loads(prompt)),
+    ))
 
     with agents.analyst_agent.override(model=FunctionModel(respond)):
         result = await missions.execute_multi_sheet_mission(str(wb))

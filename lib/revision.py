@@ -9,14 +9,15 @@ import re
 
 import pandas as pd
 
+from lib.evidence_checks import evidence_check_requires_analytical_recovery
 from lib.report_compiler import DRAFT_MARKER, report_ref_entries
 from lib.validation import (
     EvidenceLedger, RAW_EVIDENCE_TOKEN, REFERENCE, describe_claim,
     disallowed_literal_digit_lines, grounded_digit_identifiers,
 )
 from schema import (
-    AnalyticalObligation, AnalystDraft, AnalystOutput, CriticalFinding, CriticReport,
-    DraftCorrection, InsightScore, RevisionRewrite,
+    AnalyticalObligation, AnalystDraft, AnalystOutput, AssociationCheckResponse, CriticalFinding,
+    CriticReport, DraftCorrection, InsightScore, RevisionRewrite,
 )
 
 _LOCALIZED_TEXT_FINDING_TYPES = frozenset({
@@ -377,6 +378,7 @@ def plan_post_critic_revision(
     *,
     frames: Mapping[str, pd.DataFrame] | None = None,
     obligations: tuple[AnalyticalObligation, ...] = (),
+    evidence_checks: Sequence[Mapping[str, object]] = (),
     max_targets: int = 5,
     start_finding_seq: int = 1,
 ) -> PostCriticRevisionPlan:
@@ -389,6 +391,18 @@ def plan_post_critic_revision(
     """
     if decision.approved:
         return PostCriticRevisionPlan(False, "decision_already_approved")
+    if evidence_checks:
+        expected_ids = {str(c.get("check_id")) for c in evidence_checks if isinstance(c.get("check_id"), str)}
+        returned_ids = {r.check_id for r in decision.evidence_check_responses}
+        if returned_ids != expected_ids or len(returned_ids) != len(decision.evidence_check_responses):
+            return PostCriticRevisionPlan(False, "incomplete_or_invalid_evidence_check_responses")
+        if evidence_check_requires_analytical_recovery(evidence_checks, decision.evidence_check_responses):
+            return PostCriticRevisionPlan(False, "missing_measurement_requires_analytical_recovery")
+    elif any(
+        isinstance(resp, AssociationCheckResponse) and bool(resp.missing_pairs)
+        for resp in decision.evidence_check_responses
+    ):
+        return PostCriticRevisionPlan(False, "missing_measurement_requires_analytical_recovery")
     if not decision.findings:
         return PostCriticRevisionPlan(False, "no_structured_findings")
 

@@ -20,7 +20,9 @@ from schema import (
     AnalystDraft, BlockingFindingResolution, CriticalFinding, CriticReport, DraftChart,
     DraftCorrection, DraftObligation, InsightScore, RevisionRewrite,
 )
-from test_mission_reliability import draft_for, run_route, runtime, sources  # noqa: F401
+from test_mission_reliability import (  # noqa: F401
+    draft_for, evidence_check_responses_for, run_route, runtime, sources,
+)
 from test_scalar_measurements import context, measure
 from test_validation_integrity import row_key
 
@@ -105,7 +107,7 @@ async def _build_run17_shaped_draft(deps, strategy):
     )
 
 
-def _run17_shaped_critic_rejection() -> CriticReport:
+def _run17_shaped_critic_rejection(payload: dict | None = None) -> CriticReport:
     """Sanitized Critic rejection matching Run 17 Attempt 1's structure, including mismatched insight_id."""
     return CriticReport(
         approved=False,
@@ -166,6 +168,7 @@ def _run17_shaped_critic_rejection() -> CriticReport:
             "Revise the voided-order sentence to state only what the table records, and keep correlation "
             "framing explicitly associative."
         ),
+        evidence_check_responses=evidence_check_responses_for(payload) if payload is not None else [],
     )
 
 
@@ -227,7 +230,7 @@ async def test_localized_post_critic_revision_succeeds_without_full_regeneration
         critic_payloads.append(payload)
         if len(critic_payloads) == 1:
             assert "revision_resolution_request" not in payload
-            return SimpleNamespace(output=_run17_shaped_critic_rejection())
+            return SimpleNamespace(output=_run17_shaped_critic_rejection(payload))
         res_req = payload["revision_resolution_request"]
         return SimpleNamespace(output=CriticReport(
             approved=True,
@@ -241,6 +244,7 @@ async def test_localized_post_critic_revision_succeeds_without_full_regeneration
                 )
                 for item in res_req["blocking_findings"]
             ],
+            evidence_check_responses=evidence_check_responses_for(payload),
         ))
 
     runtime.analyst.side_effect = analyst
@@ -616,6 +620,8 @@ async def test_analytical_critic_rejection_retains_full_analyst_recovery(runtime
     def critic(prompt):
         nonlocal critic_calls
         critic_calls += 1
+        payload = json.loads(prompt)
+        ev = evidence_check_responses_for(payload)
         if critic_calls == 1:
             return SimpleNamespace(output=CriticReport(
                 approved=False, score=0.3,
@@ -626,8 +632,9 @@ async def test_analytical_critic_rejection_retains_full_analyst_recovery(runtime
                     severity="block",
                 )],
                 revision_instructions="Compute a stratified breakdown by group_name and status.",
+                evidence_check_responses=ev,
             ))
-        return SimpleNamespace(output=CriticReport(approved=True, score=0.86, findings=[]))
+        return SimpleNamespace(output=CriticReport(approved=True, score=0.86, findings=[], evidence_check_responses=ev))
 
     runtime.analyst.side_effect = analyst
     runtime.critic.side_effect = critic
@@ -670,13 +677,14 @@ async def test_failed_or_rejected_post_critic_revision_never_publishes_and_falls
         nonlocal critic_calls
         critic_calls += 1
         payload = json.loads(prompt)
+        ev = evidence_check_responses_for(payload)
         if failure_mode == "critic_rejects_again":
             # Reject Attempt 1 AND reject Attempt 2 (post-Critic revision) with eligible findings ->
             # Attempt 3 MUST use full Analyst recovery (at most ONE targeted post-Critic revision per mission!).
             if critic_calls == 1:
-                return SimpleNamespace(output=_run17_shaped_critic_rejection())
+                return SimpleNamespace(output=_run17_shaped_critic_rejection(payload))
             if critic_calls == 2:
-                return SimpleNamespace(output=_run17_shaped_critic_rejection().model_copy(update={
+                return SimpleNamespace(output=_run17_shaped_critic_rejection(payload).model_copy(update={
                     "blocking_resolutions": [
                         BlockingFindingResolution(finding_id="BF1", resolved=False, rationale="Still overstates scope.")
                     ],
@@ -689,11 +697,12 @@ async def test_failed_or_rejected_post_critic_revision_never_publishes_and_falls
                     BlockingFindingResolution(finding_id=item["finding_id"], resolved=True, rationale="Resolved on full recovery.")
                     for item in res_req["blocking_findings"]
                 ],
+                evidence_check_responses=ev,
             ))
         # For rejected_edit and literal_digit_revalidation, Attempt 2 must NOT reach Critic;
         # Attempt 3 (full Analyst recovery) reaches Critic 2 with BF1 still active and explicitly resolves it.
         if critic_calls == 1:
-            return SimpleNamespace(output=_run17_shaped_critic_rejection())
+            return SimpleNamespace(output=_run17_shaped_critic_rejection(payload))
         res_req = payload["revision_resolution_request"]
         assert res_req["mode"] == "full_recovery"
         assert [item["finding_id"] for item in res_req["blocking_findings"]] == ["BF1"]
@@ -702,6 +711,7 @@ async def test_failed_or_rejected_post_critic_revision_never_publishes_and_falls
             blocking_resolutions=[
                 BlockingFindingResolution(finding_id="BF1", resolved=True, rationale="Resolved in full recovery draft.")
             ],
+            evidence_check_responses=ev,
         ))
 
     runtime.analyst.side_effect = analyst
@@ -776,7 +786,9 @@ async def test_source_mutation_during_post_critic_revision_blocks_review_and_pub
 
     runtime.analyst.side_effect = analyst
     runtime.correction.side_effect = correct
-    runtime.critic.return_value.output = _run17_shaped_critic_rejection()
+    runtime.critic.side_effect = lambda prompt: SimpleNamespace(
+        output=_run17_shaped_critic_rejection(json.loads(prompt))
+    )
 
     result = await run_route("csv", synthetic_retail_csv)
     runtime.correction.assert_awaited_once()
@@ -799,7 +811,9 @@ async def test_attempt4_rejection_respects_synthesis_attempt_ceiling(runtime, sy
         return SimpleNamespace(output=draft)
 
     runtime.analyst.side_effect = analyst
-    runtime.critic.return_value.output = _run17_shaped_critic_rejection()
+    runtime.critic.side_effect = lambda prompt: SimpleNamespace(
+        output=_run17_shaped_critic_rejection(json.loads(prompt))
+    )
 
     result = await run_route("csv", synthetic_retail_csv)
     assert runtime.analyst.await_count == 4
@@ -851,9 +865,10 @@ async def test_review_continuity_preserves_critic_feedback_and_validated_context
     def critic(prompt):
         nonlocal critic_calls
         critic_calls += 1
+        ev = evidence_check_responses_for(json.loads(prompt))
         if critic_calls == 1:
-            return SimpleNamespace(output=attempt1_rejection)
-        return SimpleNamespace(output=CriticReport(approved=True, score=0.9, findings=[]))
+            return SimpleNamespace(output=attempt1_rejection.model_copy(update={"evidence_check_responses": ev}))
+        return SimpleNamespace(output=CriticReport(approved=True, score=0.9, findings=[], evidence_check_responses=ev))
 
     runtime.analyst.side_effect = analyst
     runtime.critic.side_effect = critic
@@ -915,6 +930,7 @@ async def test_historical_validated_context_cannot_authorize_citations_after_sta
     def critic(prompt):
         nonlocal critic_calls
         critic_calls += 1
+        ev = evidence_check_responses_for(json.loads(prompt))
         if critic_calls == 1:
             return SimpleNamespace(output=CriticReport(
                 approved=False, score=0.3,
@@ -925,8 +941,9 @@ async def test_historical_validated_context_cannot_authorize_citations_after_sta
                     severity="block",
                 )],
                 revision_instructions="Address Q1 completely.",
+                evidence_check_responses=ev,
             ))
-        return SimpleNamespace(output=CriticReport(approved=True, score=0.88, findings=[]))
+        return SimpleNamespace(output=CriticReport(approved=True, score=0.88, findings=[], evidence_check_responses=ev))
 
     runtime.analyst.side_effect = analyst
     runtime.critic.side_effect = critic
@@ -977,15 +994,19 @@ async def test_real_correction_agent_post_critic_revision_single_http_call(
     def critic(prompt):
         nonlocal critic_calls
         critic_calls += 1
-        if critic_calls == 1:
-            return SimpleNamespace(output=_run17_shaped_critic_rejection())
         payload = json.loads(prompt)
+        ev = evidence_check_responses_for(payload)
+        if critic_calls == 1:
+            return SimpleNamespace(output=_run17_shaped_critic_rejection(payload))
         res_req = payload.get("revision_resolution_request")
         resolutions = [
             BlockingFindingResolution(finding_id=item["finding_id"], resolved=True, rationale="Resolved wording.")
             for item in (res_req["blocking_findings"] if res_req else [])
         ]
-        return SimpleNamespace(output=CriticReport(approved=True, score=0.91, findings=[], blocking_resolutions=resolutions))
+        return SimpleNamespace(output=CriticReport(
+            approved=True, score=0.91, findings=[], blocking_resolutions=resolutions,
+            evidence_check_responses=ev,
+        ))
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as client:
         provider = OpenAIProvider(base_url="https://offline.invalid/v1", api_key="dummy", http_client=client)
@@ -1062,9 +1083,11 @@ async def test_supplemented_coverage_draft_falls_back_to_full_recovery(runtime, 
     def critic(prompt):
         nonlocal critic_calls
         critic_calls += 1
+        payload = json.loads(prompt)
+        ev = evidence_check_responses_for(payload)
         if critic_calls == 1:
-            return SimpleNamespace(output=_run17_shaped_critic_rejection())
-        return SimpleNamespace(output=CriticReport(approved=True, score=0.87, findings=[]))
+            return SimpleNamespace(output=_run17_shaped_critic_rejection(payload))
+        return SimpleNamespace(output=CriticReport(approved=True, score=0.87, findings=[], evidence_check_responses=ev))
 
     runtime.analyst.side_effect = analyst
     runtime.critic.side_effect = critic
@@ -1545,8 +1568,9 @@ async def test_v2_meaningless_rewrite_or_missing_resolution_blocks_and_preserves
         nonlocal critic_calls
         critic_calls += 1
         payload = json.loads(prompt)
+        ev = evidence_check_responses_for(payload)
         if critic_calls == 1:
-            return SimpleNamespace(output=_run17_shaped_critic_rejection())
+            return SimpleNamespace(output=_run17_shaped_critic_rejection(payload))
         if critic_calls == 2:
             assert payload["revision_resolution_request"]["mode"] == "targeted_revision"
             if scenario == "meaningless_append_unresolved":
@@ -1562,9 +1586,13 @@ async def test_v2_meaningless_rewrite_or_missing_resolution_blocks_and_preserves
                         ),
                     ],
                     revision_instructions="Actually remove the unsupported economic-activity wording.",
+                    evidence_check_responses=ev,
                 ))
             # Contradictory/incomplete verdict: approved=True while omitting required BF1 resolution!
-            return SimpleNamespace(output=CriticReport(approved=True, score=0.9, findings=[], blocking_resolutions=[]))
+            return SimpleNamespace(output=CriticReport(
+                approved=True, score=0.9, findings=[], blocking_resolutions=[],
+                evidence_check_responses=ev,
+            ))
 
         # Subsequent full recovery attempts MUST still carry BF1 in revision_resolution_request (mode="full_recovery").
         res_req = payload["revision_resolution_request"]
@@ -1572,7 +1600,10 @@ async def test_v2_meaningless_rewrite_or_missing_resolution_blocks_and_preserves
         assert [item["finding_id"] for item in res_req["blocking_findings"]] == ["BF1"]
         if attempt3_mode == "unsafe_generic_approval_blocked":
             # Unsafe generic approval without explicit BF1 resolution must NEVER publish!
-            return SimpleNamespace(output=CriticReport(approved=True, score=0.9, findings=[], blocking_resolutions=[]))
+            return SimpleNamespace(output=CriticReport(
+                approved=True, score=0.9, findings=[], blocking_resolutions=[],
+                evidence_check_responses=ev,
+            ))
         # Legitimate recovery: explicit BF1 resolution verified against current report & evidence.
         assert "economic activity" not in payload["report"]["final_report_markdown"]
         return SimpleNamespace(output=CriticReport(
@@ -1586,6 +1617,7 @@ async def test_v2_meaningless_rewrite_or_missing_resolution_blocks_and_preserves
                     rationale="Current full-recovery report scopes status strictly to recorded sales and profit.",
                 ),
             ],
+            evidence_check_responses=ev,
         ))
 
     runtime.analyst.side_effect = analyst
@@ -1663,11 +1695,15 @@ async def test_v3_missing_resolution_followed_by_stage_error_retains_blockers_in
     def critic(prompt):
         payload = json.loads(prompt)
         critic_payloads.append(payload)
+        ev = evidence_check_responses_for(payload)
         if len(critic_payloads) == 1:
-            return SimpleNamespace(output=_run17_shaped_critic_rejection())
+            return SimpleNamespace(output=_run17_shaped_critic_rejection(payload))
         if len(critic_payloads) == 2:
             # Attempt 2 Critic omits BF1 resolution!
-            return SimpleNamespace(output=CriticReport(approved=True, score=0.9, findings=[], blocking_resolutions=[]))
+            return SimpleNamespace(output=CriticReport(
+                approved=True, score=0.9, findings=[], blocking_resolutions=[],
+                evidence_check_responses=ev,
+            ))
         # Attempt 4 Critic MUST still receive BF1 despite Attempt 3 stage_error!
         res_req = payload["revision_resolution_request"]
         assert res_req["mode"] == "full_recovery"
@@ -1677,6 +1713,7 @@ async def test_v3_missing_resolution_followed_by_stage_error_retains_blockers_in
             blocking_resolutions=[
                 BlockingFindingResolution(finding_id="BF1", resolved=True, rationale="Resolved on Attempt 4.")
             ],
+            evidence_check_responses=ev,
         ))
 
     runtime.analyst.side_effect = analyst
@@ -1744,14 +1781,16 @@ async def test_v3_legitimate_full_recovery_resolution_modes_publish_without_hist
         nonlocal critic_calls
         critic_calls += 1
         payload = json.loads(prompt)
+        ev = evidence_check_responses_for(payload)
         if critic_calls == 1:
-            return SimpleNamespace(output=_run17_shaped_critic_rejection())
+            return SimpleNamespace(output=_run17_shaped_critic_rejection(payload))
         if critic_calls == 2:
             return SimpleNamespace(output=CriticReport(
                 approved=False, score=0.3, findings=[],
                 blocking_resolutions=[
                     BlockingFindingResolution(finding_id="BF1", resolved=False, rationale="Still unresolved.")
                 ],
+                evidence_check_responses=ev,
             ))
         res_req = payload["revision_resolution_request"]
         assert res_req["mode"] == "full_recovery"
@@ -1764,6 +1803,7 @@ async def test_v3_legitimate_full_recovery_resolution_modes_publish_without_hist
                     rationale=f"Resolved cleanly via {resolution_strategy} against current evidence.",
                 ),
             ],
+            evidence_check_responses=ev,
         ))
 
     runtime.analyst.side_effect = analyst
@@ -1827,8 +1867,9 @@ async def test_v3_multiple_outstanding_blockers_partial_resolution_and_stable_id
     def critic(prompt):
         payload = json.loads(prompt)
         critic_payloads.append(payload)
+        ev = evidence_check_responses_for(payload)
         if len(critic_payloads) == 1:
-            return SimpleNamespace(output=two_block_rejection)
+            return SimpleNamespace(output=two_block_rejection.model_copy(update={"evidence_check_responses": ev}))
         if len(critic_payloads) == 2:
             assert [b["finding_id"] for b in payload["revision_resolution_request"]["blocking_findings"]] == ["BF1", "BF2"]
             if partial_mode == "complete_partial_with_new_finding":
@@ -1848,6 +1889,7 @@ async def test_v3_multiple_outstanding_blockers_partial_resolution_and_stable_id
                         BlockingFindingResolution(finding_id="BF1", resolved=True, rationale="BF1 narrowed cleanly."),
                         BlockingFindingResolution(finding_id="BF2", resolved=False, rationale="BF2 still overstated."),
                     ],
+                    evidence_check_responses=ev,
                 ))
             # Incomplete review: marks BF1 resolved but OMITS BF2 -> neither BF1 nor BF2 may clear!
             return SimpleNamespace(output=CriticReport(
@@ -1857,6 +1899,7 @@ async def test_v3_multiple_outstanding_blockers_partial_resolution_and_stable_id
                 blocking_resolutions=[
                     BlockingFindingResolution(finding_id="BF1", resolved=True, rationale="BF1 narrowed."),
                 ],
+                evidence_check_responses=ev,
             ))
         # Attempt 3 Critic: verify exact stable IDs carried forward!
         res_req = payload["revision_resolution_request"]
@@ -1871,6 +1914,7 @@ async def test_v3_multiple_outstanding_blockers_partial_resolution_and_stable_id
                 BlockingFindingResolution(finding_id=fid, resolved=True, rationale=f"Resolved {fid} on Attempt 3.")
                 for fid in ids
             ],
+            evidence_check_responses=ev,
         ))
 
     runtime.analyst.side_effect = analyst
@@ -1906,6 +1950,7 @@ async def test_v3_structural_failure_reaches_both_correction_and_critic_resoluti
     def critic(prompt):
         payload = json.loads(prompt)
         critic_payloads.append(payload)
+        ev = evidence_check_responses_for(payload)
         if len(critic_payloads) == 1:
             return SimpleNamespace(output=CriticReport(
                 approved=False,
@@ -1927,6 +1972,7 @@ async def test_v3_structural_failure_reaches_both_correction_and_critic_resoluti
                     ),
                 ],
                 revision_instructions="Qualify the voided and completed orders statement to recorded sales and profit only.",
+                evidence_check_responses=ev,
             ))
         if len(critic_payloads) == 2:
             return SimpleNamespace(output=CriticReport(
@@ -1934,12 +1980,14 @@ async def test_v3_structural_failure_reaches_both_correction_and_critic_resoluti
                 blocking_resolutions=[
                     BlockingFindingResolution(finding_id="BF1", resolved=False, rationale="Returns caveat still missing.")
                 ],
+                evidence_check_responses=ev,
             ))
         return SimpleNamespace(output=CriticReport(
             approved=True, score=0.9, findings=[],
             blocking_resolutions=[
                 BlockingFindingResolution(finding_id="BF1", resolved=True, rationale="Returns caveat added.")
             ],
+            evidence_check_responses=ev,
         ))
 
     runtime.analyst.side_effect = analyst
@@ -2028,8 +2076,9 @@ async def test_v3_mixed_analytical_and_textual_request_rejected_and_preserved_if
     def critic(prompt):
         payload = json.loads(prompt)
         critic_payloads.append(payload)
+        ev = evidence_check_responses_for(payload)
         if len(critic_payloads) == 1:
-            return SimpleNamespace(output=_run17_shaped_critic_rejection().model_copy(
+            return SimpleNamespace(output=_run17_shaped_critic_rejection(payload).model_copy(
                 update={"revision_instructions": unusual_mixed}
             ))
         if len(critic_payloads) == 2:
@@ -2043,6 +2092,7 @@ async def test_v3_mixed_analytical_and_textual_request_rejected_and_preserved_if
                         rationale="Wording-only edit left the regional profitability cross-check unsatisfied.",
                     ),
                 ],
+                evidence_check_responses=ev,
             ))
         # Attempt 3 Critic still sees the preserved mixed instruction verbatim!
         assert payload["revision_resolution_request"]["blocking_findings"][0]["source_revision_instructions"] == unusual_mixed
@@ -2051,6 +2101,7 @@ async def test_v3_mixed_analytical_and_textual_request_rejected_and_preserved_if
             blocking_resolutions=[
                 BlockingFindingResolution(finding_id="BF1", resolved=True, rationale="Full recovery satisfied all requirements.")
             ],
+            evidence_check_responses=ev,
         ))
 
     runtime.analyst.side_effect = analyst
@@ -2338,8 +2389,9 @@ async def test_v4_missing_resolution_plus_new_blockers_end_to_end(
         payload = json.loads(prompt)
         critic_payloads.append(payload)
         call_n = len(critic_payloads)
+        ev = evidence_check_responses_for(payload)
         if call_n == 1:
-            return SimpleNamespace(output=_run17_shaped_critic_rejection())
+            return SimpleNamespace(output=_run17_shaped_critic_rejection(payload))
         if call_n == 2:
             # Attempt 2 Critic omits BF1 resolution AND raises two new distinct blocking findings + shared requirements!
             return SimpleNamespace(output=CriticReport(
@@ -2362,6 +2414,7 @@ async def test_v4_missing_resolution_plus_new_blockers_end_to_end(
                 structural_failures=[shared_sf],
                 required_rewrites=[RevisionRewrite(insight_id="i9", issue_type="hallucination", fix_instruction=shared_rw)],
                 blocking_resolutions=[],  # Missing BF1 resolution!
+                evidence_check_responses=ev,
             ))
         res_req = payload["revision_resolution_request"]
         assert res_req["mode"] == "full_recovery"
@@ -2376,9 +2429,13 @@ async def test_v4_missing_resolution_plus_new_blockers_end_to_end(
                     blocking_resolutions=[
                         BlockingFindingResolution(finding_id="BF1", resolved=True, rationale="Fixed BF1 only.")
                     ],
+                    evidence_check_responses=ev,
                 ))
             # Attempt 4 generic approval MUST ALSO fail!
-            return SimpleNamespace(output=CriticReport(approved=True, score=0.95, findings=[], blocking_resolutions=[]))
+            return SimpleNamespace(output=CriticReport(
+                approved=True, score=0.95, findings=[], blocking_resolutions=[],
+                evidence_check_responses=ev,
+            ))
         # Legitimate complete explicit resolution of BF1, BF2, BF3 on Attempt 4 publishes!
         return SimpleNamespace(output=CriticReport(
             approved=True,
@@ -2388,6 +2445,7 @@ async def test_v4_missing_resolution_plus_new_blockers_end_to_end(
                 BlockingFindingResolution(finding_id=fid, resolved=True, rationale=f"Explicitly resolved {fid}.")
                 for fid in ("BF1", "BF2", "BF3")
             ],
+            evidence_check_responses=ev,
         ))
 
     runtime.analyst.side_effect = analyst
@@ -2423,3 +2481,49 @@ async def test_v4_missing_resolution_plus_new_blockers_end_to_end(
     assert final_attempt.paired_decision() is None and final_attempt.publication_blocker()
     final_attempt.revision_resolution_request = saved_req
     assert final_attempt.publication_blocker() is None
+
+
+async def test_targeted_post_critic_revision_blocks_when_critic2_omits_evidence_checks(
+    runtime, synthetic_retail_csv
+):
+    """Evidence checks are enforced consistently on targeted post-Critic revision (Attempt 2) and full recovery."""
+    async def analyst(prompt, *, deps):
+        return SimpleNamespace(output=await _build_run17_shaped_draft(deps, runtime.single.return_value.output))
+
+    critic_calls = 0
+
+    def critic(prompt):
+        nonlocal critic_calls
+        critic_calls += 1
+        payload = json.loads(prompt)
+        ev = evidence_check_responses_for(payload)
+        if critic_calls == 1:
+            return SimpleNamespace(output=_run17_shaped_critic_rejection(payload))
+        res_req = payload["revision_resolution_request"]
+        resolutions = [
+            BlockingFindingResolution(finding_id=item["finding_id"], resolved=True, rationale="Wording resolved.")
+            for item in res_req["blocking_findings"]
+        ]
+        if critic_calls == 2:
+            # Attempt 2 (targeted revision) resolves BF1 but OMITS evidence_check_responses -> MUST BLOCK!
+            return SimpleNamespace(output=CriticReport(
+                approved=True, score=0.9, findings=[], blocking_resolutions=resolutions,
+                evidence_check_responses=[],
+            ))
+        # Attempt 3 (full recovery) supplies BOTH resolutions and evidence_check_responses -> PUBLISHES!
+        return SimpleNamespace(output=CriticReport(
+            approved=True, score=0.91, findings=[], blocking_resolutions=resolutions,
+            evidence_check_responses=ev,
+        ))
+
+    runtime.analyst.side_effect = analyst
+    runtime.correction.side_effect = lambda prompt, **kw: SimpleNamespace(output=_cf_a1_correction(json.loads(prompt)))
+    runtime.critic.side_effect = critic
+
+    result = await run_route("csv", synthetic_retail_csv)
+    assert result["presentation_status"] == "generated", result["reason"]
+    assert runtime.correction.await_count == 1
+    assert runtime.analyst.await_count == 2  # Attempt 1 + Attempt 3 full recovery after Attempt 2 failed checks!
+    assert runtime.critic.await_count == 3
+    post_rev = next(r for r in result["revision_history"] if r["stage"] == "post_critic_review")
+    assert "missing required evidence check response(s)" in post_rev["evidence_check_blocker"]

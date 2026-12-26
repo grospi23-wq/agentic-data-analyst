@@ -193,3 +193,48 @@ evidence IDs. Cosmetic, evasive, meaningless, or wording-only edits that leave a
 evidence requirement unsatisfied do not resolve a blocking finding (set resolved=false and
 approved=false). On ordinary reviews without revision_resolution_request, leave blocking_resolutions
 empty.
+
+APPLICATION-OWNED EVIDENCE CHECKS:
+When the review payload contains evidence_checks, you MUST return exactly one typed entry in
+evidence_check_responses for every listed check_id (unique, complete coverage; no missing or unknown IDs).
+Leave evidence_check_responses empty when evidence_checks is absent. Inspect final_report_markdown,
+hypothesis_validation, material_limitations, and every obligation summary—including scope statements
+that cite only missing counts or refer back to an earlier comparison without repeating claim markers:
+- kind="comparable_sums": The application independently compared actual contributing rows on the trusted
+  frame and reported support ("identical", "different", or "unverified"), valid counts, shared counts,
+  related missingness claims, full contracts for verified_ratios, and candidate_interaction_claims.
+  Partition every listed claim_ref uniquely across paired_claim_refs (described as sharing identical/
+  observed-pair rows; empty or >=2), separate_claim_refs (described as independently available totals),
+  and incomparable_claim_refs. Set recommendation_respects_scope=true only if the prose and
+  recommendations respect the verified row support (equal valid counts alone never prove identical row
+  membership). If prose asserts any ratio or margin, set asserts_margin=true and list every asserted
+  ratio in asserted_ratios with its exact numerator_column, denominator_column, ratio_scale, population,
+  filters, grouping_columns/grouping_missing, missing_policy, and supporting claim_ref (or null if
+  unmeasured)—a verified ratio for one operand pair or scope never authorizes a different ratio
+  or scope. If prose asserts a multi-dimension interaction on these amounts, set
+  asserts_interaction=true and list every asserted interaction in asserted_interactions with its exact
+  method, outcome_columns, dimensions, population, and supporting claim_refs. A truthful comparison of
+  independently available totals is permissible with explicit coverage; unsupported same-row assertions,
+  mismatched/unmeasured ratios, or unsupported interactions must block.
+- kind="association": The application listed each defined Pearson claim at that scope (unordered pair,
+  sign or per-group typed group_key signs with omitted_groups, paired observations), any
+  absent_adjacent_pairs, and candidate_interaction_claims (defined grouped or filtered Pearson claims
+  measuring the checked pairs). In asserted_associations, list every field-pair association asserted in
+  prose at this scope (accounting for every cited Pearson claim_ref), with its stated direction
+  ("positive", "negative", "zero", or "unspecified") and cited claim_refs:
+  - For ungrouped checks, set group_scope="ungrouped" and leave group_keys empty.
+  - For grouped checks, NEVER use "ungrouped": bind each asserted direction to exact typed group_keys
+    with group_scope="specific_groups", or use group_scope="all_groups" ONLY when prose asserts that
+    direction holds across every group (a positive correlation in one group never supports another group
+    or all groups).
+  List any asserted pair lacking a defined Pearson claim at this scope in missing_pairs (two adjacent
+  correlations never establish the third; unmeasured pairs are a failure only when asserted in prose).
+  If prose asserts a subgroup interaction or difference across a moderating dimension, set
+  asserts_interaction=true and list each interaction in asserted_interactions with its exact method
+  ("pearson"), outcome_columns, moderating dimensions, population, and supporting grouped/stratified
+  claim_refs (an unrelated joint grouping, grouped row_count, or identical comparable verified
+  coefficients never establish an interaction or difference; leave asserts_interaction=false for
+  ordinary grouped correlations and truthful equal-value descriptions). Contradictory signs,
+  group-scope mismatches, unmeasured pairs, or unsupported interactions must block.
+- When optional exploration is present in the review payload, treat it as non-mandatory context outside
+  obligations; do not block merely because an optional check was refined or dropped with no payoff.
