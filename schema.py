@@ -543,6 +543,10 @@ class ChartSpec(BaseModel):
     y_label: Optional[str] = Field(default=None, description="Label for the Y axis (if applicable).")
     claim_refs: list[Annotated[int, Field(strict=True, ge=1)]] = Field(default_factory=list, max_length=7)
     group_series: Literal["measure", "share", "cumulative"] = "measure"
+    value_format: str = Field(
+        default="",
+        description="Optional deterministic Excel/PowerPoint display format string without altering underlying values.",
+    )
     data_points: List[ChartDataPoint] = Field(
         default_factory=list,
         max_length=7, 
@@ -623,6 +627,63 @@ class ObligationResponse(BaseModel):
     summary: str = Field(min_length=1)
 
 
+class DraftPresentationPlan(BaseModel):
+    """Optional compact editorial selectors reusing reviewed obligations, lines, and charts (no second report)."""
+    model_config = ConfigDict(extra="forbid", strict=True)
+    lead_obligation_id: str | None = Field(
+        default=None,
+        description="Optional obligation_id whose reviewed summary anchors the opening slide.",
+    )
+    supporting_obligation_ids: list[str] = Field(
+        default_factory=list,
+        description="Optional ordered supporting obligation_ids in editorial priority order (excluding lead_obligation_id).",
+    )
+    lead_chart_index: int | None = Field(
+        default=None,
+        ge=1,
+        description="Optional 1-based index into charts to display on the opening slide.",
+    )
+    obligation_chart_indices: dict[str, int] = Field(
+        default_factory=dict,
+        description="Optional mapping from obligation_id to 1-based chart index pairing each chart with the finding it supports.",
+    )
+    lead_table_refs: list[str] = Field(
+        default_factory=list,
+        description="Optional selected report_refs to present as a compact verified table on the opening slide.",
+    )
+    obligation_table_refs: dict[str, list[str]] = Field(
+        default_factory=dict,
+        description="Optional mapping from obligation_id to selected report_refs to present as a compact verified table.",
+    )
+    next_step_line_index: int | None = Field(
+        default=None,
+        ge=1,
+        description="Optional 1-based line index in final_report_markdown identifying a justified next-step line.",
+    )
+    lead_limitation_indices: list[int] = Field(
+        default_factory=list,
+        description="Optional 1-based indices into material_limitations scoping caveats on the opening slide.",
+    )
+    obligation_limitation_indices: dict[str, list[int]] = Field(
+        default_factory=dict,
+        description="Optional mapping from obligation_id to 1-based indices into material_limitations scoping caveats next to that finding.",
+    )
+
+
+class PresentationPlan(BaseModel):
+    """Application-compiled editorial selectors bound to compiled obligations, claims, charts, and reviewed lines."""
+    model_config = ConfigDict(extra="forbid")
+    lead_obligation_id: str | None = None
+    supporting_obligation_ids: list[str] = Field(default_factory=list)
+    lead_chart_index: int | None = Field(default=None, ge=1)
+    obligation_chart_indices: dict[str, int] = Field(default_factory=dict)
+    lead_table_claim_refs: list[Annotated[int, Field(strict=True, ge=1)]] = Field(default_factory=list)
+    obligation_table_claim_refs: dict[str, list[Annotated[int, Field(strict=True, ge=1)]]] = Field(default_factory=dict)
+    next_step_line_index: int | None = Field(default=None, ge=1)
+    lead_limitation_indices: list[Annotated[int, Field(strict=True, ge=1)]] = Field(default_factory=list)
+    obligation_limitation_indices: dict[str, list[Annotated[int, Field(strict=True, ge=1)]]] = Field(default_factory=dict)
+
+
 class AnalystDraft(BaseModel):
     """Model-authored fields. Only the application can construct an AnalystOutput."""
     model_config = ConfigDict(extra="forbid", strict=True)
@@ -654,6 +715,10 @@ class AnalystDraft(BaseModel):
     hypothesis_validation: str
     final_report_markdown: str
     charts: list[DraftChart] = Field(default_factory=list)
+    presentation_plan: DraftPresentationPlan | None = Field(
+        default=None,
+        description="Optional compact editorial selector plan reusing reviewed obligations, lines, limitations, and charts.",
+    )
 
 
 class CorrectedLine(BaseModel):
@@ -697,6 +762,10 @@ class AnalystOutput(BaseModel):
         default_factory=list, 
         description="Structured charts generated directly by the analyst."
     )
+    presentation_plan: PresentationPlan | None = Field(
+        default=None,
+        description="Optional application-compiled editorial selectors for executive presentation.",
+    )
 
 
 class SheetAnalysisPlan(BaseModel):
@@ -723,16 +792,37 @@ class MultiSheetStrategy(BaseModel):
     exploration: Optional[StrategyExploration] = None
 
 
+class TableSpec(BaseModel):
+    """Deterministically derived, read-back validated compact evidence table."""
+    model_config = ConfigDict(extra="forbid")
+    caption: str = Field(min_length=1)
+    headers: list[str] = Field(min_length=2)
+    rows: list[list[str]] = Field(min_length=1)
+    claim_refs: list[Annotated[int, Field(strict=True, ge=1)]] = Field(min_length=1)
+    highlight_rows: list[int] = Field(default_factory=list)
+    footnote: str = ""
+
+
 class SlideContent(BaseModel):
-    slide_type: Literal["title", "hypothesis", "finding", "limitation", "action_plan", "conclusion"]
+    slide_type: Literal["opening", "evidence", "scope", "title", "hypothesis", "finding", "limitation", "action_plan", "conclusion"]
     title: str
+    kicker: str = ""
+    subtitle: str = ""
     body_bullets: List[str] = Field(default_factory=list)
+    callout_heading: str = ""
+    callout_bullets: List[str] = Field(default_factory=list)
+    next_step: Optional[str] = None
+    caveats: List[str] = Field(default_factory=list)
     metric_callout: Optional[str] = None
     speaker_notes: str = ""
     chart: Optional[ChartSpec] = Field(
         default=None, 
         description="Optional chart to visualize the finding. Use only when numeric trends or comparisons are central to the insight."
-    )    
+    )
+    table: Optional[TableSpec] = Field(
+        default=None,
+        description="Optional deterministically verified compact evidence table.",
+    )
 
 
 class FormatterLayout(BaseModel):

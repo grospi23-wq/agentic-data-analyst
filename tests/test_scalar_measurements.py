@@ -281,8 +281,8 @@ async def test_mission_scalar_claim_publication(route, tamper, sources, runtime,
         reviewed = json.loads(runtime.critic.await_args.args[0])["report"]["claims"][0]
         assert reviewed["result"]["value"] == "7"
         deck = Presentation(result["pptx_path"])
-        text = " ".join(s.text for slide in deck.slides for s in slide.shapes if s.has_text_frame)
-        assert "7 source column units" in text and "2 eligible of 2 rows" in text
+        notes = " ".join(slide.notes_slide.notes_text_frame.text for slide in deck.slides if slide.has_notes_slide)
+        assert "7 source column units" in notes and "2 eligible of 2 rows" in notes
         chart, = [s.chart for slide in deck.slides for s in slide.shapes if s.has_chart]
         assert chart.series[0].name == "Verified scalar measurements" and list(chart.series[0].values) == [7]
 
@@ -359,8 +359,10 @@ async def test_sql_decimal_survives_review_and_powerpoint(tmp_path, runtime, mon
     assert result["presentation_status"] == "generated", result["reason"]
     payload = json.loads(runtime.critic.await_args.args[0])["report"]
     assert payload["claims"][0]["result"]["value"] == "9007199254740992.99"
-    visible = " ".join(s.text for slide in Presentation(result["pptx_path"]).slides for s in slide.shapes if s.has_text_frame)
-    assert "9007199254740992.99 source column units" in visible
+    deck = Presentation(result["pptx_path"])
+    visible = " ".join(s.text for slide in deck.slides for s in slide.shapes if s.has_text_frame)
+    notes = " ".join(slide.notes_slide.notes_text_frame.text for slide in deck.slides if slide.has_notes_slide)
+    assert "9007199254740992.99 source column units" in notes
     assert "Decimal numeric statistics omitted" in visible and "precision" in visible
 
 

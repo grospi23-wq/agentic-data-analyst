@@ -673,6 +673,8 @@ def retry_review_context(previous: "Attempt", current: "Attempt") -> dict:
 
     old, new = previous.review_payload(), current.review_payload()
     context = dict(old)
+    context.pop("proposed_presentation", None)
+    context.pop("presentation_preview_error", None)
     omitted = [key for key in ("populations", "join_audits") if old[key] == new[key]]
     for key in omitted:
         del context[key]
@@ -1894,6 +1896,66 @@ def check_claims(report: AnalystOutput, ledger: EvidenceLedger, frames: dict[str
             publication_chart(chart, report.claims)
         except ValueError as exc:
             issues.append(str(exc))
+    if report.presentation_plan is not None:
+        issues.extend(_check_presentation_plan(report))
+    return issues
+
+
+def _check_presentation_plan(report: AnalystOutput) -> list[str]:
+    """Validate compiled presentation_plan selectors against the compiled report."""
+    plan = report.presentation_plan
+    if plan is None:
+        return []
+    issues: list[str] = []
+    valid_ids = {ob.obligation_id for ob in report.obligations}
+    claim_count = len(report.claims)
+    chart_count = len(report.charts)
+    limit_count = len(report.material_limitations)
+    if plan.lead_obligation_id is not None and plan.lead_obligation_id not in valid_ids:
+        issues.append("presentation_plan.lead_obligation_id references an unknown obligation.")
+    seen_sup: set[str] = set()
+    for ob_id in plan.supporting_obligation_ids:
+        if ob_id not in valid_ids or ob_id == plan.lead_obligation_id or ob_id in seen_sup:
+            issues.append(f"presentation_plan.supporting_obligation_ids entry {ob_id!r} is invalid.")
+        seen_sup.add(ob_id)
+    used_charts: set[int] = set()
+    if plan.lead_chart_index is not None:
+        if not (1 <= plan.lead_chart_index <= chart_count):
+            issues.append("presentation_plan.lead_chart_index is out of range for charts.")
+        used_charts.add(plan.lead_chart_index)
+    for ob_id, c_idx in plan.obligation_chart_indices.items():
+        if ob_id not in valid_ids or (ob_id == plan.lead_obligation_id and plan.lead_chart_index is not None):
+            issues.append(f"presentation_plan.obligation_chart_indices[{ob_id!r}] is invalid.")
+        elif not (1 <= c_idx <= chart_count) or c_idx in used_charts:
+            issues.append(f"presentation_plan.obligation_chart_indices[{ob_id!r}] assigns an invalid or duplicate chart.")
+        else:
+            used_charts.add(c_idx)
+    if len(set(plan.lead_table_claim_refs)) != len(plan.lead_table_claim_refs) or any(
+        not (1 <= ref <= claim_count) for ref in plan.lead_table_claim_refs
+    ):
+        issues.append("presentation_plan.lead_table_claim_refs contains invalid or duplicate claim references.")
+    for ob_id, refs in plan.obligation_table_claim_refs.items():
+        if ob_id not in valid_ids or not refs or len(set(refs)) != len(refs) or any(
+            not (1 <= ref <= claim_count) for ref in refs
+        ):
+            issues.append(f"presentation_plan.obligation_table_claim_refs[{ob_id!r}] is invalid.")
+    if plan.next_step_line_index is not None:
+        lines = report.final_report_markdown.splitlines()
+        if not (1 <= plan.next_step_line_index <= len(lines)):
+            issues.append("presentation_plan.next_step_line_index is out of range.")
+        else:
+            chosen = lines[plan.next_step_line_index - 1].strip()
+            if not chosen or chosen.startswith("#"):
+                issues.append("presentation_plan.next_step_line_index must point to a non-empty, non-heading line.")
+    if len(set(plan.lead_limitation_indices)) != len(plan.lead_limitation_indices) or any(
+        not (1 <= idx <= limit_count) for idx in plan.lead_limitation_indices
+    ):
+        issues.append("presentation_plan.lead_limitation_indices contains invalid or duplicate indices.")
+    for ob_id, indices in plan.obligation_limitation_indices.items():
+        if ob_id not in valid_ids or len(set(indices)) != len(indices) or any(
+            not (1 <= idx <= limit_count) for idx in indices
+        ):
+            issues.append(f"presentation_plan.obligation_limitation_indices[{ob_id!r}] is invalid.")
     return issues
 
 
@@ -2033,6 +2095,13 @@ class Attempt:
             "publication_charts": charts,
             "check_failures": self.issues,
         }
+        if self.report is not None:
+            from lib.presentation import build_presentation_preview
+
+            try:
+                payload["proposed_presentation"] = build_presentation_preview(self.report)
+            except ValueError as exc:
+                payload["presentation_preview_error"] = str(exc)
         if self.exploration is not None:
             payload["exploration"] = self.exploration.model_dump()
         if self.replay_summary is not None:

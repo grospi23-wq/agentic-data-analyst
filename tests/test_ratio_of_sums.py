@@ -438,7 +438,9 @@ async def test_real_publication_requires_verified_ratio_despite_critic_approval(
             assert "paired sums unavailable" in result["narrative"] and "differs" in result["reason"]
     else:
         assert result["presentation_status"] == "generated"
-        text = " ".join(shape.text for slide in Presentation(result["pptx_path"]).slides
-                        for shape in slide.shapes if isinstance(shape, Shape) and shape.has_text_frame)
-        assert "sum(cost) / sum(amount)" in text and "80 percent" in text and "50 percent" in text
-        assert "Unverified title" not in text
+        deck = Presentation(result["pptx_path"])
+        visible = " ".join(shape.text for slide in deck.slides
+                           for shape in slide.shapes if isinstance(shape, Shape) and shape.has_text_frame)
+        notes = " ".join(slide.notes_slide.notes_text_frame.text for slide in deck.slides if slide.has_notes_slide)
+        assert "sum(cost) / sum(amount)" in notes and "80 percent" in notes and "50 percent" in notes
+        assert "Unverified title" not in visible and "Unverified title" not in notes

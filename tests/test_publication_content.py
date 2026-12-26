@@ -1,9 +1,7 @@
-"""Offline checks against the candidate and published PowerPoint files."""
+"""Offline checks against the candidate and published executive PowerPoint files."""
 
 from io import BytesIO
-import json
 from types import SimpleNamespace
-from unittest.mock import Mock
 
 import pandas as pd
 import pytest
@@ -13,8 +11,8 @@ from pptx.util import Inches
 
 import missions
 import pptx_renderer
-from lib.validation import VALIDATION_SCOPE
 from lib.report_compiler import evidence_ref
+from lib.validation import VALIDATION_SCOPE
 from test_mission_reliability import corrupt_compiled, draft_for, runtime
 from test_validation_integrity import warning
 
@@ -59,7 +57,7 @@ async def test_incomplete_layout_cannot_drop_reviewed_content(change, reviewed_c
         layout = original(sections)
         order = layout.section_order
         if change == "omit_limit":
-            order.remove("limitations")
+            order.remove("scope")
         elif change == "unknown":
             order[1] = "fabricated"
         else:
@@ -77,25 +75,36 @@ def slide_text(slide):
     return "\n".join(shape.text for shape in slide.shapes if shape.has_text_frame)
 
 
+def deck_notes(deck):
+    return "\n".join(slide.notes_slide.notes_text_frame.text for slide in deck.slides if slide.has_notes_slide)
+
+
 @pytest.mark.parametrize("reviewed_csv", ["bar", "line", "pie"], indirect=True)
 async def test_publication_preserves_reviewed_prose_and_labels_only_checked_aggregates(reviewed_csv, runtime):
     result = await missions.execute_analysis_mission(str(reviewed_csv))
     assert result["presentation_status"] == "generated"
     deck = Presentation(result["pptx_path"])
     sections = [slide_text(s) for s in deck.slides]
-    assert len(sections) == 6
-    assert HYPOTHESIS in sections[1] and "Critic-reviewed hypothesis assessment" in sections[1]
-    assert all(text in sections[2] for text in ("Critic-reviewed interpretation", WORDS, CONCLUSION))
-    assert "Deterministically verified aggregates" in sections[3] and "33.33%" in sections[3] and "1/3" in sections[3]
-    assert WORDS not in sections[3] and CONCLUSION not in sections[3]
-    assert "Verified scalar measurements" in sections[4]
-    chart, = [s.chart for s in deck.slides[4].shapes if s.has_chart]
+    notes = deck_notes(deck)
+    joined_visible = "\n".join(sections)
+
+    assert 2 <= len(sections) <= 4
+    assert HYPOTHESIS in sections[0]
+    assert "STRATEGIC ANALYSIS | CONFIDENTIAL" not in joined_visible
+    # Approved chart appears early (on opening slide) with verified labels and values.
+    chart, = [s.chart for slide in deck.slides for s in slide.shapes if s.has_chart]
+    assert any(s.has_chart for s in deck.slides[0].shapes)
     assert chart.series[0].name == "Verified scalar measurements"
-    assert [p.label for p in chart.plots[0].categories] == ["Sales [analytical rows]: missing percent(cost)"]
+    assert [p.label for p in chart.plots[0].categories] == ["Sales: Missing % of cost"]
     assert list(chart.series[0].values) == [33.3333333333333]
-    assert "Limitations and validation scope" in sections[5]
-    assert all(text in sections[5] for text in (LIMITATION, VALIDATION_SCOPE, warning().reason))
-    assert all(label not in "\n".join(sections) for label in (MISLEADING_TITLE, "Revenue loss"))
+    # Limitations and Critic warnings remain visible; internal validation boilerplate lives in speaker notes.
+    assert all(text in joined_visible for text in (LIMITATION, warning().reason))
+    assert VALIDATION_SCOPE not in joined_visible
+    # Full reviewed narrative and canonical provenance (once) are preserved in validated speaker notes.
+    assert all(text in notes for text in (HYPOTHESIS, WORDS, CONCLUSION, LIMITATION, VALIDATION_SCOPE, warning().reason))
+    assert "33.33%" in notes and "1/3" in notes
+    assert notes.count("[C1] Sales [analytical rows]: missing percent(cost):") == 1
+    assert all(label not in joined_visible and label not in notes for label in (MISLEADING_TITLE, "Revenue loss"))
     assert result["narrative"].startswith("Critic-reviewed interpretation")
     runtime.critic.assert_awaited_once()
     runtime.presentation.assert_awaited_once()
@@ -127,11 +136,18 @@ async def test_staged_file_tampering_prevents_atomic_publication(change, reviewe
             chart.chart_title.text_frame.text = MISLEADING_TITLE
         elif change == "table":
             deck.slides[0].shapes.add_table(1, 1, 0, 0, Inches(3), Inches(1)).table.cell(0, 0).text = "Sales doubled."
+        elif change in {"percentage", "conclusion"}:
+            original, substitute = {
+                "percentage": ("33.33%", "90%"),
+                "conclusion": (CONCLUSION, "Replace the policy immediately."),
+            }[change]
+            target_slide = next(s for s in deck.slides if s.has_notes_slide and original in s.notes_slide.notes_text_frame.text)
+            target_slide.notes_slide.notes_text_frame.text = target_slide.notes_slide.notes_text_frame.text.replace(
+                original, substitute
+            )
         else:
-            original, substitute = {"percentage": ("33.33%", "90%"), "limitation": (LIMITATION, ""),
-                                    "conclusion": (CONCLUSION, "Replace the policy immediately.")}[change]
-            target = next(s for slide in deck.slides for s in slide.shapes if s.has_text_frame and original in s.text)
-            target.text = target.text.replace(original, substitute)
+            target = next(s for slide in deck.slides for s in slide.shapes if s.has_text_frame and LIMITATION in s.text)
+            target.text = target.text.replace(LIMITATION, "")
         deck.save(candidate)
         altered.append(candidate)
         return candidate

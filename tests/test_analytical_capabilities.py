@@ -256,7 +256,7 @@ async def test_domain_mission_publishes_checked_groups_and_editable_chart(domain
         interpretation = "Review the home schedule before changing training."
         expected_chart = [66.6666666666667, 33.3333333333333]
         exact_text = "33.33333333333333333333333333333333"
-        categories = ['text "Away"', 'text "Home"']
+        categories = ["Away", "Home"]
         kind, series = "bar", "measure"
     elif domain == "logistics":
         source = tmp_path / "network.xlsx"
@@ -274,7 +274,7 @@ async def test_domain_mission_publishes_checked_groups_and_editable_chart(domain
         methodology = "Loads cover matched shipment rows."
         interpretation = "Review staffing at the hub carrying the largest load."
         expected_chart, exact_text = [80, 100], "Total across all included groups: 10"
-        categories = ['text "North"', 'text "South"']
+        categories = ["North", "South"]
         kind, series = "line", "cumulative"
     else:
         path = tmp_path / "fees.sqlite"
@@ -293,7 +293,7 @@ async def test_domain_mission_publishes_checked_groups_and_editable_chart(domain
         methodology = "Fees cover the recorded accounts only."
         interpretation = "Reconcile the larger fee category first."
         expected_chart, exact_text = [12.99, 0.1], "12.99 source column units"
-        categories = ['text "Service"', 'text "Other"']
+        categories = ["Service", "Other"]
         kind, series = "pie", "measure"
 
     async def analyst(prompt, *, deps):
@@ -315,8 +315,9 @@ async def test_domain_mission_publishes_checked_groups_and_editable_chart(domain
     if domain == "logistics":
         assert table in reviewed["join_audits"] and reviewed["report"]["join_limitations"]
     deck = Presentation(result["pptx_path"])
-    text = " ".join(s.text for slide in deck.slides for s in slide.shapes if isinstance(s, Shape) and s.has_text_frame)
-    assert exact_text in text and methodology in text and "15 significant digits" in text
+    visible_text = " ".join(s.text for slide in deck.slides for s in slide.shapes if isinstance(s, Shape) and s.has_text_frame)
+    notes_text = " ".join(slide.notes_slide.notes_text_frame.text for slide in deck.slides if slide.has_notes_slide)
+    assert exact_text in notes_text and methodology in visible_text and "15 significant digits" in notes_text
     chart, = [s.chart for slide in deck.slides for s in slide.shapes if isinstance(s, GraphicFrame) and s.has_chart]
     assert list(chart.series[0].values) == expected_chart
     plot = chart.plots[0]
@@ -394,7 +395,12 @@ def test_calendar_lines_use_chronological_order_and_preserve_typed_groups():
     claim = ScalarClaim(spec=spec, result=calculate(spec, frame), evidence_id="test")
     chart = publication_chart(ChartSpec(title="", chart_type="line", claim_refs=[1]), [claim])
     assert [p.value for p in chart.data_points] == [8, 1, 7]
-    assert all("datetime" in p.label for p in chart.data_points)
+    assert [p.label for p in chart.data_points] == [
+        "2024-01-01T00:00:00",
+        "2024-02-01T00:00:00",
+        "2024-03-01T00:00:00",
+    ]
+    assert all(row.key[0].kind == "datetime" for row in claim.result.groups)
 
 
 def test_new_statistics_and_grouped_amounts_respect_join_fanout():

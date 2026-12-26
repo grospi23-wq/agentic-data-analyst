@@ -238,3 +238,15 @@ that cite only missing counts or refer back to an earlier comparison without rep
   group-scope mismatches, unmeasured pairs, or unsupported interactions must block.
 - When optional exploration is present in the review payload, treat it as non-mandatory context outside
   obligations; do not block merely because an optional check was refined or dropped with no payoff.
+
+PROPOSED EXECUTIVE PRESENTATION REVIEW:
+When the review payload contains proposed_presentation, you are auditing the actual visible slide
+statements, chart/table associations, scoped caveats, next-step wording, and short evidence
+references ([C1]..[Cn]) that will be rendered into the executive PowerPoint deck (while full canonical
+measurement descriptions and the complete reviewed narrative travel in validated speaker notes).
+Review proposed_presentation alongside the full compiled report:
+- Block if a visible headline, summary, or next step distorts meaning or emphasis, infers causation or
+  action from correlation, omits a material qualification or blocking caveat next to an affected finding,
+  or pairs a chart/table with an unrelated claim.
+- Do not block solely because visible slides use concise [Ck] references instead of repeating full
+  canonical measurement descriptions inline; exact provenance is preserved once per claim in speaker notes.

@@ -269,13 +269,15 @@ async def test_composite_mission_publishes_reviewed_limitations(tmp_path, runtim
         assert "fee" not in result["profile_results"]["Combined"].correlations
         assert "levy" not in result["profile_results"]["Combined"].correlations
         assert "levy" not in result["profile_results"]["Orders"].correlations
-        # Reassemble body text in case a limitation spans two slides.
-        bodies = []
-        for page in Presentation(result["pptx_path"]).slides:
+        # Verify every numeric limitation appears on visible scope slides and in speaker notes.
+        deck = Presentation(result["pptx_path"])
+        scope_bodies = []
+        for page in deck.slides:
             texts = [shape.text for shape in page.shapes if shape.has_text_frame]
-            if "Limitations and validation scope" in texts:
-                bodies.extend(text.removeprefix("•  ") for text in texts if text.startswith("•  "))
-        assert all(note in "".join(bodies) for note in notes)
+            if any(t in {"Scope, limitations, and cautions", "Additional scope and limitations"} for t in texts):
+                scope_bodies.extend(text.removeprefix("•  ") for text in texts if text.startswith("•  "))
+        notes_text = "\n".join(page.notes_slide.notes_text_frame.text for page in deck.slides if page.has_notes_slide)
+        assert all(note in "\n".join(scope_bodies) and note in notes_text for note in notes)
 
 
 def test_cross_name_discovery_bounds_candidate_generation():

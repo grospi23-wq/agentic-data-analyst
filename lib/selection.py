@@ -69,6 +69,17 @@ def _citations(draft: AnalystDraft) -> dict[str, list[str]] | None:
             return None
         for ref in chart.evidence_refs:
             note(ref, "chart evidence_refs")
+    if draft.presentation_plan is not None:
+        plan = draft.presentation_plan
+        if len(set(plan.lead_table_refs)) != len(plan.lead_table_refs):
+            return None
+        for ref in plan.lead_table_refs:
+            note(ref, "presentation_plan.lead_table_refs")
+        for ob_id, refs in plan.obligation_table_refs.items():
+            if len(set(refs)) != len(refs):
+                return None
+            for ref in refs:
+                note(ref, f"presentation_plan.obligation_table_refs[{ob_id}]")
     return cited
 
 

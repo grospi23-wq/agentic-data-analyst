@@ -1,4 +1,4 @@
-"""Deterministic presentation layout: order, strict completeness and no model dependency."""
+"""Deterministic executive presentation layout: order, strict completeness, coverage, and no model dependency."""
 
 import pytest
 from pydantic import ValidationError
@@ -10,17 +10,26 @@ from schema import FormatterLayout, SlideContent
 
 
 def sections(charts=2):
-    # Fixed sections are inserted out of presentation order on purpose; charts keep their order.
-    names = ["limitations", "aggregates", "report", "hypothesis", "title",
-             *[f"chart-{i}" for i in range(1, charts + 1)]]
-    return {n: [SlideContent(slide_type="finding", title=n)] for n in names}
+    # Sections are inserted out of presentation order on purpose; opening stays first and scope stays last.
+    names = [
+        "scope",
+        "finding-Q1",
+        "finding-Q2",
+        "opening",
+        *[f"chart-{i}" for i in range(1, charts + 1)],
+    ]
+    return {n: [SlideContent(slide_type="opening" if n == "opening" else "evidence", title=n)] for n in names}
 
 
 @pytest.mark.parametrize("charts", [0, 1, 3])
-def test_default_order_is_fixed_with_charts_in_original_order(charts):
+def test_default_order_keeps_opening_first_charts_ordered_and_scope_last(charts):
     assert default_layout(sections(charts)).section_order == [
-        "title", "hypothesis", "report", "aggregates",
-        *[f"chart-{i}" for i in range(1, charts + 1)], "limitations"]
+        "opening",
+        "finding-Q1",
+        "finding-Q2",
+        *[f"chart-{i}" for i in range(1, charts + 1)],
+        "scope",
+    ]
 
 
 def test_every_section_is_emitted_once_with_content_unchanged():
@@ -30,12 +39,12 @@ def test_every_section_is_emitted_once_with_content_unchanged():
     assert [s for name in default_layout(data).section_order for s in data[name]] == slides
 
 
-@pytest.mark.parametrize("fault", ["omit", "unknown", "duplicate", "title_not_first"])
+@pytest.mark.parametrize("fault", ["omit", "unknown", "duplicate", "opening_not_first"])
 def test_resolve_layout_stays_strict(fault):
     data = sections(1)
     order = default_layout(data).section_order
     if fault == "omit":
-        order.remove("limitations")
+        order.remove("scope")
     elif fault == "unknown":
         order[1] = "fabricated"
     elif fault == "duplicate":
@@ -48,7 +57,7 @@ def test_resolve_layout_stays_strict(fault):
 
 def test_layout_rejects_content_fields():
     with pytest.raises(ValidationError):
-        FormatterLayout.model_validate({"section_order": ["title"], "body_bullets": ["Orders doubled."]})
+        FormatterLayout.model_validate({"section_order": ["opening"], "body_bullets": ["Orders doubled."]})
 
 
 def test_no_formatter_model_remains():

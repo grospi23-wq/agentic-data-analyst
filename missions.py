@@ -58,7 +58,7 @@ from lib.measurements import column_operand_kind
 from lib.planning_profile import build_planning_summary
 from lib.population import PopulationError, PopulationOverrides
 from lib.profile_payload import model_profile
-from lib.presentation import default_layout, resolve_layout, reviewed_sections
+from lib.presentation import default_layout, resolve_layout, reviewed_sections, verify_presentation_coverage
 from lib.report_compiler import CompilationError, compile_report, diagnose_draft, draft_catalog, unpublished_draft
 from lib.revision import (
     apply_correction, apply_post_critic_revision, attribute_review_requirements,
@@ -1026,6 +1026,7 @@ async def _shared_phase6_formatting(
         spec = PresentationSpec(deck_title=title, subtitle="Critic-reviewed report",
                                 slides=resolve_layout(layout, sections), critic_score=critic.score,
                                 analysis_mode=strategy.analysis_mode)
+        verify_presentation_coverage(spec, report, critic)
         from pptx_renderer import render_pptx, validate_rendered_pptx
 
         stage = "render"

@@ -1,5 +1,6 @@
-"""Resolve chart references and bound native workbook representations."""
+"""Resolve chart references, clean unambiguous labels, and bound native workbook representations."""
 import calendar
+from collections.abc import Sequence
 from decimal import Context, Decimal, ROUND_HALF_EVEN, localcontext
 from fractions import Fraction
 import json
@@ -8,6 +9,163 @@ import sys
 
 from lib.measurements import GroupedResult, ScalarClaim
 from schema import ChartDataPoint, ChartSpec
+
+KeyId = tuple[str, str] | None
+
+_METHOD_DISPLAY = {
+    "row_count": "Row count",
+    "filtered_count": "Filtered row count",
+    "missing_count": "Missing count",
+    "nonmissing_count": "Non-missing count",
+    "missing_percent": "Missing %",
+    "event_count": "Event count",
+    "event_rate": "Event rate (%)",
+    "ratio_of_sums": "Ratio of sums",
+    "sum": "Sum",
+    "mean": "Mean",
+    "median": "Median",
+    "min": "Min",
+    "max": "Max",
+    "variance_population": "Population variance",
+    "variance_sample": "Sample variance",
+    "std_population": "Population std. dev.",
+    "std_sample": "Sample std. dev.",
+    "q1": "Q1 (25th pct.)",
+    "q3": "Q3 (75th pct.)",
+    "iqr": "IQR",
+    "outlier_count": "Outlier count",
+    "outlier_rate": "Outlier rate (%)",
+    "pearson": "Pearson r",
+}
+
+
+def typed_key_id(part) -> KeyId:
+    """Return a collision-free typed key identity (None for missing, (kind, value) for non-missing)."""
+    if part is None:
+        return None
+    return (str(part.kind), str(part.value))
+
+
+def disambiguate_key_labels(key_ids: Sequence[KeyId]) -> dict[KeyId, str]:
+    """Build concise human-readable labels for typed keys, disambiguating any collisions explicitly."""
+    distinct = list(dict.fromkeys(key_ids))
+    base: dict[KeyId, str] = {}
+    for kid in distinct:
+        if kid is None:
+            base[kid] = "(missing key)"
+        else:
+            base[kid] = kid[1]
+    counts: dict[str, int] = {}
+    for lbl in base.values():
+        counts[lbl] = counts.get(lbl, 0) + 1
+    out: dict[KeyId, str] = {}
+    for kid in distinct:
+        lbl = base[kid]
+        if counts[lbl] == 1:
+            out[kid] = lbl
+        elif kid is None:
+            out[kid] = "(missing key)"
+        else:
+            kind, value = kid
+            candidate = f"{value} ({kind})"
+            if candidate in counts:
+                candidate = f"{json.dumps(value, ensure_ascii=False)} ({kind})"
+            out[kid] = candidate
+    return out
+
+
+def display_measure_phrase(spec) -> str:
+    """Return a concise, domain-agnostic display phrase for a verified MeasurementSpec."""
+    method = spec.method
+    if method == "ratio_of_sums":
+        base = f"sum({spec.numerator_column}) / sum({spec.denominator_column})"
+        return f"{base} (%)" if spec.ratio_scale == "percent" else base
+    if method == "pearson":
+        return f"Pearson r ({spec.column}, {spec.second_column})"
+    if method in {"event_count", "event_rate"} and spec.event is not None:
+        ev = f"{spec.event.column} {spec.event.op}"
+        if spec.event.operands:
+            ev += " " + ", ".join(op.value for op in spec.event.operands)
+        label = "Event rate (%)" if method == "event_rate" else "Event count"
+        return f"{label}: {ev}"
+    name = _METHOD_DISPLAY.get(method, method.replace("_", " ").capitalize())
+    if spec.column is not None:
+        return f"{name} of {spec.column}"
+    return name
+
+
+def _filter_suffix(spec) -> str:
+    if not spec.filters:
+        return ""
+    parts = []
+    for pred in spec.filters:
+        if pred.operands:
+            vals = ", ".join(op.value for op in pred.operands)
+            parts.append(f"{pred.column} {pred.op} {vals}")
+        else:
+            parts.append(f"{pred.column} {pred.op}")
+    return f" [{'; '.join(parts)}]"
+
+
+def display_scalar_label(claim, *, include_table: bool = True) -> str:
+    """Concise, unambiguous display label for a scalar or aggregate claim without internal population tags."""
+    if isinstance(claim, ScalarClaim):
+        phrase = display_measure_phrase(claim.spec) + _filter_suffix(claim.spec)
+        if claim.spec.population == "joined_rows":
+            phrase += " (joined)"
+        return f"{claim.spec.table}: {phrase}" if include_table else phrase
+    metric = "Row count" if claim.missing_column is None else (
+        f"Missing % of {claim.missing_column}" if claim.unit == "percent" else f"Missing count of {claim.missing_column}"
+    )
+    if claim.population == "joined_rows":
+        metric += " (joined)"
+    return f"{claim.table}: {metric}" if include_table else metric
+
+
+def display_grouped_title(claim: ScalarClaim, series: str) -> str:
+    """Concise, unambiguous chart/table title for a grouped claim."""
+    assert claim.spec.grouping is not None
+    by_cols = " and ".join(claim.spec.grouping.columns)
+    if series == "share":
+        col = claim.spec.column or display_measure_phrase(claim.spec)
+        return f"Share of {col} (%) by {by_cols}"
+    if series == "cumulative":
+        col = claim.spec.column or display_measure_phrase(claim.spec)
+        return f"Cumulative share of {col} (%) by {by_cols}"
+    phrase = display_measure_phrase(claim.spec) + _filter_suffix(claim.spec)
+    return f"{phrase} by {by_cols}"
+
+
+def distinguishing_decimals(values: Sequence[Decimal], *, base_decimals: int = 2, max_decimals: int = 12) -> int:
+    """Return the minimum decimal places keeping every distinct Decimal numerically distinct after rounding."""
+    distinct = list(dict.fromkeys(values))
+    if not distinct:
+        return 0
+    if all(v == v.to_integral_value() for v in distinct):
+        return 0
+    decimals = base_decimals
+    while decimals <= max_decimals:
+        quant = Decimal("1").scaleb(-decimals)
+        rounded = {v.quantize(quant, rounding=ROUND_HALF_EVEN) for v in distinct}
+        if len(rounded) == len(distinct):
+            return decimals
+        decimals += 1
+    return max_decimals
+
+
+def chart_number_format(values: Sequence[Decimal], *, is_percent: bool) -> str:
+    """Build a clean Excel/PowerPoint number format without altering underlying numeric values."""
+    distinct = list(dict.fromkeys(values))
+    if not distinct:
+        return '0"%"' if is_percent else "#,##0"
+    if all(v == v.to_integral_value() for v in distinct):
+        return '0"%"' if is_percent else "#,##0"
+    base = 1 if is_percent else 2
+    dec = distinguishing_decimals(distinct, base_decimals=base)
+    if dec == 0:
+        return '0"%"' if is_percent else "#,##0"
+    zeros = "0" * dec
+    return f'0.{zeros}"%"' if is_percent else f"#,##0.{zeros}"
 
 
 def graphical_value(exact):
@@ -68,6 +226,13 @@ def _group_series(chart, claim):
         rows.sort(key=lambda row: row.key[0].native())
         if not _uniform_axis([row.key[0] for row in rows]):
             raise ValueError("A categorical line chart requires evenly spaced observations.")
+
+    n_cols = len(claim.spec.grouping.columns)
+    col_maps = [
+        disambiguate_key_labels([typed_key_id(row.key[col_i]) for row in rows])
+        for col_i in range(n_cols)
+    ]
+
     labels, values = [], []
     ranks = {}
     for row in rows:
@@ -79,12 +244,15 @@ def _group_series(chart, claim):
             raise ValueError("Reported precision cannot distinguish different group ranks.")
         if series == "cumulative" and values and canonical == values[-1] and Decimal(row.measure.value) > 0:
             raise ValueError("Reported precision cannot distinguish an increase in cumulative share.")
-        labels.append(", ".join("missing" if p is None else f"{p.kind} {json.dumps(p.value, ensure_ascii=False)}"
-                                for p in row.key))
+        labels.append(" / ".join(col_maps[col_i][typed_key_id(row.key[col_i])] for col_i in range(n_cols)))
         values.append(canonical)
-    title = {"measure": "Group measurements", "share": "Individual shares (%)",
-             "cumulative": "Cumulative shares by rank (%)"}[series]
-    return f"{title}: {claim.label}", labels, values
+
+    is_percent = (
+        series in {"share", "cumulative"}
+        or any(row.measure.unit == "percent" for row in rows)
+    )
+    title = display_grouped_title(claim, series)
+    return title, labels, values, is_percent
 
 
 def _measure_identity(claim):
@@ -94,7 +262,7 @@ def _measure_identity(claim):
 
 
 def publication_chart(chart, claims=()):
-    """Only canonical evidence supplies the rendered labels, numbers and series title."""
+    """Only canonical evidence supplies the rendered labels, numbers, series title, and display format."""
     kind = chart.chart_type
     if chart.claim_refs:
         if chart.data_points or max(chart.claim_refs) > len(claims) or len(set(chart.claim_refs)) != len(chart.claim_refs):
@@ -124,7 +292,7 @@ def publication_chart(chart, claims=()):
     if grouped:
         if len(selected) != 1:
             raise ValueError("A grouped series must come from one common measurement.")
-        title, labels, values = _group_series(chart, grouped[0])
+        title, labels, values, is_percent = _group_series(chart, grouped[0])
     else:
         if chart.group_series != "measure" or len({_measure_identity(c) for c in selected}) != 1:
             raise ValueError("This chart needs compatible measurements of one quantity.")
@@ -132,15 +300,20 @@ def publication_chart(chart, claims=()):
             if len(selected) > 1:
                 raise ValueError("Use grouped evidence for ordered lines or parts of a whole.")
             kind = "bar"  # An isolated scalar has neither a trend nor a partition.
-        labels = [c.label for c in selected]
+        labels = [display_scalar_label(c, include_table=True) for c in selected]
+        if len(set(labels)) != len(labels):
+            labels = [c.label for c in selected]
         values = []
+        is_percent = False
         for c in selected:
             if isinstance(c, ScalarClaim):
                 if isinstance(c.result, GroupedResult):
                     raise ValueError("A scalar chart requires scalar measurements.")
                 value = c.result.value
+                is_percent = is_percent or (c.result.unit == "percent")
             else:
                 value = str(c.value)
+                is_percent = is_percent or (c.unit == "percent")
             if value is None:
                 raise ValueError("A chart cannot include an undefined measurement.")
             values.append(Decimal(value))
@@ -156,5 +329,10 @@ def publication_chart(chart, claims=()):
             plotted_gap = Fraction(numbers[i]) - Fraction(numbers[j])
             if abs(gap - plotted_gap) * 1000 > abs(gap):
                 raise ValueError("The graphical representation distorts the separation between values.")
-    return ChartSpec(chart_type=kind, title=title,
-                     data_points=[ChartDataPoint(label=k, value=v) for k, v in zip(labels, numbers)])
+    value_format = chart_number_format(values, is_percent=is_percent)
+    return ChartSpec(
+        chart_type=kind,
+        title=title,
+        value_format=value_format,
+        data_points=[ChartDataPoint(label=k, value=v) for k, v in zip(labels, numbers)],
+    )

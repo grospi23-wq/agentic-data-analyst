@@ -13,7 +13,8 @@ from lib.validation import (
     disallowed_literal_digit_lines, grounded_digit_identifiers,
 )
 from schema import (
-    AggregateClaim, AnalyticalObligation, AnalystDraft, AnalystOutput, ChartSpec, ObligationResponse,
+    AggregateClaim, AnalyticalObligation, AnalystDraft, AnalystOutput, ChartSpec,
+    DraftPresentationPlan, ObligationResponse, PresentationPlan,
 )
 
 RefPresentation = Literal["typed", "legacy_count", "legacy_percent"]
@@ -364,14 +365,116 @@ def compile_report(
     charts = [ChartSpec(chart_type=chart.chart_type, title="", group_series=chart.group_series,
                         claim_refs=[position(ref, "chart evidence_refs") for ref in chart.evidence_refs])
               for chart in draft.charts]
+    presentation_plan = _compile_presentation_plan(
+        draft.presentation_plan,
+        compiled_obligations=compiled_by_id,
+        chart_count=len(charts),
+        limitation_count=len(draft.material_limitations),
+        report_markdown=draft.final_report_markdown,
+        position=position,
+    )
     return AnalystOutput(
         claims=claims, obligations=compiled_obligations, charts=charts,
+        presentation_plan=presentation_plan,
         final_report_markdown=resolve(draft.final_report_markdown, "final_report_markdown"),
         hypothesis_validation=resolve(draft.hypothesis_validation, "hypothesis_validation"),
         material_limitations=[resolve(text, "material_limitations") for text in draft.material_limitations],
         unsupported_claims=draft.unsupported_claims, validation_notes=draft.validation_notes,
         join_limitations=ledger.join_limitations(), population_limitations=ledger.population_limitations(),
         numeric_limitations=ledger.mandatory_numeric_limitations(),
+    )
+
+
+def _compile_presentation_plan(
+    plan: DraftPresentationPlan | None,
+    *,
+    compiled_obligations: Mapping[str, ObligationResponse],
+    chart_count: int,
+    limitation_count: int,
+    report_markdown: str,
+    position,
+) -> PresentationPlan | None:
+    if plan is None:
+        return None
+    valid_ob_ids = set(compiled_obligations)
+    if plan.lead_obligation_id is not None and plan.lead_obligation_id not in valid_ob_ids:
+        raise CompilationError(f"presentation_plan.lead_obligation_id {plan.lead_obligation_id!r} is not a compiled obligation.")
+    seen_supporting: set[str] = set()
+    for ob_id in plan.supporting_obligation_ids:
+        if ob_id not in valid_ob_ids:
+            raise CompilationError(f"presentation_plan.supporting_obligation_ids contains unknown obligation {ob_id!r}.")
+        if ob_id == plan.lead_obligation_id:
+            raise CompilationError(f"presentation_plan.supporting_obligation_ids must not repeat lead_obligation_id {ob_id!r}.")
+        if ob_id in seen_supporting:
+            raise CompilationError(f"presentation_plan.supporting_obligation_ids contains duplicate obligation {ob_id!r}.")
+        seen_supporting.add(ob_id)
+
+    used_charts: set[int] = set()
+    if plan.lead_chart_index is not None:
+        if plan.lead_chart_index < 1 or plan.lead_chart_index > chart_count:
+            raise CompilationError("presentation_plan.lead_chart_index is out of range for charts.")
+        used_charts.add(plan.lead_chart_index)
+    compiled_ob_charts: dict[str, int] = {}
+    for ob_id, c_idx in plan.obligation_chart_indices.items():
+        if ob_id not in valid_ob_ids:
+            raise CompilationError(f"presentation_plan.obligation_chart_indices references unknown obligation {ob_id!r}.")
+        if ob_id == plan.lead_obligation_id and plan.lead_chart_index is not None:
+            raise CompilationError("presentation_plan assigns charts to the lead obligation in both lead_chart_index and obligation_chart_indices.")
+        if c_idx < 1 or c_idx > chart_count:
+            raise CompilationError(f"presentation_plan.obligation_chart_indices[{ob_id!r}] is out of range for charts.")
+        if c_idx in used_charts:
+            raise CompilationError(f"presentation_plan assigns chart {c_idx} to multiple slides.")
+        used_charts.add(c_idx)
+        compiled_ob_charts[ob_id] = c_idx
+
+    if len(set(plan.lead_table_refs)) != len(plan.lead_table_refs):
+        raise CompilationError("presentation_plan.lead_table_refs must be distinct.")
+    lead_table_claim_refs = [position(ref, "presentation_plan.lead_table_refs") for ref in plan.lead_table_refs]
+
+    compiled_ob_tables: dict[str, list[int]] = {}
+    for ob_id, refs in plan.obligation_table_refs.items():
+        if ob_id not in valid_ob_ids:
+            raise CompilationError(f"presentation_plan.obligation_table_refs references unknown obligation {ob_id!r}.")
+        if not refs:
+            raise CompilationError(f"presentation_plan.obligation_table_refs[{ob_id!r}] cannot be empty.")
+        if len(set(refs)) != len(refs):
+            raise CompilationError(f"presentation_plan.obligation_table_refs[{ob_id!r}] must be distinct.")
+        compiled_ob_tables[ob_id] = [position(ref, f"presentation_plan.obligation_table_refs[{ob_id}]") for ref in refs]
+
+    if plan.next_step_line_index is not None:
+        lines = report_markdown.splitlines()
+        if plan.next_step_line_index < 1 or plan.next_step_line_index > len(lines):
+            raise CompilationError("presentation_plan.next_step_line_index is out of range for final_report_markdown.")
+        chosen = lines[plan.next_step_line_index - 1].strip()
+        if not chosen or chosen.startswith("#"):
+            raise CompilationError("presentation_plan.next_step_line_index must reference a non-empty, non-heading reviewed line.")
+
+    if len(set(plan.lead_limitation_indices)) != len(plan.lead_limitation_indices):
+        raise CompilationError("presentation_plan.lead_limitation_indices must be distinct.")
+    for idx in plan.lead_limitation_indices:
+        if idx < 1 or idx > limitation_count:
+            raise CompilationError("presentation_plan.lead_limitation_indices contains an out-of-range index.")
+    compiled_ob_limits: dict[str, list[int]] = {}
+    for ob_id, indices in plan.obligation_limitation_indices.items():
+        if ob_id not in valid_ob_ids:
+            raise CompilationError(f"presentation_plan.obligation_limitation_indices references unknown obligation {ob_id!r}.")
+        if len(set(indices)) != len(indices):
+            raise CompilationError(f"presentation_plan.obligation_limitation_indices[{ob_id!r}] must be distinct.")
+        for idx in indices:
+            if idx < 1 or idx > limitation_count:
+                raise CompilationError(f"presentation_plan.obligation_limitation_indices[{ob_id!r}] contains an out-of-range index.")
+        compiled_ob_limits[ob_id] = list(indices)
+
+    return PresentationPlan(
+        lead_obligation_id=plan.lead_obligation_id,
+        supporting_obligation_ids=list(plan.supporting_obligation_ids),
+        lead_chart_index=plan.lead_chart_index,
+        obligation_chart_indices=compiled_ob_charts,
+        lead_table_claim_refs=lead_table_claim_refs,
+        obligation_table_claim_refs=compiled_ob_tables,
+        next_step_line_index=plan.next_step_line_index,
+        lead_limitation_indices=list(plan.lead_limitation_indices),
+        obligation_limitation_indices=compiled_ob_limits,
     )
 
 
@@ -691,6 +794,41 @@ def diagnose_draft(
                 isinstance(cl, ScalarClaim) and cl.spec.method == "ratio_of_sums" for cl in resolved_claims
             ):
                 add("charts", f"{chart_label} is invalid: Ratios are not additive parts of a whole.")
+
+    if draft.presentation_plan is not None:
+        plan = draft.presentation_plan
+        valid_ids = set(seen_ob_ids) & set(expected_obligations)
+        if plan.lead_obligation_id is not None and plan.lead_obligation_id not in valid_ids:
+            add("obligations", f"presentation_plan.lead_obligation_id {plan.lead_obligation_id!r} is not a compiled obligation.")
+        for ob_id in plan.supporting_obligation_ids:
+            if ob_id not in valid_ids or ob_id == plan.lead_obligation_id:
+                add("obligations", f"presentation_plan.supporting_obligation_ids entry {ob_id!r} is invalid.")
+        if plan.lead_chart_index is not None and not (1 <= plan.lead_chart_index <= len(draft.charts)):
+            add("charts", "presentation_plan.lead_chart_index is out of range for charts.")
+        for ob_id, c_idx in plan.obligation_chart_indices.items():
+            if ob_id not in valid_ids or not (1 <= c_idx <= len(draft.charts)):
+                add("charts", f"presentation_plan.obligation_chart_indices[{ob_id!r}] is invalid.")
+        for ref in plan.lead_table_refs:
+            err = ref_error(ref, "presentation_plan.lead_table_refs", in_selection=False)
+            if err:
+                add("references", err)
+        for ob_id, refs in plan.obligation_table_refs.items():
+            if ob_id not in valid_ids:
+                add("obligations", f"presentation_plan.obligation_table_refs[{ob_id!r}] references an unknown obligation.")
+            for ref in refs:
+                err = ref_error(ref, f"presentation_plan.obligation_table_refs[{ob_id}]", in_selection=False)
+                if err:
+                    add("references", err)
+        if plan.next_step_line_index is not None:
+            lines = draft.final_report_markdown.splitlines()
+            if not (1 <= plan.next_step_line_index <= len(lines)) or not lines[plan.next_step_line_index - 1].strip() or lines[plan.next_step_line_index - 1].strip().startswith("#"):
+                add("text", "presentation_plan.next_step_line_index must point to a non-empty, non-heading line in final_report_markdown.")
+        for idx in plan.lead_limitation_indices:
+            if not (1 <= idx <= len(draft.material_limitations)):
+                add("text", "presentation_plan.lead_limitation_indices contains an out-of-range index.")
+        for ob_id, indices in plan.obligation_limitation_indices.items():
+            if ob_id not in valid_ids or any(not (1 <= idx <= len(draft.material_limitations)) for idx in indices):
+                add("text", f"presentation_plan.obligation_limitation_indices[{ob_id!r}] is invalid.")
 
     if missing_from_sel_fields:
         for field in missing_from_sel_fields:

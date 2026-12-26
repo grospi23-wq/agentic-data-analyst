@@ -1,30 +1,62 @@
 """
 pptx_renderer.py
 ----------------
-Bulletproof Executive PPTX Renderer for Agentic Data Analyst.
-Final Version: Integrated Auto-Scaling and Overflow Protection.
+Editable 16:9 Executive PPTX Renderer and Read-Back Validator for Agentic Data Analyst.
+Renders clean, high-contrast executive slides with native PowerPoint charts, native tables,
+and validated speaker notes, then verifies every rendered text frame, table cell, chart cache,
+embedded workbook, and speaker note after re-opening the staged file.
 """
 
 from contextlib import contextmanager
 from io import BytesIO
+from pathlib import Path
 import re
+from typing import Optional
 
 from openpyxl import load_workbook
 from pptx import Presentation
-from pptx.util import Inches, Pt
-from pptx.dml.color import RGBColor
-from pptx.enum.text import PP_ALIGN, MSO_ANCHOR
 from pptx.chart.data import CategoryChartData
 from pptx.chart.xlsx import CategoryWorkbookWriter
+from pptx.dml.color import RGBColor
 from pptx.enum.chart import XL_CHART_TYPE, XL_LEGEND_POSITION
 from pptx.enum.shapes import MSO_SHAPE, MSO_SHAPE_TYPE
-from pathlib import Path
-from typing import Optional
+from pptx.enum.text import MSO_ANCHOR, PP_ALIGN
+from pptx.util import Inches, Pt
 from xlsxwriter import Workbook
 
-from schema import PresentationSpec, SlideContent
+from schema import PresentationSpec, SlideContent, TableSpec
 
 _UNSUPPORTED_TEXT = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\r]")
+
+# --- High-Contrast Executive Light Palette ---
+COLORS = {
+    "BG": RGBColor(0xF8, 0xFA, 0xF9),
+    "INK": RGBColor(0x0F, 0x29, 0x37),
+    "BODY": RGBColor(0x33, 0x4E, 0x5E),
+    "MUTED": RGBColor(0x5B, 0x70, 0x80),
+    "TEAL": RGBColor(0x0D, 0x7A, 0x6F),
+    "BLUE": RGBColor(0x25, 0x63, 0xEB),
+    "BANNER_BG": RGBColor(0x0F, 0x29, 0x37),
+    "BANNER_TAG": RGBColor(0x5E, 0xEA, 0xD4),
+    "BANNER_TEXT": RGBColor(0xFF, 0xFF, 0xFF),
+    "CARD_BG": RGBColor(0xEE, 0xF3, 0xF2),
+    "CAVEAT_BG": RGBColor(0xFD, 0xF8, 0xEC),
+    "CAVEAT_ACCENT": RGBColor(0xB4, 0x53, 0x09),
+    "RULE": RGBColor(0xCB, 0xD5, 0xE1),
+    "WHITE": RGBColor(0xFF, 0xFF, 0xFF),
+    "RED": RGBColor(0xB9, 0x1C, 0x1C),
+    "GREEN": RGBColor(0x0D, 0x7A, 0x6F),
+}
+
+CHART_TYPES = {
+    "bar": XL_CHART_TYPE.BAR_CLUSTERED,
+    "line": XL_CHART_TYPE.LINE,
+    "pie": XL_CHART_TYPE.PIE,
+}
+
+W = Inches(13.333)
+H = Inches(7.5)
+FONT_NAME = "Segoe UI"
 
 
 def _validate_text(value: str, label: str, *, allow_empty: bool = False) -> str:
@@ -58,7 +90,7 @@ class _LiteralWorkbookWriter(CategoryWorkbookWriter):
         workbook.close()
 
     def _write_cat_column(self, worksheet, col, level, num_format):
-        worksheet.set_column(col, col, 10)
+        worksheet.set_column(col, col, 18)
         for off, name in level:
             worksheet.write_string(off + 1, col, str(name), num_format)
 
@@ -76,73 +108,99 @@ class _LiteralCategoryChartData(CategoryChartData):
     def _workbook_writer(self):
         return _LiteralWorkbookWriter(self)
 
-# --- High-End Executive Palette ---
-COLORS = {
-    "BG": RGBColor(0x0A, 0x19, 0x2F),         
-    "ACCENT": RGBColor(0x64, 0xFF, 0xDA),     
-    "TEXT_MAIN": RGBColor(0xCC, 0xD6, 0xF6),  
-    "TEXT_BOLD": RGBColor(0xFF, 0xFF, 0xFF),  
-    "BOX_BG": RGBColor(0x11, 0x22, 0x40),     
-    "GREEN": RGBColor(0x10, 0xB9, 0x81),      
-    "RED": RGBColor(0xF4, 0x3F, 0x5E),        
-    "GRAY": RGBColor(0x4B, 0x55, 0x63)        
-}
 
-CHART_TYPES = {
-    "bar": XL_CHART_TYPE.COLUMN_CLUSTERED,
-    "line": XL_CHART_TYPE.LINE,
-    "pie": XL_CHART_TYPE.PIE
-}
-
-W = Inches(13.33)
-H = Inches(7.5)
-
-def _set_dark_bg(slide):
+def _set_light_bg(slide) -> None:
     slide.background.fill.solid()
     slide.background.fill.fore_color.rgb = COLORS["BG"]
 
-def _apply_text_style(tf, size: int, color: RGBColor, bold: bool = False, align=PP_ALIGN.LEFT, auto_size=False):
-    """Systematic font application with overflow protection."""
-    if auto_size:
-        tf.word_wrap = True
-    
+
+def _apply_text_style(
+    tf,
+    size: int,
+    color: RGBColor,
+    *,
+    bold: bool = False,
+    align=PP_ALIGN.LEFT,
+    wrap: bool = True,
+) -> None:
+    tf.word_wrap = wrap
     for paragraph in tf.paragraphs:
         paragraph.alignment = align
         for run in paragraph.runs:
-            run.font.name = "Segoe UI"
+            run.font.name = FONT_NAME
             run.font.size = Pt(size)
             run.font.bold = bold
             run.font.color.rgb = color
 
-def _add_executive_footer(slide, page_num: int):
-    tag_box = slide.shapes.add_textbox(Inches(0.5), H - Inches(0.5), Inches(4), Inches(0.3))
-    tag_box.text_frame.text = "STRATEGIC ANALYSIS | CONFIDENTIAL"
-    _apply_text_style(tag_box.text_frame, 10, COLORS["GRAY"])
-    
-    num_box = slide.shapes.add_textbox(W - Inches(1.5), H - Inches(0.5), Inches(1), Inches(0.3))
-    num_box.text_frame.text = f"PAGE {page_num}"
-    _apply_text_style(num_box.text_frame, 10, COLORS["GRAY"], align=PP_ALIGN.RIGHT)
 
-def _add_accent_header(slide, title_text: str, color: Optional[RGBColor] = None):
-    accent_color = color if color else COLORS["ACCENT"]
-    bar = slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, 0, 0, W, Inches(0.06))
-    bar.fill.solid()
-    bar.fill.fore_color.rgb = accent_color
-    bar.line.fill.background()
-    
-    # Title Protection Logic: Dynamic font size based on length
-    font_size = 34
-    if len(title_text) > 40: font_size = 28
-    if len(title_text) > 60: font_size = 24
+def _add_rect(slide, x, y, cx, cy, fill_color: RGBColor):
+    shape = slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, x, y, cx, cy)
+    shape.fill.solid()
+    shape.fill.fore_color.rgb = fill_color
+    shape.line.fill.background()
+    return shape
 
-    title_box = slide.shapes.add_textbox(Inches(0.5), Inches(0.4), W - Inches(1.5), Inches(1))
-    tf = title_box.text_frame
-    tf.word_wrap = True
-    _set_single_paragraph_text(tf, _validate_text(title_text, "slide title"))
-    _apply_text_style(tf, font_size, COLORS["TEXT_BOLD"], bold=True)
+
+def _add_executive_header(
+    slide,
+    title_text: str,
+    *,
+    kicker: str = "",
+    subtitle: str = "",
+    accent: Optional[RGBColor] = None,
+) -> float:
+    """Render clean kicker, prominent headline (30-34 pt scaling down safely), and optional subtitle.
+
+    Returns the vertical y offset (in inches) where the main content area begins.
+    """
+    accent_color = accent or COLORS["TEAL"]
+    if kicker:
+        _add_rect(slide, Inches(0.6), Inches(0.36), Inches(0.08), Inches(0.24), accent_color)
+        k_box = slide.shapes.add_textbox(Inches(0.78), Inches(0.31), Inches(11.95), Inches(0.32))
+        _set_single_paragraph_text(k_box.text_frame, _validate_text(kicker, "slide kicker"))
+        _apply_text_style(k_box.text_frame, 11, accent_color, bold=True)
+        title_y = 0.68
+    else:
+        _add_rect(slide, 0, 0, W, Inches(0.06), accent_color)
+        title_y = 0.40
+
+    validated_title = _validate_text(title_text, "slide title")
+    font_size = 32
+    if len(validated_title) > 58:
+        font_size = 28
+    if len(validated_title) > 105:
+        font_size = 24
+    title_h = 0.96 if len(validated_title) > 58 else 0.78
+
+    title_box = slide.shapes.add_textbox(Inches(0.6), Inches(title_y), Inches(12.13), Inches(title_h))
+    _set_single_paragraph_text(title_box.text_frame, validated_title)
+    _apply_text_style(title_box.text_frame, font_size, COLORS["INK"], bold=True)
+
+    next_y = title_y + title_h + 0.08
+    if subtitle:
+        validated_sub = _validate_text(subtitle, "slide subtitle")
+        sub_size = 18 if len(validated_sub) <= 125 else 16
+        sub_h = 0.62 if len(validated_sub) <= 125 else 0.76
+        sub_box = slide.shapes.add_textbox(Inches(0.6), Inches(next_y), Inches(12.13), Inches(sub_h))
+        _set_single_paragraph_text(sub_box.text_frame, validated_sub)
+        _apply_text_style(sub_box.text_frame, sub_size, COLORS["BODY"])
+        next_y += sub_h + 0.14
+    return next_y
+
+
+def _add_executive_footer(slide, deck_title: str, page_num: int, total_pages: int) -> None:
+    _add_rect(slide, Inches(0.6), Inches(6.88), Inches(12.13), Inches(0.015), COLORS["RULE"])
+    left_box = slide.shapes.add_textbox(Inches(0.6), Inches(6.96), Inches(10.0), Inches(0.32))
+    _set_single_paragraph_text(left_box.text_frame, _validate_text(deck_title, "presentation title"))
+    _apply_text_style(left_box.text_frame, 11, COLORS["MUTED"])
+
+    right_box = slide.shapes.add_textbox(Inches(11.1), Inches(6.96), Inches(1.63), Inches(0.32))
+    _set_single_paragraph_text(right_box.text_frame, f"{page_num:02d} / {total_pages:02d}")
+    _apply_text_style(right_box.text_frame, 11, COLORS["TEAL"], bold=True, align=PP_ALIGN.RIGHT)
+
 
 def _add_native_chart(slide, chart_spec, x, y, cx, cy):
-    """Injects a native, editable PowerPoint chart customized for the dark theme."""
+    """Inject an editable native PowerPoint chart with legible >=16 pt labels and literal workbook safety."""
     series_title = _validate_text(chart_spec.title, "chart title")
     if not chart_spec.data_points or len(chart_spec.data_points) > 7:
         raise ValueError("A chart requires between one and seven data points.")
@@ -158,149 +216,326 @@ def _add_native_chart(slide, chart_spec, x, y, cx, cy):
         CHART_TYPES[chart_spec.chart_type], x, y, cx, cy, chart_data
     )
     chart = graphic_frame.chart
+    chart.font.name = FONT_NAME
+    chart.font.size = Pt(16)
+    chart.font.color.rgb = COLORS["INK"]
 
-    # Dark theme styling for the chart text
-    chart.font.color.rgb = COLORS["TEXT_MAIN"]
-    if chart.has_legend:
+    plot = chart.plots[0]
+    plot.has_data_labels = True
+    data_labels = plot.data_labels
+    data_labels.font.name = FONT_NAME
+    data_labels.font.size = Pt(16)
+    data_labels.font.bold = True
+    data_labels.font.color.rgb = COLORS["INK"]
+    value_format = _validate_text(chart_spec.value_format, "chart value format", allow_empty=True)
+    if value_format:
+        data_labels.number_format = value_format
+        data_labels.number_format_is_linked = False
+
+    if chart_spec.chart_type == "bar":
+        chart.has_legend = False
+        series = chart.series[0]
+        series.format.fill.solid()
+        series.format.fill.fore_color.rgb = COLORS["TEAL"]
+        cat_axis = chart.category_axis
+        cat_axis.reverse_order = True
+        cat_axis.tick_labels.font.name = FONT_NAME
+        cat_axis.tick_labels.font.size = Pt(16)
+        cat_axis.tick_labels.font.color.rgb = COLORS["INK"]
+        val_axis = chart.value_axis
+        val_axis.tick_labels.font.name = FONT_NAME
+        val_axis.tick_labels.font.size = Pt(14)
+        val_axis.tick_labels.font.color.rgb = COLORS["MUTED"]
+        if value_format:
+            val_axis.tick_labels.number_format = value_format
+            val_axis.tick_labels.number_format_is_linked = False
+    elif chart_spec.chart_type == "line":
+        chart.has_legend = False
+        series = chart.series[0]
+        series.format.line.color.rgb = COLORS["BLUE"]
+        series.format.line.width = Pt(2.75)
+        chart.category_axis.tick_labels.font.name = FONT_NAME
+        chart.category_axis.tick_labels.font.size = Pt(15)
+        chart.category_axis.tick_labels.font.color.rgb = COLORS["INK"]
+        chart.value_axis.tick_labels.font.name = FONT_NAME
+        chart.value_axis.tick_labels.font.size = Pt(14)
+        chart.value_axis.tick_labels.font.color.rgb = COLORS["MUTED"]
+        if value_format:
+            chart.value_axis.tick_labels.number_format = value_format
+            chart.value_axis.tick_labels.number_format_is_linked = False
+    else:
+        chart.has_legend = True
         chart.legend.position = XL_LEGEND_POSITION.BOTTOM
         chart.legend.include_in_layout = False
-        chart.legend.font.color.rgb = COLORS["TEXT_MAIN"]
+        chart.legend.font.name = FONT_NAME
+        chart.legend.font.size = Pt(16)
+        chart.legend.font.color.rgb = COLORS["INK"]
 
     return chart
 
-def _populate_title_slide(slide, spec: PresentationSpec):
-    
-    _set_dark_bg(slide)
-    
-    # Cinematic line
-    line = slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, W/2 - Inches(1), H/2 - Inches(1.5), Inches(2), Inches(0.04))
-    line.fill.solid()
-    line.fill.fore_color.rgb = COLORS["ACCENT"]
-    line.line.fill.background()
-    
-    # Title Scaling for long titles
-    main_title = _validate_text(spec.deck_title, "presentation title").upper()
-    subtitle_text = _validate_text(spec.subtitle, "presentation subtitle", allow_empty=True)
-    title_font_size = 52
-    if len(main_title) > 30: title_font_size = 42
-    if len(main_title) > 50: title_font_size = 32
 
-    title_box = slide.shapes.add_textbox(Inches(0.5), H/2 - Inches(1), W - Inches(1), Inches(2))
-    tf = title_box.text_frame
-    _set_single_paragraph_text(tf, main_title)
-    _apply_text_style(tf, title_font_size, COLORS["ACCENT"], bold=True, align=PP_ALIGN.CENTER, auto_size=True)
-    
-    sub_box = slide.shapes.add_textbox(Inches(1), H/2 + Inches(1.2), W - Inches(2), Inches(0.8))
-    tf_sub = sub_box.text_frame
-    _set_single_paragraph_text(tf_sub, f"{subtitle_text} | EXECUTIVE SUMMARY")
-    _apply_text_style(tf_sub, 20, COLORS["TEXT_MAIN"], align=PP_ALIGN.CENTER, auto_size=True)
+def _add_native_table(slide, table_spec: TableSpec, x: float, y: float, cx: float, cy: float) -> None:
+    """Render a verified, editable native PowerPoint table with crisp executive styling."""
+    caption = _validate_text(table_spec.caption, "table caption")
+    cap_box = slide.shapes.add_textbox(Inches(x), Inches(y), Inches(cx), Inches(0.34))
+    _set_single_paragraph_text(cap_box.text_frame, caption)
+    _apply_text_style(cap_box.text_frame, 14, COLORS["MUTED"], bold=True)
 
-def _render_finding_slide(slide, slide_spec: SlideContent, page_num: int):
+    headers = [_validate_text(h, "table header") for h in table_spec.headers]
+    body_rows = [[_validate_text(c, "table cell") for c in row] for row in table_spec.rows]
+    n_rows = 1 + len(body_rows)
+    n_cols = len(headers)
+    if any(len(row) != n_cols for row in body_rows):
+        raise ValueError("Table rows must match the header column count.")
 
-    _add_executive_footer(slide, page_num)
-    
-    # Check if a chart was generated
-    has_chart = getattr(slide_spec, "chart", None) is not None
-    
-    if slide_spec.metric_callout:
-        callout_text = _validate_text(slide_spec.metric_callout, "metric callout")
-        # Dynamic placement: shorter and higher if a chart is sharing the right side
-        box_y = Inches(1.2) if has_chart else Inches(1.5)
-        box_h = Inches(1.5) if has_chart else Inches(2.2)
-        
-        box = slide.shapes.add_shape(MSO_SHAPE.ROUNDED_RECTANGLE, W - Inches(4.2), box_y, Inches(3.8), box_h)
-        box.fill.solid()
-        box.fill.fore_color.rgb = COLORS["BOX_BG"]
-        box.line.color.rgb = COLORS["ACCENT"]
-        box.line.width = Pt(1.5)
-        
-        tf = box.text_frame
-        tf.word_wrap = True
-        _set_single_paragraph_text(tf, callout_text)
-        # Callout Font Scaling
-        c_font_size = 32
-        if len(callout_text) > 30: c_font_size = 24
-        if len(callout_text) > 50: c_font_size = 18
-        
-        _apply_text_style(tf, c_font_size, COLORS["ACCENT"], bold=True, align=PP_ALIGN.CENTER)
+    table_y = y + 0.38
+    footnote_reserve = 0.42 if table_spec.footnote else 0.0
+    table_h = max(1.2, min(cy - 0.42 - footnote_reserve, 0.52 * n_rows + 0.12))
+    table_shape = slide.shapes.add_table(n_rows, n_cols, Inches(x), Inches(table_y), Inches(cx), Inches(table_h))
+    table = table_shape.table
 
-    if has_chart:
-        # Dynamic placement: below the callout, or taking the full right space
-        chart_y = Inches(2.9) if slide_spec.metric_callout else Inches(1.5)
-        chart_h = Inches(3.8) if slide_spec.metric_callout else Inches(5.0)
-        _add_native_chart(
-            slide, 
-            slide_spec.chart, 
-            x=W - Inches(4.5), 
-            y=chart_y, 
-            cx=Inches(4.2), 
-            cy=chart_h
+    # Proportional column widths based on max text length per column (bounded cleanly).
+    weights = []
+    for col_i in range(n_cols):
+        max_len = max([len(headers[col_i]), *(len(r[col_i]) for r in body_rows)])
+        weights.append(max(8, min(max_len, 42)))
+    total_w = sum(weights)
+    for col_i, w in enumerate(weights):
+        table.columns[col_i].width = Inches(cx * (w / total_w))
+
+    cell_font = 16 if len(body_rows) <= 5 else 14
+    highlight_set = set(table_spec.highlight_rows)
+
+    for col_i, h_text in enumerate(headers):
+        cell = table.cell(0, col_i)
+        cell.vertical_anchor = MSO_ANCHOR.MIDDLE
+        cell.fill.solid()
+        cell.fill.fore_color.rgb = COLORS["INK"]
+        _set_single_paragraph_text(cell.text_frame, h_text)
+        _apply_text_style(
+            cell.text_frame, cell_font, COLORS["WHITE"], bold=True,
+            align=PP_ALIGN.LEFT if col_i == 0 else PP_ALIGN.CENTER,
         )
 
-    # Core Body with wrap protection (Left side)
-    body_box = slide.shapes.add_textbox(Inches(0.6), Inches(1.6), Inches(8.0), Inches(5.2))
+    for row_i, row in enumerate(body_rows):
+        is_highlight = row_i in highlight_set
+        bg_color = COLORS["CARD_BG"] if (is_highlight or row_i % 2 == 1) else COLORS["WHITE"]
+        for col_i, val in enumerate(row):
+            cell = table.cell(row_i + 1, col_i)
+            cell.vertical_anchor = MSO_ANCHOR.MIDDLE
+            cell.fill.solid()
+            cell.fill.fore_color.rgb = bg_color
+            _set_single_paragraph_text(cell.text_frame, val)
+            _apply_text_style(
+                cell.text_frame, cell_font, COLORS["INK"],
+                bold=(is_highlight or col_i == 0),
+                align=PP_ALIGN.LEFT if col_i == 0 else PP_ALIGN.CENTER,
+            )
+
+    if table_spec.footnote:
+        fn_text = _validate_text(table_spec.footnote, "table footnote")
+        fn_box = slide.shapes.add_textbox(Inches(x), Inches(table_y + table_h + 0.08), Inches(cx), Inches(0.36))
+        _set_single_paragraph_text(fn_box.text_frame, fn_text)
+        _apply_text_style(fn_box.text_frame, 12, COLORS["MUTED"])
+
+
+def _add_bottom_bands(slide, slide_spec: SlideContent) -> float:
+    """Render optional next-step banner and/or scoped caveats above the footer.
+
+    Returns the maximum bottom y (in inches) available to the main content zone.
+    """
+    bottom_y = 6.72
+    if slide_spec.next_step:
+        banner_h = 0.74
+        banner_y = bottom_y - banner_h
+        _add_rect(slide, Inches(0.6), Inches(banner_y), Inches(12.13), Inches(banner_h), COLORS["BANNER_BG"])
+        tag_box = slide.shapes.add_textbox(Inches(0.84), Inches(banner_y + 0.18), Inches(1.6), Inches(0.36))
+        _set_single_paragraph_text(tag_box.text_frame, "NEXT STEP")
+        _apply_text_style(tag_box.text_frame, 12, COLORS["BANNER_TAG"], bold=True)
+
+        step_text = _validate_text(slide_spec.next_step, "next step")
+        step_size = 17 if len(step_text) <= 95 else 15
+        step_box = slide.shapes.add_textbox(Inches(2.45), Inches(banner_y + 0.11), Inches(10.05), Inches(banner_h - 0.18))
+        _set_single_paragraph_text(step_box.text_frame, step_text)
+        _apply_text_style(step_box.text_frame, step_size, COLORS["BANNER_TEXT"], bold=True)
+        bottom_y = banner_y - 0.14
+
+    if slide_spec.caveats:
+        caveat_lines = [_validate_text(c, "scoped caveat") for c in slide_spec.caveats]
+        total_chars = sum(len(c) for c in caveat_lines)
+        cav_h = 0.64 if (len(caveat_lines) == 1 and total_chars <= 110) else 0.92
+        cav_y = bottom_y - cav_h
+        _add_rect(slide, Inches(0.6), Inches(cav_y), Inches(12.13), Inches(cav_h), COLORS["CAVEAT_BG"])
+        _add_rect(slide, Inches(0.6), Inches(cav_y), Inches(0.08), Inches(cav_h), COLORS["CAVEAT_ACCENT"])
+        cav_box = slide.shapes.add_textbox(Inches(0.82), Inches(cav_y + 0.08), Inches(11.75), Inches(cav_h - 0.14))
+        tf = cav_box.text_frame
+        tf.word_wrap = True
+        cav_size = 15 if total_chars <= 170 else 13
+        for idx, line in enumerate(caveat_lines):
+            p = tf.paragraphs[0] if idx == 0 else tf.add_paragraph()
+            p.text = line
+            p.space_after = Pt(4)
+        _apply_text_style(tf, cav_size, COLORS["INK"])
+        bottom_y = cav_y - 0.14
+
+    return bottom_y
+
+
+def _render_executive_slide(slide, spec: PresentationSpec, slide_spec: SlideContent, page_num: int, total_pages: int) -> None:
+    _set_light_bg(slide)
+    accent = COLORS["CAVEAT_ACCENT"] if slide_spec.slide_type == "scope" else COLORS["TEAL"]
+    content_top = _add_executive_header(
+        slide,
+        slide_spec.title,
+        kicker=slide_spec.kicker,
+        subtitle=slide_spec.subtitle,
+        accent=accent,
+    )
+    _add_executive_footer(slide, spec.deck_title, page_num, total_pages)
+    content_bottom = _add_bottom_bands(slide, slide_spec)
+    content_h = max(1.6, content_bottom - content_top)
+
+    has_chart = slide_spec.chart is not None
+    has_table = slide_spec.table is not None
+
+    if has_chart:
+        has_panel = bool(slide_spec.callout_heading or slide_spec.callout_bullets)
+        chart_w = 7.45 if has_panel else 12.13
+        _add_native_chart(
+            slide,
+            slide_spec.chart,
+            x=Inches(0.6),
+            y=Inches(content_top),
+            cx=Inches(chart_w),
+            cy=Inches(content_h),
+        )
+        if has_panel:
+            _add_rect(slide, Inches(8.26), Inches(content_top + 0.06), Inches(0.015), Inches(content_h - 0.12), COLORS["RULE"])
+            panel_y = content_top
+            if slide_spec.callout_heading:
+                h_box = slide.shapes.add_textbox(Inches(8.50), Inches(panel_y), Inches(4.23), Inches(0.40))
+                _set_single_paragraph_text(h_box.text_frame, _validate_text(slide_spec.callout_heading, "callout heading"))
+                _apply_text_style(h_box.text_frame, 18, COLORS["INK"], bold=True)
+                panel_y += 0.44
+            if slide_spec.callout_bullets:
+                p_box = slide.shapes.add_textbox(Inches(8.50), Inches(panel_y), Inches(4.23), Inches(max(1.0, content_bottom - panel_y)))
+                tf = p_box.text_frame
+                tf.word_wrap = True
+                total_chars = sum(len(b) for b in slide_spec.callout_bullets)
+                b_size = 18 if total_chars <= 220 else (16 if total_chars <= 380 else 14)
+                for idx, bullet in enumerate(slide_spec.callout_bullets):
+                    p = tf.paragraphs[0] if idx == 0 else tf.add_paragraph()
+                    p.text = _validate_text(bullet, "callout text", allow_empty=True)
+                    p.space_after = Pt(12)
+                _apply_text_style(tf, b_size, COLORS["BODY"])
+    elif has_table:
+        assert slide_spec.table is not None
+        _add_native_table(slide, slide_spec.table, 0.6, content_top, 12.13, content_h)
+        if slide_spec.body_bullets:
+            # Rarely present alongside a table; render compactly only if needed.
+            extra_y = min(content_bottom - 0.55, content_top + 0.38 + 0.56 * (1 + len(slide_spec.table.rows)) + 0.18)
+            if extra_y < content_bottom - 0.35:
+                box = slide.shapes.add_textbox(Inches(0.6), Inches(extra_y), Inches(12.13), Inches(content_bottom - extra_y))
+                tf = box.text_frame
+                tf.word_wrap = True
+                for idx, bullet in enumerate(slide_spec.body_bullets):
+                    p = tf.paragraphs[0] if idx == 0 else tf.add_paragraph()
+                    p.text = f"•  {_validate_text(bullet, 'slide body text', allow_empty=True)}"
+                    p.space_after = Pt(6)
+                _apply_text_style(tf, 15, COLORS["BODY"])
+    elif slide_spec.body_bullets:
+        body_box = slide.shapes.add_textbox(Inches(0.6), Inches(content_top), Inches(12.13), Inches(content_h))
+        tf = body_box.text_frame
+        tf.word_wrap = True
+        total_chars = sum(len(b) for b in slide_spec.body_bullets)
+        b_size = 19 if (len(slide_spec.body_bullets) <= 4 and total_chars <= 380) else (16 if total_chars <= 700 else 14)
+        for idx, bullet in enumerate(slide_spec.body_bullets):
+            p = tf.paragraphs[0] if idx == 0 else tf.add_paragraph()
+            p.text = f"•  {_validate_text(bullet, 'slide body text', allow_empty=True)}"
+            p.space_after = Pt(12)
+        _apply_text_style(tf, b_size, COLORS["BODY"])
+
+
+# --- Legacy Slide Renderers (preserved for direct SlideContent unit tests) ---
+
+def _populate_legacy_title_slide(slide, spec: PresentationSpec) -> None:
+    _set_light_bg(slide)
+    _add_rect(slide, W / 2 - Inches(1), H / 2 - Inches(1.5), Inches(2), Inches(0.05), COLORS["TEAL"])
+    main_title = _validate_text(spec.deck_title, "presentation title").upper()
+    subtitle_text = _validate_text(spec.subtitle, "presentation subtitle", allow_empty=True)
+    title_font_size = 44 if len(main_title) <= 30 else (36 if len(main_title) <= 50 else 30)
+
+    title_box = slide.shapes.add_textbox(Inches(0.6), H / 2 - Inches(1.0), W - Inches(1.2), Inches(1.8))
+    _set_single_paragraph_text(title_box.text_frame, main_title)
+    _apply_text_style(title_box.text_frame, title_font_size, COLORS["INK"], bold=True, align=PP_ALIGN.CENTER)
+
+    sub_box = slide.shapes.add_textbox(Inches(1.0), H / 2 + Inches(1.0), W - Inches(2.0), Inches(0.8))
+    _set_single_paragraph_text(sub_box.text_frame, f"{subtitle_text} | EXECUTIVE SUMMARY")
+    _apply_text_style(sub_box.text_frame, 18, COLORS["BODY"], align=PP_ALIGN.CENTER)
+
+
+def _render_legacy_finding_slide(slide, spec: PresentationSpec, slide_spec: SlideContent, page_num: int, total_pages: int) -> None:
+    _set_light_bg(slide)
+    accent = COLORS["TEAL"]
+    if slide_spec.slide_type == "hypothesis" and spec.hypothesis_verdict:
+        v = spec.hypothesis_verdict.upper()
+        if "REJECTED" in v:
+            accent = COLORS["RED"]
+        elif "CONFIRMED" in v:
+            accent = COLORS["GREEN"]
+
+    content_top = _add_executive_header(slide, slide_spec.title, accent=accent)
+    _add_executive_footer(slide, spec.deck_title, page_num, total_pages)
+    has_chart = slide_spec.chart is not None
+
+    if slide_spec.metric_callout:
+        callout_text = _validate_text(slide_spec.metric_callout, "metric callout")
+        box_y = Inches(1.35) if has_chart else Inches(1.6)
+        box_h = Inches(1.4) if has_chart else Inches(2.0)
+        box = slide.shapes.add_shape(MSO_SHAPE.ROUNDED_RECTANGLE, W - Inches(4.4), box_y, Inches(3.8), box_h)
+        box.fill.solid()
+        box.fill.fore_color.rgb = COLORS["CARD_BG"]
+        box.line.color.rgb = COLORS["TEAL"]
+        box.line.width = Pt(1.5)
+        _set_single_paragraph_text(box.text_frame, callout_text)
+        c_size = 28 if len(callout_text) <= 30 else (22 if len(callout_text) <= 50 else 18)
+        _apply_text_style(box.text_frame, c_size, COLORS["TEAL"], bold=True, align=PP_ALIGN.CENTER)
+
+    if has_chart:
+        chart_y = Inches(2.9) if slide_spec.metric_callout else Inches(content_top)
+        chart_h = Inches(3.75) if slide_spec.metric_callout else Inches(6.65 - content_top)
+        _add_native_chart(slide, slide_spec.chart, x=W - Inches(5.8), y=chart_y, cx=Inches(5.2), cy=chart_h)
+
+    body_w = Inches(6.7) if has_chart else Inches(12.13)
+    body_box = slide.shapes.add_textbox(Inches(0.6), Inches(content_top), body_w, Inches(6.65 - content_top))
     tf = body_box.text_frame
     tf.word_wrap = True
-    
-    for i, bullet in enumerate(slide_spec.body_bullets):
+    for idx, bullet in enumerate(slide_spec.body_bullets):
         bullet_text = _validate_text(bullet, "slide body text", allow_empty=True)
-        p = tf.paragraphs[0] if i == 0 else tf.add_paragraph()
+        p = tf.paragraphs[0] if idx == 0 else tf.add_paragraph()
         p.text = f"•  {bullet_text}"
-        p.space_before = Pt(14)
-        _apply_text_style(tf, 18, COLORS["TEXT_MAIN"])
+        p.space_before = Pt(12)
+    _apply_text_style(tf, 18, COLORS["BODY"])
 
-def _render_action_plan(slide, slide_spec: SlideContent, page_num: int):
-    _set_dark_bg(slide)
-    _add_accent_header(slide, "STRATEGIC EXECUTION ROADMAP")
-    _add_executive_footer(slide, page_num)
-    
-    for i, action in enumerate(slide_spec.body_bullets[:4]):
-        top_offset = Inches(1.6 + (i * 1.35))
-        circle = slide.shapes.add_shape(MSO_SHAPE.OVAL, Inches(0.6), top_offset + Inches(0.1), Inches(0.6), Inches(0.6))
-        circle.fill.solid()
-        circle.fill.fore_color.rgb = COLORS["ACCENT"]
-        circle.line.fill.background()
-        
-        c_tf = circle.text_frame
-        c_tf.text = str(i + 1)
-        _apply_text_style(c_tf, 18, COLORS["BG"], bold=True, align=PP_ALIGN.CENTER)
-        
-        bar = slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, Inches(1.4), top_offset, Inches(11.4), Inches(0.9))
-        bar.fill.solid()
-        bar.fill.fore_color.rgb = COLORS["BOX_BG"]
-        bar.line.color.rgb = COLORS["GRAY"]
-        
-        b_tf = bar.text_frame
-        b_tf.word_wrap = True
-        b_tf.text = action
-        # Scaling for long action items
-        a_font_size = 18
-        if len(action) > 100: a_font_size = 14
-        _apply_text_style(b_tf, a_font_size, COLORS["TEXT_BOLD"], bold=True)
 
 def render_pptx(spec: PresentationSpec, output_path: str) -> Path:
+    """Render PresentationSpec to an editable 16:9 PowerPoint deck."""
+    _validate_text(spec.deck_title, "presentation title")
+    _validate_text(spec.subtitle, "presentation subtitle", allow_empty=True)
     prs = Presentation()
     prs.slide_width, prs.slide_height = W, H
+    total = len(spec.slides)
 
-    for i, slide_spec in enumerate(spec.slides):
-        page_idx = i + 1
+    for idx, slide_spec in enumerate(spec.slides, 1):
         slide = prs.slides.add_slide(prs.slide_layouts[6])
-
-        if slide_spec.slide_type == "title":
-            _populate_title_slide(slide, spec)
-        elif slide_spec.slide_type == "action_plan":
-            _render_action_plan(slide, slide_spec, page_idx)
+        if slide_spec.slide_type in {"opening", "evidence", "scope"}:
+            _render_executive_slide(slide, spec, slide_spec, idx, total)
+        elif slide_spec.slide_type == "title":
+            _populate_legacy_title_slide(slide, spec)
+        elif slide_spec.slide_type in {"finding", "hypothesis", "conclusion", "limitation"}:
+            _render_legacy_finding_slide(slide, spec, slide_spec, idx, total)
         else:
-            # For Findings, Hypothesis, Limitations, etc.
-            header_color = None
-            if slide_spec.slide_type == "hypothesis" and spec.hypothesis_verdict:
-                v = spec.hypothesis_verdict.upper()
-                if "REJECTED" in v: header_color = COLORS["RED"]
-                elif "CONFIRMED" in v: header_color = COLORS["GREEN"]
-
-            _set_dark_bg(slide)
-            _add_accent_header(slide, slide_spec.title, color=header_color)
-            _render_finding_slide(slide, slide_spec, page_idx)
+            raise ValueError(f"Unsupported slide layout: {slide_spec.slide_type!r}.")
 
         if slide_spec.speaker_notes:
             slide.notes_slide.notes_text_frame.text = _validate_text(slide_spec.speaker_notes, "speaker notes")
@@ -310,39 +545,109 @@ def render_pptx(spec: PresentationSpec, output_path: str) -> Path:
     return final_path
 
 
-def validate_rendered_pptx(path: Path, spec: PresentationSpec) -> None:
-    """Read back the staged file and compare its publication layouts with the reviewed content."""
-    deck = Presentation(str(path))
-    if len(deck.slides) != len(spec.slides):
-        raise ValueError("Rendered slide count differs from the approved layout.")
-    allowed_shapes = {MSO_SHAPE_TYPE.AUTO_SHAPE, MSO_SHAPE_TYPE.TEXT_BOX, MSO_SHAPE_TYPE.CHART}
-    for page, (slide, source) in enumerate(zip(deck.slides, spec.slides), 1):
-        if source.slide_type == "title":
-            expected = [
-                _validate_text(spec.deck_title, "presentation title").upper(),
-                f"{_validate_text(spec.subtitle, 'presentation subtitle', allow_empty=True)} | EXECUTIVE SUMMARY",
-            ]
-        elif source.slide_type in {"finding", "hypothesis", "conclusion", "limitation"}:
-            expected = [_validate_text(source.title, "slide title"), "STRATEGIC ANALYSIS | CONFIDENTIAL", f"PAGE {page}"]
-            if source.metric_callout:
-                expected.append(_validate_text(source.metric_callout, "metric callout"))
+def _expected_slide_paragraphs(spec: PresentationSpec, source: SlideContent, page: int, total: int) -> list[str]:
+    footer = [_validate_text(spec.deck_title, "presentation title"), f"{page:02d} / {total:02d}"]
+    if source.slide_type in {"opening", "evidence", "scope"}:
+        expected: list[str] = []
+        if source.kicker:
+            expected.append(_validate_text(source.kicker, "slide kicker"))
+        expected.append(_validate_text(source.title, "slide title"))
+        if source.subtitle:
+            expected.append(_validate_text(source.subtitle, "slide subtitle"))
+        expected.extend(footer)
+        if source.next_step:
+            expected.append("NEXT STEP")
+            expected.append(_validate_text(source.next_step, "next step"))
+        if source.caveats:
+            expected.extend(_validate_text(c, "scoped caveat") for c in source.caveats)
+        if source.chart is not None:
+            if source.callout_heading:
+                expected.append(_validate_text(source.callout_heading, "callout heading"))
+            expected.extend(_validate_text(b, "callout text", allow_empty=True) for b in source.callout_bullets)
+        elif source.table is not None:
+            expected.append(_validate_text(source.table.caption, "table caption"))
+            if source.table.footnote:
+                expected.append(_validate_text(source.table.footnote, "table footnote"))
+            if source.body_bullets:
+                expected.extend(
+                    f"•  {_validate_text(b, 'slide body text', allow_empty=True)}"
+                    for b in source.body_bullets
+                )
+        elif source.body_bullets:
             expected.extend(
-                f"•  {_validate_text(line, 'slide body text', allow_empty=True)}"
-                for line in source.body_bullets
+                f"•  {_validate_text(b, 'slide body text', allow_empty=True)}"
+                for b in source.body_bullets
             )
-        else:
-            raise ValueError("Unknown publication layout.")
+        return expected
+
+    if source.slide_type == "title":
+        return [
+            _validate_text(spec.deck_title, "presentation title").upper(),
+            f"{_validate_text(spec.subtitle, 'presentation subtitle', allow_empty=True)} | EXECUTIVE SUMMARY",
+        ]
+    if source.slide_type in {"finding", "hypothesis", "conclusion", "limitation"}:
+        expected = [_validate_text(source.title, "slide title"), *footer]
+        if source.metric_callout:
+            expected.append(_validate_text(source.metric_callout, "metric callout"))
+        expected.extend(
+            f"•  {_validate_text(line, 'slide body text', allow_empty=True)}"
+            for line in source.body_bullets
+        )
+        return expected
+    raise ValueError("Unknown publication layout.")
+
+
+def validate_rendered_pptx(path: Path, spec: PresentationSpec) -> None:
+    """Read back the staged file and verify every slide's text, tables, charts, workbooks, and speaker notes."""
+    deck = Presentation(str(path))
+    total = len(spec.slides)
+    if len(deck.slides) != total:
+        raise ValueError("Rendered slide count differs from the approved layout.")
+
+    for page, (slide, source) in enumerate(zip(deck.slides, spec.slides), 1):
+        expected = _expected_slide_paragraphs(spec, source, page, total)
+        allowed_shapes = {MSO_SHAPE_TYPE.AUTO_SHAPE, MSO_SHAPE_TYPE.TEXT_BOX, MSO_SHAPE_TYPE.CHART}
+        if source.table is not None:
+            allowed_shapes.add(MSO_SHAPE_TYPE.TABLE)
         if any(shape.shape_type not in allowed_shapes for shape in slide.shapes):
             raise ValueError("Unexpected content in the rendered slide.")
-        actual = [p.text for shape in slide.shapes if shape.has_text_frame
-                  for p in shape.text_frame.paragraphs if p.text]
+
+        actual = [
+            p.text
+            for shape in slide.shapes
+            if shape.has_text_frame
+            for p in shape.text_frame.paragraphs
+            if p.text
+        ]
         # Embedded newlines in single-paragraph text frames are PowerPoint soft line breaks.
         if actual != [line.replace("\n", "\v") for line in expected]:
             raise ValueError("Rendered text differs from the reviewed content.")
+
         expected_notes = _validate_text(source.speaker_notes, "speaker notes", allow_empty=True)
         notes = slide.notes_slide.notes_text_frame.text if slide.has_notes_slide else ""
         if notes != expected_notes:
             raise ValueError("Rendered speaker notes differ from the reviewed content.")
+
+        # Validate tables (must match exact TableSpec when expected, and 0 tables otherwise).
+        tables = [shape.table for shape in slide.shapes if shape.has_table]
+        if len(tables) != int(source.table is not None):
+            raise ValueError("Rendered table count differs from the approved layout.")
+        if source.table is not None:
+            tbl, = tables
+            exp_rows = [
+                [_validate_text(h, "table header").replace("\n", "\v") for h in source.table.headers],
+                *[[_validate_text(c, "table cell").replace("\n", "\v") for c in row] for row in source.table.rows],
+            ]
+            if len(tbl.rows) != len(exp_rows) or len(tbl.columns) != len(exp_rows[0]):
+                raise ValueError("Rendered table dimensions differ from the verified specification.")
+            actual_rows = [
+                [tbl.cell(r_i, c_i).text for c_i in range(len(tbl.columns))]
+                for r_i in range(len(tbl.rows))
+            ]
+            if actual_rows != exp_rows:
+                raise ValueError("Rendered table data differs from the verified specification.")
+
+        # Validate charts and embedded literal Excel workbooks.
         charts = [shape.chart for shape in slide.shapes if shape.has_chart]
         if len(charts) != int(source.chart is not None):
             raise ValueError("Rendered chart count differs from the approved layout.")
@@ -353,14 +658,19 @@ def validate_rendered_pptx(path: Path, spec: PresentationSpec) -> None:
             if not points or len(points) > 7 or any(p.value is None for p in points):
                 raise ValueError("Chart specification contains unsupported data points.")
             expected_labels = [_validate_text(p.label, "chart label") for p in points]
-            if (chart.chart_type != CHART_TYPES[source.chart.chart_type] or chart.has_title
-                    or chart._chartSpace.xpath(".//c:title | .//c:dLbl | .//c:txPr//a:t")
-                    or len(chart.plots) != 1 or len(chart.series) != 1
-                    or chart.series[0].name != series_title
-                    or [c.label for c in chart.plots[0].categories] != expected_labels
-                    or list(chart.series[0].values) != [p.value for p in points]):
+            expected_fmt = _validate_text(source.chart.value_format, "chart value format", allow_empty=True)
+            if (
+                chart.chart_type != CHART_TYPES[source.chart.chart_type]
+                or chart.has_title
+                or chart._chartSpace.xpath(".//c:title | .//c:dLbl | .//c:dLbls//c:tx | .//c:txPr//a:t")
+                or len(chart.plots) != 1
+                or len(chart.series) != 1
+                or chart.series[0].name != series_title
+                or [c.label for c in chart.plots[0].categories] != expected_labels
+                or list(chart.series[0].values) != [p.value for p in points]
+                or (expected_fmt and chart.plots[0].data_labels.number_format != expected_fmt)
+            ):
                 raise ValueError("Rendered chart differs from the checked aggregate chart.")
-            # PowerPoint also stores an editable workbook alongside the chart cache.
             part = chart.part.chart_workbook.xlsx_part
             if part is None:
                 raise ValueError("Rendered chart data workbook is missing.")
@@ -377,12 +687,14 @@ def validate_rendered_pptx(path: Path, spec: PresentationSpec) -> None:
                 if ws._hyperlinks or any(cell.hyperlink is not None for row in cells for cell in row):
                     raise ValueError("Embedded chart workbook cannot contain hyperlinks.")
                 rows = [(None, series_title), *((label, point.value) for label, point in zip(expected_labels, points))]
-                if (len(cells) != len(rows)
-                        or any(len(row) != 2 for row in cells)
-                        or any(cell.data_type in {"b", "f", "e"} for row in cells for cell in row)
-                        or cells[0][1].data_type != "s"
-                        or any(row[0].data_type != "s" or row[1].data_type != "n" for row in cells[1:])
-                        or [tuple(cell.value for cell in row) for row in cells] != rows):
+                if (
+                    len(cells) != len(rows)
+                    or any(len(row) != 2 for row in cells)
+                    or any(cell.data_type in {"b", "f", "e"} for row in cells for cell in row)
+                    or cells[0][1].data_type != "s"
+                    or any(row[0].data_type != "s" or row[1].data_type != "n" for row in cells[1:])
+                    or [tuple(cell.value for cell in row) for row in cells] != rows
+                ):
                     raise ValueError("Embedded chart data differs from the checked aggregates.")
             finally:
                 book.close()

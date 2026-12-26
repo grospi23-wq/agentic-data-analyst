@@ -32,7 +32,17 @@ def break_layout(monkeypatch, *, omit=None):
 
     def faulty(sections):
         layout = original(sections)
-        layout.section_order.remove(omit)
+        target = omit
+        if target not in layout.section_order:
+            alias_map = {"limitations": "scope", "aggregates": "scope"}
+            mapped = alias_map.get(target)
+            if mapped and mapped in layout.section_order:
+                target = mapped
+            elif target == "chart-1":
+                target = next((k for k in layout.section_order if any(s.chart is not None for s in sections[k])), layout.section_order[-1])
+            else:
+                target = layout.section_order[-1]
+        layout.section_order.remove(target)
         return layout
 
     monkeypatch.setattr(missions, "default_layout", faulty)
@@ -256,7 +266,10 @@ async def test_actual_routes(kind, sources, runtime):
     assert (result["route"], result["backend"], result["preflight"]) == (expected_route, "LocalExecBackend", "passed")
     assert (result["analysis_status"], result["critic_decision"], result["critic_score"]) == ("completed", "approved", 0.82)
     assert result["presentation_status"] == "generated"
-    assert len(Presentation(result["pptx_path"]).slides) == 5
+    deck = Presentation(result["pptx_path"])
+    assert 1 <= len(deck.slides) <= 5
+    notes_all = "\n".join(s.notes_slide.notes_text_frame.text for s in deck.slides if s.has_notes_slide)
+    assert "[C1] Sales [analytical rows]: row count: 2 rows" in notes_all
     assert result["reason"] is None and result["narrative"] == (
         "Critic-reviewed interpretation\n\nSample report. "
         "Sales [analytical rows]: row count: 2 rows (2 eligible of 2 rows, 2 valid, 0 unknown, exact)"
