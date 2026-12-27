@@ -676,11 +676,14 @@ records and Critic review payloads retain full evidence metadata.
 * The application binds the canonical method, filters, event predicate and denominator to the
   attempt and frame fingerprint, and independently recomputes the entire result for review.
   When an otherwise valid request lacks an event denominator, ratio missing-data or group missing-key policy, the
-  tool returns the explicit allowed completions. It also recognizes a single group column
-  or a single filter supplied without its list wrapper. A matching subsequent call binds
+  tool returns the explicit allowed completions. It also recognizes a single group column,
+  a single filter supplied without its list wrapper, and exact comparison-operator aliases
+  (`equals`, `==`, `=`, `!=`, `<>`, `<`, `<=`, `>`, `>=`) in filters and events. A matching subsequent call binds
   the original request ID to the chosen contract, including across retries. A mandatory
   call requires a mandatory correction. Every established mandatory contract must be repeated
-  and independently verified in the publishing attempt. Guessed methods, operands or renamed columns
+  and independently verified in the publishing attempt. Failed mandatory requests referencing
+  absent or ambiguous columns on an intact reconciled frame terminate without futile retries.
+  Guessed methods, operands or renamed columns
   cannot discharge unresolved obligations. Mark optional exploration before the request.
 
 #### Verified ratios of sums

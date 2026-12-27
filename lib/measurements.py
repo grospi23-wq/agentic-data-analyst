@@ -560,12 +560,8 @@ def _check_ratio_grain(spec: MeasurementSpec, audit: JoinAudit, rows: int) -> No
             )
 
 
-def calculate(spec: MeasurementSpec, frame: pd.DataFrame, audit: JoinAudit | None = None) -> MeasurementResult | GroupedResult:
-    expected_population = "joined_rows" if audit else "analytical_rows"
-    if spec.population != expected_population:
-        raise MeasurementError(
-            f"Measurement grain differs from table {spec.table!r}; expected population={expected_population}."
-        )
+def spec_columns(spec: MeasurementSpec) -> set[str]:
+    """Return every column name referenced across all roles of a measurement contract."""
     columns = {p.column for p in spec.filters}
     if spec.event is not None:
         columns.add(spec.event.column)
@@ -573,7 +569,25 @@ def calculate(spec: MeasurementSpec, frame: pd.DataFrame, audit: JoinAudit | Non
     columns.update(c for c in inputs if c is not None)
     if spec.grouping:
         columns.update(spec.grouping.columns)
-    bad_columns = [c for c in sorted(columns) if c not in frame or not isinstance(frame.columns.get_loc(c), Integral)]
+    return columns
+
+
+def absent_or_ambiguous_columns(spec: MeasurementSpec, frame: pd.DataFrame) -> list[str]:
+    """Return sorted column names referenced by spec that are absent or duplicated in frame."""
+    return [
+        c for c in sorted(spec_columns(spec))
+        if c not in frame or not isinstance(frame.columns.get_loc(c), Integral)
+    ]
+
+
+def calculate(spec: MeasurementSpec, frame: pd.DataFrame, audit: JoinAudit | None = None) -> MeasurementResult | GroupedResult:
+    expected_population = "joined_rows" if audit else "analytical_rows"
+    if spec.population != expected_population:
+        raise MeasurementError(
+            f"Measurement grain differs from table {spec.table!r}; expected population={expected_population}."
+        )
+    inputs = (spec.column, spec.second_column, spec.numerator_column, spec.denominator_column)
+    bad_columns = absent_or_ambiguous_columns(spec, frame)
     if bad_columns:
         raise MeasurementError(
             f"Measurement column is absent or ambiguous in {spec.table!r}: {', '.join(repr(c) for c in bad_columns)}."

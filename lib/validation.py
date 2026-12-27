@@ -20,7 +20,7 @@ from lib.evidence_charts import publication_chart
 from lib.joins import JoinAudit
 from lib.measurements import (
     GroupedResult, GroupRow, MeasurementError, MeasurementResult, MeasurementSpec, ScalarClaim,
-    calculate, count_and_population, numeric_text, plain,
+    absent_or_ambiguous_columns, calculate, count_and_population, numeric_text, plain,
 )
 from lib.population import Population, ROW_SCOPE, frame_digest
 from generated_modules.data_profiler import ProfilerReport
@@ -1680,6 +1680,32 @@ def _unrepairable_invalid_request(ledger: EvidenceLedger) -> bool:
     )
 
 
+def _is_immutable_absent_column_failure(
+    record: Evidence,
+    ledger: EvidenceLedger,
+    frames: dict[str, pd.DataFrame],
+) -> bool:
+    """True only when a failed mandatory measurement references absent/ambiguous columns on an intact verified frame."""
+    spec = record.spec
+    if (
+        record.status != "failed"
+        or spec is None
+        or record.table != spec.table
+        or spec.table not in frames
+        or record.fingerprint is None
+        or record.fingerprint != ledger.source_fingerprints.get(spec.table)
+    ):
+        return False
+    expected_population = "joined_rows" if spec.table in ledger.join_audits else "analytical_rows"
+    if spec.population != expected_population:
+        return False
+    try:
+        checked = MeasurementSpec.model_validate(spec.model_dump())
+    except ValueError:
+        return False
+    return bool(absent_or_ambiguous_columns(checked, frames[spec.table]))
+
+
 def immutable_blocker(
     ledger: EvidenceLedger,
     frames: dict[str, pd.DataFrame],
@@ -1688,7 +1714,8 @@ def immutable_blocker(
 ) -> str | None:
     """Return a terminal reason when no subsequent attempt under current contracts can succeed.
 
-    Failed measurements remain excluded because a failed execution is not necessarily immutable.
+    Transient failed measurements remain retryable; failed mandatory measurements referencing
+    absent or ambiguous columns on an intact reconciled frame are classified as immutable.
     Required invalid requests without repair options terminate due to a recovery-contract limitation,
     without implying substantive infeasibility of the business question.
     """
@@ -1711,13 +1738,18 @@ def immutable_blocker(
                 return record.reason or "Source fingerprint differs from the historical measurement provenance."
     measured = ledger.required_records()
     recomputed: dict[MeasurementSpec, MeasurementResult | GroupedResult | None] = {}
-    for metric in sorted(required_measurements | ledger.requested_measurements()):
+    metrics = sorted(required_measurements | ledger.requested_measurements())
+    for metric in metrics:
         item = measured.get(metric)
         if (item is not None and item.status == "undefined" and item.ratio_limitation() is None
                 and _matches_recomputation(item, ledger, frames, recomputed)):
             return _obligation_issue(metric, item)
     if _unrepairable_invalid_request(ledger):
         return UNREPAIRABLE_INVALID_ISSUE
+    for metric in metrics:
+        item = measured.get(metric)
+        if item is not None and _is_immutable_absent_column_failure(item, ledger, frames):
+            return _obligation_issue(metric, item)
     return None
 
 

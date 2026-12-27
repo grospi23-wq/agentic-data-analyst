@@ -185,18 +185,31 @@ async def test_repairable_invalid_request_still_uses_bounded_retries(sources, ru
     assert result["reason"] == "A required measurement request is invalid and has no matching correction."
 
 
-@pytest.mark.parametrize("terminal_kind", ["undefined", "unrepairable_invalid"])
-async def test_terminal_blocker_is_surfaced_first_despite_other_validation_failures(terminal_kind, sources, runtime):
+@pytest.mark.parametrize("terminal_kind", ["undefined", "unrepairable_invalid", "absent_column"])
+async def test_terminal_blocker_is_surfaced_first_despite_other_validation_failures(
+    terminal_kind, sources, runtime, monkeypatch,
+):
+    real_calculate = agents.calculate
+
+    def transient_fail_on_cost(spec, frame, audit=None):
+        if spec.method == "sum" and spec.column == "cost":
+            raise ValueError("Transient compute error.")
+        return real_calculate(spec, frame, audit)
+
+    monkeypatch.setattr(agents, "calculate", transient_fail_on_cost)
+
     async def analyst(prompt, *, deps):
         ctx = SimpleNamespace(deps=deps)
-        # Trigger a non-terminal failed measurement first.
-        await measure(ctx, "sum", table="Sales", column="absent")
+        # Trigger a genuinely transient (non-terminal) failed measurement first.
+        await measure(ctx, "sum", table="Sales", column="cost")
         # Then trigger the terminal blocker.
         if terminal_kind == "undefined":
             await measure(ctx, "mean", table="Sales", column="amount",
                           filters=[pred("id", "eq", "integer", "0")])
-        else:
+        elif terminal_kind == "unrepairable_invalid":
             await measure(ctx, "event_rate", table="Sales")
+        else:
+            await measure(ctx, "sum", table="Sales", column="absent")
         # Also trigger CompilationError AND unsupported_claims in the draft.
         valid_ref = evidence_ref(row_key(deps))
         return SimpleNamespace(output=AnalystDraft(
@@ -216,21 +229,33 @@ async def test_terminal_blocker_is_surfaced_first_despite_other_validation_failu
     attempt = runtime.validate.call_args.args[0]
     if terminal_kind == "undefined":
         assert result["reason"].startswith("Required measurement is undefined")
-    else:
+    elif terminal_kind == "unrepairable_invalid":
         assert "no automatic recovery contract" in result["reason"]
+    else:
+        assert result["reason"].startswith("Required measurement failed (Sales [analytical rows]: sum(absent))")
     assert attempt.issues[0] == result["reason"]
     # Non-terminal failures remain preserved alongside the terminal blocker.
     assert any("does not identify selected current evidence" in i for i in attempt.issues[1:])
-    assert any(i.startswith("Required measurement failed") for i in attempt.issues[1:])
+    assert any(i.startswith("Required measurement failed (Sales [analytical rows]: sum(cost))") for i in attempt.issues[1:])
     assert any("unsupported_claims" in i for i in attempt.issues[1:])
 
 
-async def test_failure_diagnostics_omit_predicate_values_while_retry_context_preserves_full_spec(sources, runtime):
+async def test_failure_diagnostics_omit_predicate_values_while_retry_context_preserves_full_spec(
+    sources, runtime, monkeypatch,
+):
     secret_filter = "SECRET_FILTER_VAL_123"
     secret_event = "SECRET_EVENT_VAL_456"
     secret_group = "SECRET_GROUP_VAL_789"
     pd.DataFrame({"team": ["East", "West"], "amount": [2, 5], "tag": ["A", "B"]}).to_csv(sources["csv"], index=False)
     prompts = []
+    real_calculate = agents.calculate
+
+    def transient_fail_on_grouped_sum(spec, frame, audit=None):
+        if spec.method == "sum" and spec.column == "amount" and spec.grouping is not None:
+            raise ValueError("Transient grouped calculation error.")
+        return real_calculate(spec, frame, audit)
+
+    monkeypatch.setattr(agents, "calculate", transient_fail_on_grouped_sum)
 
     async def analyst(prompt, *, deps):
         prompts.append(prompt)
@@ -241,8 +266,8 @@ async def test_failure_diagnostics_omit_predicate_values_while_retry_context_pre
                                  filters=[pred("tag", "ne", "text", secret_filter)])
             return SimpleNamespace(output=draft_for(m_ok["report_refs"][0], "Filtered count"))
         if len(prompts) == 2:
-            # Omit Attempt 1's measurement (missing), plus trigger a failed measurement with secret filter/comparison.
-            await measure(ctx, "sum", table="Sales", column="absent",
+            # Omit Attempt 1's measurement (missing), plus trigger a transient failed measurement with secret filter/comparison.
+            await measure(ctx, "sum", table="Sales", column="amount",
                           filters=[pred("tag", "eq", "text", secret_event)],
                           grouping={"columns": ["team"], "missing": "exclude",
                                     "comparison": {"operation": "difference",

@@ -267,8 +267,19 @@ async def test_only_authorized_correction_is_accepted(bad):
     assert draft.model_dump_json() == baseline
 
 
-@pytest.mark.parametrize("failure", ["unfixed", "unsupported", "missing_profile", "invalid", "undefined", "failed"])
-async def test_no_review_or_repair_loop_for_unpublishable_candidates(failure, sources, runtime):
+@pytest.mark.parametrize(
+    "failure",
+    ["unfixed", "unsupported", "missing_profile", "invalid", "undefined", "absent_column", "failed"],
+)
+async def test_no_review_or_repair_loop_for_unpublishable_candidates(failure, sources, runtime, monkeypatch):
+    if failure == "failed":
+        real_calculate = agents.calculate
+        monkeypatch.setattr(
+            agents, "calculate",
+            lambda spec, frm, audit=None: (_ for _ in ()).throw(ValueError("Transient compute failure."))
+            if spec.method == "sum" and spec.column == "amount" else real_calculate(spec, frm, audit),
+        )
+
     async def analyst(prompt, *, deps):
         draft = literal_draft(prompt, deps=deps).output
         ctx = SimpleNamespace(deps=deps)
@@ -279,8 +290,10 @@ async def test_no_review_or_repair_loop_for_unpublishable_candidates(failure, so
         elif failure == "undefined":
             await measure(ctx, "mean", table="Sales", column="amount",
                           filters=[{"column": "amount", "op": "is_missing"}])
-        elif failure == "failed":
+        elif failure == "absent_column":
             await measure(ctx, "sum", table="Sales", column="absent")
+        elif failure == "failed":
+            await measure(ctx, "sum", table="Sales", column="amount")
         return SimpleNamespace(output=draft)
 
     if failure == "missing_profile":
@@ -295,7 +308,7 @@ async def test_no_review_or_repair_loop_for_unpublishable_candidates(failure, so
     runtime.analyst.side_effect = analyst
     runtime.correction.side_effect = ineffective
     result = await run_route("multi", sources)
-    expected_attempts = {"missing_profile": 0, "invalid": 1, "undefined": 1}.get(failure, 4)
+    expected_attempts = {"missing_profile": 0, "invalid": 1, "undefined": 1, "absent_column": 1}.get(failure, 4)
     assert runtime.analyst.await_count == expected_attempts
     assert runtime.correction.await_count == (4 if failure == "unfixed" else 0)
     assert runtime.validate.call_count == (8 if failure == "unfixed" else expected_attempts)

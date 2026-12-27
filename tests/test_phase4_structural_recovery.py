@@ -783,7 +783,7 @@ async def test_failed_replay_is_observable_uncompacted_and_transient_failure_can
     assert result["measurement_replay"][0]["failed"] == 1
 
 
-async def test_replay_distinguishes_malformed_spec_source_incompatibility_calculation_failure_and_undefined():
+async def test_replay_distinguishes_malformed_spec_source_incompatibility_calculation_failure_and_undefined(monkeypatch):
     """Explicitly distinguish malformed specs, incompatible/missing source provenance,
     calculation failures, and undefined results on deterministic replay."""
     frame = pd.DataFrame({"team": ["A", "B"], "cost": [3, 1], "base": [6, 0]})
@@ -876,13 +876,20 @@ async def test_replay_distinguishes_malformed_spec_source_incompatibility_calcul
         "Historical source provenance is missing for replay."
     )
 
-    # 3) Calculation failure on compatible source -> calculation_failed=1, NOT source_incompatible, NOT immutable!
+    # 3a) Transient calculation failure on compatible source -> calculation_failed=1, NOT source_incompatible, NOT immutable!
+    real_calculate = agents.calculate
+    monkeypatch.setattr(
+        agents, "calculate",
+        lambda spec, frm, audit=None: (_ for _ in ()).throw(ValueError("Transient compute error."))
+        if spec == sum_cost else real_calculate(spec, frm, audit),
+    )
     calc_ctx = context(frame, "Sales")
     calc_summary = agents.replay_required_measurements(
         calc_ctx.deps, calc_ctx.deps.evidence,
-        (ReplayTarget(sum_absent.model_dump_json(), False, source_fingerprint=fp_actual),),
+        (ReplayTarget(sum_cost.model_dump_json(), False, source_fingerprint=fp_actual),),
         attempt_number=2,
     )
+    monkeypatch.setattr(agents, "calculate", real_calculate)
     assert calc_summary["failed"] == 1
     assert calc_summary["calculation_failed"] == 1
     assert calc_summary["source_incompatible"] == 0
@@ -890,6 +897,18 @@ async def test_replay_distinguishes_malformed_spec_source_incompatibility_calcul
     assert calc_summary["entries"][0]["failure_kind"] == "calculation_failed"
     assert calc_summary["entries"][0]["source_compatible"] is True
     assert immutable_blocker(calc_ctx.deps.evidence, calc_ctx.frames, set()) is None
+
+    # 3b) Absent column on intact compatible source -> calculation_failed=1 AND deterministically immutable!
+    absent_ctx = context(frame, "Sales")
+    absent_summary = agents.replay_required_measurements(
+        absent_ctx.deps, absent_ctx.deps.evidence,
+        (ReplayTarget(sum_absent.model_dump_json(), False, source_fingerprint=fp_actual),),
+        attempt_number=2,
+    )
+    assert absent_summary["failed"] == 1 and absent_summary["calculation_failed"] == 1
+    assert immutable_blocker(absent_ctx.deps.evidence, absent_ctx.frames, set()).startswith(
+        "Required measurement failed (Sales [analytical rows]: sum(absent))"
+    )
 
     # 4) Narrow zero-denominator undefined ratio -> undefined=1, never compacted into a citable ref.
     undef_target = ReplayTarget(ratio_spec.model_dump_json(), False, source_fingerprint=fp_actual)
@@ -1813,24 +1832,44 @@ async def test_replay_failure_kind_terminates_at_pre_retry_gate_including_when_b
     assert any(e["failure_kind"] == expected_kind for e in result["measurement_replay"][0]["entries"])
 
 
-async def test_replay_calculation_failure_on_compatible_source_recovers_while_unclassified_fails_closed():
-    """Calculation failures on compatible sources remain recoverable (immutable_blocker is None),
-    while manually constructed unclassified or missing-fingerprint failed replay records fail closed."""
+async def test_replay_calculation_failure_on_compatible_source_recovers_while_unclassified_fails_closed(monkeypatch):
+    """Transient calculation failures on compatible sources remain recoverable (immutable_blocker is None),
+    while absent-column failures and manually constructed unclassified or missing-fingerprint failed replay
+    records fail closed."""
     frame = pd.DataFrame({"amount": [2, 5]})
     fp = frame_digest(frame)
+    sum_amount = MeasurementSpec.model_validate({"table": "Sales", "method": "sum", "column": "amount"})
     sum_absent = MeasurementSpec.model_validate({"table": "Sales", "method": "sum", "column": "absent"})
 
-    # Compatible source calculation_failed -> recoverable.
+    # Compatible source transient calculation_failed -> recoverable.
+    real_calculate = agents.calculate
+    monkeypatch.setattr(
+        agents, "calculate",
+        lambda spec, frm, audit=None: (_ for _ in ()).throw(ValueError("Transient compute error."))
+        if spec == sum_amount else real_calculate(spec, frm, audit),
+    )
     ctx_ok = context(frame, "Sales")
     summary = agents.replay_required_measurements(
         ctx_ok.deps, ctx_ok.deps.evidence,
-        (ReplayTarget(sum_absent.model_dump_json(), False, source_fingerprint=fp),),
+        (ReplayTarget(sum_amount.model_dump_json(), False, source_fingerprint=fp),),
         attempt_number=2,
     )
+    monkeypatch.setattr(agents, "calculate", real_calculate)
     rec_ok = next(r for r in ctx_ok.deps.evidence.records.values() if r.origin == "replay")
     assert rec_ok.replay_failure_kind == "calculation_failed"
     assert summary["calculation_failed"] == 1
     assert immutable_blocker(ctx_ok.deps.evidence, ctx_ok.frames, set()) is None
+
+    # Absent column on intact compatible source -> fails closed immediately.
+    ctx_absent = context(frame, "Sales")
+    agents.replay_required_measurements(
+        ctx_absent.deps, ctx_absent.deps.evidence,
+        (ReplayTarget(sum_absent.model_dump_json(), False, source_fingerprint=fp),),
+        attempt_number=2,
+    )
+    assert immutable_blocker(ctx_absent.deps.evidence, ctx_absent.frames, set()).startswith(
+        "Required measurement failed (Sales [analytical rows]: sum(absent))"
+    )
 
     # Unclassified failed replay (replay_failure_kind=None) on compatible source -> fails closed.
     ctx_unclassified = context(frame, "Sales")

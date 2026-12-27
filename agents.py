@@ -404,17 +404,34 @@ def _normalize_operand(item: Any) -> Any:
     return item
 
 
+_PREDICATE_OP_ALIASES: Mapping[str, str] = MappingProxyType({
+    "equals": "eq",
+    "==": "eq",
+    "=": "eq",
+    "!=": "ne",
+    "<>": "ne",
+    "<": "lt",
+    "<=": "le",
+    ">": "gt",
+    ">=": "ge",
+})
+
+
 def _normalize_predicate(item: Any) -> Any:
     if not isinstance(item, dict):
         return item
+    updated = item
+    op = item.get("op")
+    if isinstance(op, str) and op in _PREDICATE_OP_ALIASES:
+        updated = {**updated, "op": _PREDICATE_OP_ALIASES[op]}
     operands = item.get("operands")
     if isinstance(operands, dict):
-        return {**item, "operands": [_normalize_operand(operands)]}
-    if isinstance(operands, list):
-        normalized = [_normalize_operand(op) for op in operands]
+        updated = {**updated, "operands": [_normalize_operand(operands)]}
+    elif isinstance(operands, list):
+        normalized = [_normalize_operand(operand) for operand in operands]
         if normalized != operands:
-            return {**item, "operands": normalized}
-    return item
+            updated = {**updated, "operands": normalized}
+    return updated
 
 
 def _normalize_comparison(item: Any) -> Any:

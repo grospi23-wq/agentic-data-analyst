@@ -288,8 +288,15 @@ async def test_mission_scalar_claim_publication(route, tamper, sources, runtime,
 
 
 @pytest.mark.parametrize("required", [True, False])
-@pytest.mark.parametrize("failure", ["undefined", "invalid", "failed"])
-async def test_mandatory_check_survives_retry_but_optional_failure_is_scoped(required, failure, sources, runtime):
+@pytest.mark.parametrize("failure", ["undefined", "invalid", "absent_column", "failed"])
+async def test_mandatory_check_survives_retry_but_optional_failure_is_scoped(required, failure, sources, runtime, monkeypatch):
+    if failure == "failed":
+        real_calculate = agents.calculate
+        monkeypatch.setattr(
+            agents, "calculate",
+            lambda spec, frm, audit=None: (_ for _ in ()).throw(ValueError("Transient compute failure."))
+            if spec.method == "mean" and spec.column == "cost" else real_calculate(spec, frm, audit),
+        )
     seen = set()
     async def analyst(prompt, *, deps):
         ctx = SimpleNamespace(deps=deps)
@@ -299,16 +306,18 @@ async def test_mandatory_check_survives_retry_but_optional_failure_is_scoped(req
                                     filters=[pred("id","eq","integer","0")])
             elif failure == "invalid":
                 row = await measure(ctx,"event_rate",table="Sales",required=required)
-            else:
+            elif failure == "absent_column":
                 row = await measure(ctx,"mean",table="Sales",column="no_column",required=required)
-            assert row["status"] == failure
+            else:
+                row = await measure(ctx,"mean",table="Sales",column="cost",required=required)
+            assert row["status"] == ("failed" if failure == "absent_column" else failure)
         seen.add(deps.evidence.attempt_id)
         replacement = await measure(ctx, "mean", table="Sales",column="amount")
         return SimpleNamespace(output=draft_for(replacement["report_refs"][0]))
     runtime.analyst.side_effect = analyst
     result = await run_route("one", sources)
     if required:
-        expected_attempts = 1 if failure in {"undefined", "invalid"} else 4
+        expected_attempts = 1 if failure in {"undefined", "invalid", "absent_column"} else 4
         assert len(seen) == expected_attempts and result["validation_status"] == "failed" and result["pptx_path"] is None
     else:
         assert len(seen) == 1 and result["presentation_status"] == "generated"
