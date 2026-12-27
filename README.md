@@ -7,12 +7,19 @@
 ![SQLite](https://img.shields.io/badge/Memory-aiosqlite-003B57)
 ![Logfire](https://img.shields.io/badge/Observability-Logfire-red)
 
-A personal portfolio project that uses a multi-agent AI workflow to profile, analyze, and visualize relational datasets from Excel, CSV, and SQL sources.
+A multi-agent AI system that turns raw business data into evidence-backed PowerPoint presentations.
 
-## 📺 Live Demo: Northwind Analysis
-![Autonomous Data Analysis Demo](./demo.svg)
+Specialized agents plan the analysis, investigate the data, and review findings. A deterministic computation engine verifies numerical claims before publication.
 
-> **Note:** This recording demonstrates the system resolving a dataset from the Windows Downloads folder, identifying 9 table relationships, and performing complex multi-sheet joins.
+## See it in action
+
+*An illustrated walkthrough of the agent workflow and verification safeguards, featuring a slide from a separate system-generated retail report.*
+
+[![Agentic Data Analyst — animated workflow preview](./assets/demo/agentic-data-analyst-preview.gif)](https://github.com/grospi23-wq/agentic-data-analyst/releases/download/demo-v1/Agentic-Data-Analyst.mp4)
+
+**[Download the full 60-second demo (MP4)](https://github.com/grospi23-wq/agentic-data-analyst/releases/download/demo-v1/Agentic-Data-Analyst.mp4)**
+
+**Autonomous analysis. Verifiable results.**
 
 ## 🎯 The Problem it Solves
 Standard LLM-based analysis often fails on real-world relational data because it:
