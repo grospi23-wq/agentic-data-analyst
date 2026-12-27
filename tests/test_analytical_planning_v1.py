@@ -1009,8 +1009,18 @@ async def test_missing_pearson_pair_forces_full_analytical_recovery_never_wordin
                     rationale="Report asserts x-z without measuring it.",
                 )],
             ))
+        res_req = payload["revision_resolution_request"]
+        assert res_req["mode"] == "full_recovery"
+        assert [b["finding_id"] for b in res_req["blocking_findings"]] == ["BF1"]
         return SimpleNamespace(output=CriticReport(
             approved=True, score=0.91, findings=[],
+            blocking_resolutions=[
+                BlockingFindingResolution(
+                    finding_id="BF1",
+                    resolved=True,
+                    rationale="Attempt 2 measured Pearson correlation between x and z directly.",
+                ),
+            ],
             evidence_check_responses=evidence_check_responses_for(payload),
         ))
 
@@ -2209,9 +2219,18 @@ async def test_v2_unmeasured_profit_margin_and_unsupported_interaction_force_ana
             r["claim_ref"] for r in check["verified_ratios"]
             if r["numerator_column"] == "profit" and r["denominator_column"] == "sales"
         )
-        assert "revision_resolution_request" not in payload
+        res_req = payload["revision_resolution_request"]
+        assert res_req["mode"] == "full_recovery"
+        assert [b["finding_id"] for b in res_req["blocking_findings"]] == ["BF1"]
         return SimpleNamespace(output=CriticReport(
             approved=True, score=0.95, findings=[],
+            blocking_resolutions=[
+                BlockingFindingResolution(
+                    finding_id="BF1",
+                    resolved=True,
+                    rationale="Attempt 2 measured the verified profit/sales ratio_of_sums directly.",
+                ),
+            ],
             evidence_check_responses=[ComparableSumsCheckResponse(
                 check_id=check["check_id"], paired_claim_refs=check["claim_refs"], recommendation_respects_scope=True,
                 asserts_margin=True,
@@ -2324,9 +2343,18 @@ async def test_v2_unsupported_interaction_forces_full_analytical_recovery_and_pa
         ungrouped_check = next(c for c in checks if c["grouping"] is None)
         grouped_ref = grouped_check["claim_refs"][0]
         ungrouped_ref = ungrouped_check["claim_refs"][0]
-        assert "revision_resolution_request" not in payload
+        res_req = payload["revision_resolution_request"]
+        assert res_req["mode"] == "full_recovery"
+        assert [b["finding_id"] for b in res_req["blocking_findings"]] == ["BF1"]
         return SimpleNamespace(output=CriticReport(
             approved=True, score=0.95, findings=[],
+            blocking_resolutions=[
+                BlockingFindingResolution(
+                    finding_id="BF1",
+                    resolved=True,
+                    rationale="Attempt 2 measured grouped pearson(x, z) by region establishing the regional interaction.",
+                ),
+            ],
             evidence_check_responses=[
                 AssociationCheckResponse(
                     check_id=ungrouped_check["check_id"],

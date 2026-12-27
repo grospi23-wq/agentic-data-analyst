@@ -232,6 +232,11 @@ def _content_words(text: str) -> set[str]:
     return {w for w in _CONTENT_WORD.findall(_normalize_for_match(text)) if w not in _STOPWORDS}
 
 
+def blocking_finding_key(finding_type: str, affected_insight: str, reason: str) -> tuple[str, str, str]:
+    """Conservative, lossless identity key preserving case, whitespace, Unicode, and business literals."""
+    return (finding_type, affected_insight, reason)
+
+
 def _match_draft_line(draft: AnalystDraft, snippet: str) -> tuple[str | None, str | None, str]:
     """Resolve a Critic affected_insight snippet to a unique non-heading draft line, fail-closed."""
     needle = _normalize_for_match(snippet)
@@ -412,7 +417,16 @@ def plan_post_critic_revision(
         if _has_analytical_work_request([finding.affected_insight, finding.reason]):
             return PostCriticRevisionPlan(False, "analytical_or_structural_finding_detected")
 
-    block_findings = [f for f in decision.findings if f.severity == "block"]
+    seen_block_keys: set[tuple[str, str, str]] = set()
+    block_findings: list[CriticalFinding] = []
+    for finding in decision.findings:
+        if finding.severity != "block":
+            continue
+        key = blocking_finding_key(finding.finding_type, finding.affected_insight, finding.reason)
+        if key in seen_block_keys:
+            continue
+        seen_block_keys.add(key)
+        block_findings.append(finding)
     warn_findings = [f for f in decision.findings if f.severity == "warn"]
     if not block_findings:
         return PostCriticRevisionPlan(False, "no_blocking_findings_for_localized_revision")
@@ -687,11 +701,24 @@ def attribute_review_requirements(
     shared_sf: list[str] = []
     shared_rw: list[dict[str, str]] = []
 
+    already_tracked_sf = {
+        s
+        for b in existing_blockers
+        for s in (b.get("aligned_structural_failures") or ())
+        if isinstance(s, str)
+    }
+    already_tracked_rw = {
+        r
+        for b in existing_blockers
+        for r in (b.get("fix_instructions") or ())
+        if isinstance(r, str)
+    }
+
     if n == 0:
-        shared_sf = [sf for sf in structural_failures if sf.strip()]
+        shared_sf = [sf for sf in structural_failures if sf.strip() and sf not in already_tracked_sf]
         shared_rw = [
             {"issue_type": rw.issue_type, "fix_instruction": rw.fix_instruction}
-            for rw in required_rewrites if rw.fix_instruction.strip()
+            for rw in required_rewrites if rw.fix_instruction.strip() and rw.fix_instruction not in already_tracked_rw
         ]
         return per_sf, per_rw, shared_sf, shared_rw
 
@@ -715,21 +742,8 @@ def attribute_review_requirements(
             return winners[0]
         return None
 
-    already_tracked_sf = {
-        s.strip()
-        for b in existing_blockers
-        for s in (b.get("aligned_structural_failures") or ())
-        if isinstance(s, str)
-    }
-    already_tracked_rw = {
-        r.strip()
-        for b in existing_blockers
-        for r in (b.get("fix_instructions") or ())
-        if isinstance(r, str)
-    }
-
     for sf in structural_failures:
-        if not sf.strip() or sf.strip() in already_tracked_sf:
+        if not sf.strip() or sf in already_tracked_sf:
             continue
         owner = _unique_new_owner(sf)
         if owner is not None:
@@ -740,7 +754,7 @@ def attribute_review_requirements(
             shared_sf.append(sf)
 
     for rw in required_rewrites:
-        if not rw.fix_instruction.strip() or rw.fix_instruction.strip() in already_tracked_rw:
+        if not rw.fix_instruction.strip() or rw.fix_instruction in already_tracked_rw:
             continue
         owner = _unique_new_owner(rw.fix_instruction)
         if owner is not None:

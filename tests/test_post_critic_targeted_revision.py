@@ -611,8 +611,31 @@ async def test_apply_post_critic_revision_rejects_unauthorized_edits_atomically(
 # ---------------------------------------------------------------------------
 
 async def test_analytical_critic_rejection_retains_full_analyst_recovery(runtime, synthetic_retail_csv):
+    analyst_calls = 0
+
     async def analyst(prompt, *, deps):
+        nonlocal analyst_calls
+        analyst_calls += 1
         draft = await _build_run17_shaped_draft(deps, runtime.single.return_value.output)
+        if analyst_calls >= 2:
+            # Genuinely add the requested stratified breakdown by group_name and status.
+            ctx = SimpleNamespace(deps=deps)
+            strat = await measure(
+                ctx, "sum", table="Sales", column="sales",
+                grouping={"columns": ["group_name", "status"], "missing": "exclude"},
+            )
+            r_strat = strat["report_refs"][0]
+            draft.selected_evidence.append(r_strat)
+            draft.obligations[0] = draft.obligations[0].model_copy(update={
+                "evidence_refs": [*draft.obligations[0].evidence_refs, r_strat],
+                "summary": (
+                    f"Recorded sales and profit by status and group_name stratify completed versus voided rows "
+                    f"([[{draft.obligations[0].evidence_refs[0]}]], [[{draft.obligations[0].evidence_refs[1]}]], [[{r_strat}]])."
+                ),
+            })
+            draft.final_report_markdown += (
+                f"\n\nStratified sales by group_name and status confirm subgroup totals directly ([[{r_strat}]])."
+            )
         return SimpleNamespace(output=draft)
 
     critic_calls = 0
@@ -634,7 +657,25 @@ async def test_analytical_critic_rejection_retains_full_analyst_recovery(runtime
                 revision_instructions="Compute a stratified breakdown by group_name and status.",
                 evidence_check_responses=ev,
             ))
-        return SimpleNamespace(output=CriticReport(approved=True, score=0.86, findings=[], evidence_check_responses=ev))
+        res_req = payload["revision_resolution_request"]
+        assert res_req["mode"] == "full_recovery"
+        assert [b["finding_id"] for b in res_req["blocking_findings"]] == ["BF1"]
+        assert any(
+            claim.get("spec", {}).get("grouping", {}).get("columns") == ["group_name", "status"]
+            for claim in payload["report"]["claims"]
+            if isinstance(claim.get("spec"), dict) and isinstance(claim["spec"].get("grouping"), dict)
+        )
+        return SimpleNamespace(output=CriticReport(
+            approved=True, score=0.86, findings=[],
+            blocking_resolutions=[
+                BlockingFindingResolution(
+                    finding_id="BF1",
+                    resolved=True,
+                    rationale="Attempt 2 added verified sales stratification by group_name and status.",
+                ),
+            ],
+            evidence_check_responses=ev,
+        ))
 
     runtime.analyst.side_effect = analyst
     runtime.critic.side_effect = critic
@@ -843,8 +884,16 @@ async def test_review_continuity_preserves_critic_feedback_and_validated_context
             return SimpleNamespace(output=draft)
         if call_num == 2:
             raise RuntimeError("Simulated Attempt 2 UnexpectedModelBehavior / 16k truncation")
-        # Attempt 3 succeeds using current replayed refs.
+        # Attempt 3 succeeds using current replayed refs plus requested stratified breakdown for Q1.
         draft = await _build_run17_shaped_draft(deps, runtime.single.return_value.output)
+        ctx = SimpleNamespace(deps=deps)
+        strat = await measure(
+            ctx, "sum", table="Sales", column="sales",
+            grouping={"columns": ["group_name", "status"], "missing": "exclude"},
+        )
+        r_strat = strat["report_refs"][0]
+        draft.selected_evidence.append(r_strat)
+        draft.final_report_markdown += f"\n\nStratified sales by group_name and status address the primary question directly ([[{r_strat}]])."
         return SimpleNamespace(output=draft)
 
     critic_calls = 0
@@ -865,10 +914,31 @@ async def test_review_continuity_preserves_critic_feedback_and_validated_context
     def critic(prompt):
         nonlocal critic_calls
         critic_calls += 1
-        ev = evidence_check_responses_for(json.loads(prompt))
+        payload = json.loads(prompt)
+        ev = evidence_check_responses_for(payload)
         if critic_calls == 1:
             return SimpleNamespace(output=attempt1_rejection.model_copy(update={"evidence_check_responses": ev}))
-        return SimpleNamespace(output=CriticReport(approved=True, score=0.9, findings=[], evidence_check_responses=ev))
+        res_req = payload["revision_resolution_request"]
+        assert res_req["mode"] == "full_recovery"
+        assert [b["finding_id"] for b in res_req["blocking_findings"]] == ["BF1"]
+        assert any(
+            claim.get("spec", {}).get("grouping", {}).get("columns") == ["group_name", "status"]
+            for claim in payload["report"]["claims"]
+            if isinstance(claim.get("spec"), dict) and isinstance(claim["spec"].get("grouping"), dict)
+        )
+        return SimpleNamespace(output=CriticReport(
+            approved=True,
+            score=0.9,
+            findings=[],
+            blocking_resolutions=[
+                BlockingFindingResolution(
+                    finding_id="BF1",
+                    resolved=True,
+                    rationale="Attempt 3 supplied verified stratified sales by group_name and status for Q1.",
+                ),
+            ],
+            evidence_check_responses=ev,
+        ))
 
     runtime.analyst.side_effect = analyst
     runtime.critic.side_effect = critic
@@ -930,7 +1000,8 @@ async def test_historical_validated_context_cannot_authorize_citations_after_sta
     def critic(prompt):
         nonlocal critic_calls
         critic_calls += 1
-        ev = evidence_check_responses_for(json.loads(prompt))
+        payload = json.loads(prompt)
+        ev = evidence_check_responses_for(payload)
         if critic_calls == 1:
             return SimpleNamespace(output=CriticReport(
                 approved=False, score=0.3,
@@ -943,7 +1014,21 @@ async def test_historical_validated_context_cannot_authorize_citations_after_sta
                 revision_instructions="Address Q1 completely.",
                 evidence_check_responses=ev,
             ))
-        return SimpleNamespace(output=CriticReport(approved=True, score=0.88, findings=[], evidence_check_responses=ev))
+        res_req = payload["revision_resolution_request"]
+        assert res_req["mode"] == "full_recovery"
+        assert [b["finding_id"] for b in res_req["blocking_findings"]] == ["BF1"]
+        assert any(ob["obligation_id"] == "Q1" and ob["status"] == "answered" for ob in payload["report"]["obligations"])
+        return SimpleNamespace(output=CriticReport(
+            approved=True, score=0.88, findings=[],
+            blocking_resolutions=[
+                BlockingFindingResolution(
+                    finding_id="BF1",
+                    resolved=True,
+                    rationale="Attempt 4 addresses Q1 with verified current evidence.",
+                ),
+            ],
+            evidence_check_responses=ev,
+        ))
 
     runtime.analyst.side_effect = analyst
     runtime.critic.side_effect = critic
@@ -1076,6 +1161,11 @@ async def test_supplemented_coverage_draft_falls_back_to_full_recovery(runtime, 
         if runtime.analyst.await_count == 1:
             r_last = draft.selected_evidence[-1]
             draft.final_report_markdown = draft.final_report_markdown.replace(f" ([[{r_last}]])", "")
+        else:
+            draft.final_report_markdown = draft.final_report_markdown.replace(
+                "while completed orders contain the economic activity in the table",
+                "while completed orders account for recorded sales and profit in this table",
+            )
         return SimpleNamespace(output=draft)
 
     critic_calls = 0
@@ -1087,7 +1177,21 @@ async def test_supplemented_coverage_draft_falls_back_to_full_recovery(runtime, 
         ev = evidence_check_responses_for(payload)
         if critic_calls == 1:
             return SimpleNamespace(output=_run17_shaped_critic_rejection(payload))
-        return SimpleNamespace(output=CriticReport(approved=True, score=0.87, findings=[], evidence_check_responses=ev))
+        res_req = payload["revision_resolution_request"]
+        assert res_req["mode"] == "full_recovery"
+        assert [b["finding_id"] for b in res_req["blocking_findings"]] == ["BF1"]
+        assert "economic activity" not in payload["report"]["final_report_markdown"]
+        return SimpleNamespace(output=CriticReport(
+            approved=True, score=0.87, findings=[],
+            blocking_resolutions=[
+                BlockingFindingResolution(
+                    finding_id="BF1",
+                    resolved=True,
+                    rationale="Full recovery narrowed status wording strictly to recorded sales and profit.",
+                ),
+            ],
+            evidence_check_responses=ev,
+        ))
 
     runtime.analyst.side_effect = analyst
     runtime.critic.side_effect = critic
@@ -2119,10 +2223,27 @@ async def test_v3_mixed_analytical_and_textual_request_rejected_and_preserved_if
 # 11. V4 Blocker Reconciliation Transition Matrix & Shared Requirements
 # ---------------------------------------------------------------------------
 
-def _make_paired_attempt(decision: CriticReport | None, *, with_resolution_req: bool = True) -> Attempt:
-    """Create a minimal Attempt with an optional paired CriticReport bound to its digest."""
+def _make_paired_attempt(
+    decision: CriticReport | None,
+    *,
+    outstanding_blockers: list[dict] | None = None,
+    shared_requirements: list[dict] | None = None,
+    review_attempt: int = 2,
+    with_resolution_req: bool = True,
+) -> Attempt:
+    """Create a minimal Attempt with provenance-bound blockers and an optional paired CriticReport."""
+    from lib.revision import build_full_recovery_resolution_request
+    from lib.validation import build_blocker_bindings
     from schema import AnalystOutput
-    att = Attempt()
+
+    blockers = list(outstanding_blockers or ())
+    shared = list(shared_requirements or ())
+    bindings, shared_digest = build_blocker_bindings(blockers, shared)
+    att = Attempt(
+        outstanding_blocker_ids=tuple(fid for fid, _ in bindings),
+        outstanding_blocker_bindings=bindings,
+        shared_requirements_digest=shared_digest,
+    )
     att.report = AnalystOutput(
         claims=[],
         obligations=[],
@@ -2131,13 +2252,13 @@ def _make_paired_attempt(decision: CriticReport | None, *, with_resolution_req: 
         final_report_markdown="ok",
     )
     att.issues = ()
-    if with_resolution_req:
-        att.revision_resolution_request = {
-            "mode": "full_recovery",
-            "review_attempt": 2,
-            "current_draft_digest": "d2",
-            "blocking_findings": [{"finding_id": "BF1"}],
-        }
+    if with_resolution_req and blockers:
+        att.revision_resolution_request = build_full_recovery_resolution_request(
+            blockers,
+            review_attempt=review_attempt,
+            current_draft_digest=f"d{review_attempt}",
+            shared_requirements=shared,
+        )
     if decision is not None:
         att.review = Review(att.digest(), decision.model_dump_json())
     return att
@@ -2263,12 +2384,12 @@ def test_v4_reconcile_outstanding_blockers_transition_matrix(
     }]
 
     if resolutions is None:
-        att = _make_paired_attempt(None)
+        att = _make_paired_attempt(None, outstanding_blockers=outstanding, shared_requirements=existing_shared, review_attempt=2)
     else:
         decision = CriticReport(
             approved=False, score=0.3, findings=new_findings, blocking_resolutions=resolutions,
         )
-        att = _make_paired_attempt(decision)
+        att = _make_paired_attempt(decision, outstanding_blockers=outstanding, shared_requirements=existing_shared, review_attempt=2)
 
     updated, shared_out, next_seq = missions._reconcile_outstanding_blockers(
         outstanding, att, 2, start_seq, existing_shared,
@@ -2314,7 +2435,7 @@ def test_v4_shared_review_requirements_attributed_or_preserved_across_partial_re
         required_rewrites=[rw_direct, rw_shared],
         blocking_resolutions=[],  # Omitted BF1 -> BF1 stays active AND BF2, BF3 recorded!
     )
-    att2 = _make_paired_attempt(decision_att2)
+    att2 = _make_paired_attempt(decision_att2, outstanding_blockers=[bf1], shared_requirements=[], review_attempt=2)
     blockers, shared, next_seq = missions._reconcile_outstanding_blockers([bf1], att2, 2, 2, [])
     assert [b["finding_id"] for b in blockers] == ["BF1", "BF2", "BF3"]
     assert next_seq == 4
@@ -2342,7 +2463,7 @@ def test_v4_shared_review_requirements_attributed_or_preserved_across_partial_re
             BlockingFindingResolution(finding_id="BF3", resolved=False, rationale="BF3 still open."),
         ],
     )
-    att3 = _make_paired_attempt(decision_att3)
+    att3 = _make_paired_attempt(decision_att3, outstanding_blockers=blockers, shared_requirements=shared, review_attempt=3)
     blockers3, shared3, _ = missions._reconcile_outstanding_blockers(blockers, att3, 3, next_seq, shared)
     assert [b["finding_id"] for b in blockers3] == ["BF3"]
     assert len(shared3) == 1 and shared3[0]["structural_failures"] == [sf_shared]
@@ -2354,7 +2475,7 @@ def test_v4_shared_review_requirements_attributed_or_preserved_across_partial_re
         findings=[],
         blocking_resolutions=[BlockingFindingResolution(finding_id="BF3", resolved=True, rationale="Fixed BF3.")],
     )
-    att4 = _make_paired_attempt(decision_att4)
+    att4 = _make_paired_attempt(decision_att4, outstanding_blockers=blockers3, shared_requirements=shared3, review_attempt=4)
     blockers4, shared4, _ = missions._reconcile_outstanding_blockers(blockers3, att4, 4, next_seq, shared3)
     assert blockers4 == [] and shared4 == []
 

@@ -589,7 +589,20 @@ describe text and evidence, without certifying semantic equivalence.
 
 The Critic receives the eligible report, aggregate evidence, profile context and revision
 history. The application binds its decision to a digest of the exact report, attempt,
-revision history, evidence and checks. Later drafts require a fresh review. Critic scores
+revision history, evidence and checks. Later drafts require a fresh review. Every structured
+`severity="block"` finding from a valid paired Critic decision is tracked across recovery
+attempts with stable application-owned finding IDs—whether recovery takes a single-use localized
+post-Critic revision or full Analyst recovery (including analytical, mixed, or non-localizable
+findings). Deduplication uses conservative lossless identity (preserving case, whitespace,
+Unicode and business literals) consistently across targeted and full recovery. Every subsequent
+eligible Critic review receives all outstanding blockers bound to the current validated report
+and evidence, and publication fails closed unless every active blocker receives a valid,
+complete, non-stale explicit `BlockingFindingResolution` with applicable evidence checks
+satisfied. Active blockers and shared requirements are also bound by deterministic provenance
+digests onto each attempt so an omitted, incomplete, or substituted resolution request cannot
+clear blockers or bypass publication gating. Resolution accounting enforces
+structural completeness and current-review binding, while semantic validity of a correction or
+reasoned reassessment of a prior finding remains an audited Critic judgment. Critic scores
 must be finite numbers in [0, 1]. A block finding or structural failure forces rejection.
 The analytical score is capped at 0.30 for a block finding, 0.50 for other rejections
 and 0.85 for approval with warnings. Lower scores are preserved. There is no minimum

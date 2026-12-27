@@ -28,7 +28,7 @@ from lib.validation import (
     Attempt, Evidence, InvalidRequest, ReplayTarget, check_claims, immutable_blocker, retry_review_context,
 )
 from schema import (
-    AnalystDraft, CriticalFinding, CriticReport, DraftObligation,
+    AnalystDraft, BlockingFindingResolution, CriticalFinding, CriticReport, DraftObligation,
     MultiSheetStrategy, SheetAnalysisPlan, SpecialistType,
 )
 from test_mission_reliability import (  # noqa: F401
@@ -252,6 +252,28 @@ async def test_realistic_function_model_recovers_incrementally_without_repeating
                 structural_failures=["Q2 lacks a verified return rate measurement."],
                 revision_instructions="Measure the return event rate on Orders.",
             ))
+        payload = json.loads(prompt)
+        if failure_mode == "critic_rejection":
+            res_req = payload["revision_resolution_request"]
+            assert res_req["mode"] == "full_recovery"
+            assert [b["finding_id"] for b in res_req["blocking_findings"]] == ["BF1"]
+            assert any(
+                isinstance(c.get("spec"), dict) and c["spec"].get("method") == "event_rate"
+                for c in payload["report"]["claims"]
+            )
+            return SimpleNamespace(output=CriticReport(
+                approved=True,
+                score=0.88,
+                findings=[],
+                blocking_resolutions=[
+                    BlockingFindingResolution(
+                        finding_id="BF1",
+                        resolved=True,
+                        rationale="Attempt 2 measured the verified return event_rate on Orders for Q2.",
+                    ),
+                ],
+            ))
+        assert "revision_resolution_request" not in payload
         return SimpleNamespace(output=CriticReport(approved=True, score=0.88, findings=[]))
 
     runtime.critic.side_effect = critic_run

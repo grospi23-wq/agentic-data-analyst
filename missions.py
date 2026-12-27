@@ -61,14 +61,15 @@ from lib.profile_payload import model_profile
 from lib.presentation import default_layout, resolve_layout, reviewed_sections, verify_presentation_coverage
 from lib.report_compiler import CompilationError, compile_report, diagnose_draft, draft_catalog, unpublished_draft
 from lib.revision import (
-    apply_correction, apply_post_critic_revision, attribute_review_requirements,
+    apply_correction, apply_post_critic_revision, attribute_review_requirements, blocking_finding_key,
     build_full_recovery_resolution_request, build_outstanding_blockers, build_revision_resolution_request,
     correction_request, plan_post_critic_revision, revision_diff, supplement_coverage,
 )
 from lib.selection import draft_digest, reconcile_selection
 from lib.validation import (
     Attempt, EvidenceLedger, HistoricalAttemptEvidence, Metric, ReplayTarget, Review, TextIssue,
-    analyst_retry_context, check_claims, immutable_blocker, render_claims, retry_review_context,
+    analyst_retry_context, blocker_binding_digest, build_blocker_bindings, check_claims,
+    immutable_blocker, render_claims, retry_review_context, shared_requirements_binding_digest,
 )
 from execution_backend import CodeExecutionBackend
 
@@ -435,12 +436,8 @@ def _compact_outstanding_blockers_for_prompt(blockers: list[dict]) -> list[dict]
 
 
 def _finding_signature(finding_type: str, affected_insight: str, reason: str) -> tuple[str, str, str]:
-    """Preserve distinct blocking findings even when finding_type and affected_insight coincide."""
-    return (
-        finding_type.strip().casefold(),
-        " ".join(affected_insight.split()).casefold(),
-        " ".join(reason.split()).casefold(),
-    )
+    """Conservative, lossless blocker identity preserving case, whitespace, Unicode, and business literals."""
+    return blocking_finding_key(finding_type, affected_insight, reason)
 
 
 def _compact_shared_requirements_for_prompt(shared_requirements: list[dict]) -> list[dict]:
@@ -462,34 +459,36 @@ def _compact_shared_requirements_for_prompt(shared_requirements: list[dict]) -> 
     return items
 
 
-def _reconcile_outstanding_blockers(
+def _clear_resolved_blockers(
     outstanding_blockers: list[dict],
+    shared_requirements: list[dict],
     attempt: Attempt,
-    attempt_number: int,
-    next_blocker_seq: int,
-    shared_requirements: list[dict] | None = None,
-) -> tuple[list[dict], list[dict], int]:
-    """Update active mission blockers and shared review requirements fail-closed after a non-terminal attempt.
-
-    Separates authority to CLEAR existing blockers (requiring a complete, well-formed resolution set
-    matching every active finding_id) from the obligation to RECORD newly raised blocking findings and
-    review-level requirements from any valid paired Critic decision. Unavailable/unparseable reviews
-    and intermediate stage errors preserve active state unchanged without fabricating findings.
-    """
-    active_shared = list(shared_requirements or [])
+    decision: CriticReport,
+) -> tuple[list[dict], list[dict]]:
+    """Clear existing blockers only on valid, complete, provenance-verified current-review resolution."""
     if not outstanding_blockers:
-        return outstanding_blockers, active_shared, next_blocker_seq
-
-    decision = attempt.paired_decision()
-    if decision is None:
-        return outstanding_blockers, active_shared, next_blocker_seq
-
-    # 1. Authority to CLEAR existing blockers: ONLY when resolution set is complete and well-formed
-    # AND all application-owned evidence checks passed.
+        return [], []
     expected_ids = [entry["finding_id"] for entry in outstanding_blockers]
     returned_ids = [res.finding_id for res in decision.blocking_resolutions]
+    req_ids, req_err = attempt._validate_resolution_request_envelope()
+    provenance_matches = False
+    if req_err is None and req_ids is not None and isinstance(attempt.revision_resolution_request, dict):
+        req = attempt.revision_resolution_request
+        mode = req.get("mode", "targeted_revision")
+        fallback_instr = req.get("source_revision_instructions") if mode == "targeted_revision" else None
+        expected_bindings, expected_shared_digest = build_blocker_bindings(outstanding_blockers, shared_requirements)
+        expected_binding_map = dict(expected_bindings)
+        actual_binding_map = {
+            str(item["finding_id"]): blocker_binding_digest(item, fallback_revision_instructions=fallback_instr)
+            for item in req["blocking_findings"]
+        }
+        actual_shared_digest = shared_requirements_binding_digest(req.get("shared_requirements") or ())
+        provenance_matches = (
+            actual_binding_map == expected_binding_map
+            and actual_shared_digest == expected_shared_digest
+        )
     can_clear = (
-        attempt.revision_resolution_request is not None
+        provenance_matches
         and len(returned_ids) == len(set(returned_ids))
         and set(returned_ids) == set(expected_ids)
         and attempt.evidence_check_blocker(decision) is None
@@ -502,8 +501,64 @@ def _reconcile_outstanding_blockers(
         ]
     else:
         retained = list(outstanding_blockers)
+    active_ids = {entry["finding_id"] for entry in retained}
+    kept_shared = [
+        req for req in shared_requirements
+        if any(fid in active_ids for fid in req.get("linked_finding_ids", ()))
+    ]
+    return retained, kept_shared
 
-    # 2. Obligation to RECORD newly raised blocking findings (even when resolution was missing/incomplete/unknown).
+
+def _append_post_critic_review_audit(revisions: list[dict], previous: Attempt, prev_attempt_number: int) -> None:
+    """Append resolution/evidence-check audit summary when advancing past a resolution-bearing Critic review."""
+    prev_decision = previous.paired_decision()
+    if (previous.revision_resolution_request is not None or previous.outstanding_blocker_ids) and prev_decision is not None:
+        res_blocker = previous.resolution_blocker(prev_decision)
+        ev_blocker = previous.evidence_check_blocker(prev_decision)
+        revisions.append({
+            "stage": "post_critic_review",
+            "attempt": prev_attempt_number,
+            "review_digest": previous.review.digest if previous.review else None,
+            "approved": prev_decision.approved,
+            "score": prev_decision.score,
+            "resolution_blocker": res_blocker,
+            "evidence_check_blocker": ev_blocker,
+            "blocking_resolutions": [item.model_dump() for item in prev_decision.blocking_resolutions],
+            "unresolved_finding_ids": [
+                item.finding_id for item in prev_decision.blocking_resolutions if not item.resolved
+            ],
+        })
+
+
+def _reconcile_outstanding_blockers(
+    outstanding_blockers: list[dict],
+    attempt: Attempt,
+    attempt_number: int,
+    next_blocker_seq: int,
+    shared_requirements: list[dict] | None = None,
+) -> tuple[list[dict], list[dict], int]:
+    """Update active mission blockers and shared review requirements fail-closed after a non-terminal attempt.
+
+    Separates authority to CLEAR existing blockers (requiring a valid, complete, current-review
+    resolution set matching every active finding_id with applicable evidence checks satisfied) from
+    the obligation to RECORD newly raised severity='block' findings and review-level requirements
+    from any valid paired Critic decision—including initial analytical, mixed, or non-localizable
+    blocking rejections. Unavailable/unparseable reviews and intermediate stage errors preserve
+    active state unchanged without fabricating findings.
+    """
+    active_shared = list(shared_requirements or [])
+    decision = attempt.paired_decision()
+    if decision is None:
+        return list(outstanding_blockers), active_shared, next_blocker_seq
+
+    # 1. Authority to CLEAR existing blockers: ONLY when resolution accounting is valid, complete,
+    # non-stale, and all application-owned evidence checks passed.
+    retained, kept_shared = _clear_resolved_blockers(
+        outstanding_blockers, active_shared, attempt, decision,
+    )
+
+    # 2. Obligation to RECORD newly raised blocking findings (even when resolution was missing/incomplete/unknown,
+    # or when no prior blockers were active yet).
     retained_sigs = {
         _finding_signature(entry["finding_type"], str(entry["affected_insight"]), str(entry["reason"]))
         for entry in retained
@@ -527,7 +582,6 @@ def _reconcile_outstanding_blockers(
         existing_blockers=retained,
     )
 
-    new_records: list[dict] = []
     for idx, finding in enumerate(new_blocks):
         fid = f"BF{next_blocker_seq}"
         next_blocker_seq += 1
@@ -544,16 +598,9 @@ def _reconcile_outstanding_blockers(
             "source_revision_instructions": decision.revision_instructions,
             "original_text": finding.affected_insight,
         }
-        new_records.append(rec)
         retained.append(rec)
 
     # 3. Preserve active shared review-level requirements until ALL linked blockers are cleared.
-    active_ids = {entry["finding_id"] for entry in retained}
-    kept_shared = [
-        req for req in active_shared
-        if any(fid in active_ids for fid in req.get("linked_finding_ids", ()))
-    ]
-
     if retained and (shared_sf or shared_rw):
         linked_ids = [entry["finding_id"] for entry in retained]
         # Avoid duplicating identical shared requirements if the exact same review digest was already recorded.
@@ -621,16 +668,21 @@ async def _shared_phase5_synthesis(
     shared_requirements: list[dict] = []
     next_blocker_seq = 1
     for number in range(1, 5):
+        blocker_bindings, shared_digest = build_blocker_bindings(outstanding_blockers, shared_requirements)
         attempt = Attempt(primary_questions=tuple(strategy.primary_questions),
                           business_hypothesis=strategy.business_hypothesis,
                           cross_sheet_hypothesis=strategy.cross_sheet_hypothesis,
                           analysis_mode=strategy.analysis_mode,
-                          exploration=strategy.exploration)
+                          exploration=strategy.exploration,
+                          outstanding_blocker_ids=tuple(fid for fid, _ in blocker_bindings),
+                          outstanding_blocker_bindings=blocker_bindings,
+                          shared_requirements_digest=shared_digest)
         if pending_targeted_revision is not None:
             source_num, source_attempt, base_draft, request, meta = pending_targeted_revision
             pending_targeted_revision = None
             attempt.evidence = _clone_evidence_ledger(source_attempt.evidence)
             attempt.revisions = source_attempt.revisions.copy()
+            _append_post_critic_review_audit(attempt.revisions, source_attempt, source_num)
             attempt.replay_history = source_attempt.replay_history.copy()
             attempt.evidence_history = tuple(evidence_history)
             attempt.original_draft = base_draft.model_copy(deep=True)
@@ -707,23 +759,7 @@ async def _shared_phase5_synthesis(
             if previous is not None:
                 attempt.evidence.invalid_requests = previous.evidence.invalid_requests.copy()
                 attempt.revisions = previous.revisions.copy()
-                prev_decision = previous.paired_decision()
-                if previous.revision_resolution_request is not None and prev_decision is not None:
-                    res_blocker = previous.resolution_blocker(prev_decision)
-                    ev_blocker = previous.evidence_check_blocker(prev_decision)
-                    attempt.revisions.append({
-                        "stage": "post_critic_review",
-                        "attempt": number - 1,
-                        "review_digest": previous.review.digest if previous.review else None,
-                        "approved": prev_decision.approved,
-                        "score": prev_decision.score,
-                        "resolution_blocker": res_blocker,
-                        "evidence_check_blocker": ev_blocker,
-                        "blocking_resolutions": [item.model_dump() for item in prev_decision.blocking_resolutions],
-                        "unresolved_finding_ids": [
-                            item.finding_id for item in prev_decision.blocking_resolutions if not item.resolved
-                        ],
-                    })
+                _append_post_critic_review_audit(attempt.revisions, previous, number - 1)
                 attempt.replay_history = previous.replay_history.copy()
                 attempt.evidence_history = tuple(evidence_history)
             attempt.evidence.join_audits = deps.evidence.join_audits.copy()
@@ -929,13 +965,12 @@ async def _shared_phase5_synthesis(
             last_draft = (draft, attempt.evidence)
         if attempt.structural_blocker() is None and attempt.report is not None:
             last_validated_attempt = (number, attempt)
-        if outstanding_blockers:
-            outstanding_blockers, shared_requirements, next_blocker_seq = _reconcile_outstanding_blockers(
-                outstanding_blockers, attempt, number, next_blocker_seq, shared_requirements,
-            )
         attempt_decision = attempt.paired_decision()
         if attempt_decision is not None:
             last_critic_attempt = (number, attempt)
+            prior_blockers, prior_shared = _clear_resolved_blockers(
+                outstanding_blockers, shared_requirements, attempt, attempt_decision,
+            )
             active_checks = attempt.active_evidence_checks()
             checks_allow_targeted = (
                 not active_checks
@@ -948,8 +983,11 @@ async def _shared_phase5_synthesis(
                     )
                 )
             )
+            planned_targeted = False
             if (
-                number < 4
+                not prior_blockers
+                and not prior_shared
+                and number < 4
                 and not post_critic_revision_used
                 and attempt.structural_blocker() is None
                 and attempt.report is not None
@@ -971,11 +1009,17 @@ async def _shared_phase5_synthesis(
                         source_draft_digest=plan.request["base_digest"],
                         source_review_digest=attempt.review.digest if attempt.review else "",
                     )
+                    shared_requirements = []
                     next_blocker_seq += len(outstanding_blockers)
                     pending_targeted_revision = (
                         number, attempt, draft.model_copy(deep=True), plan.request, plan.metadata,
                     )
                     post_critic_revision_used = True
+                    planned_targeted = True
+            if not planned_targeted:
+                outstanding_blockers, shared_requirements, next_blocker_seq = _reconcile_outstanding_blockers(
+                    outstanding_blockers, attempt, number, next_blocker_seq, shared_requirements,
+                )
         previous = attempt
     return attempt
 

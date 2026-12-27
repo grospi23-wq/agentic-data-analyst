@@ -187,12 +187,15 @@ fix_instructions, any source_revision_instructions, and any shared_requirements.
 blocking_resolutions for every listed finding_id (no missing, duplicate, or unknown IDs), setting
 resolved=true only when the CURRENT validated report and CURRENT verified evidence genuinely resolve
 that requirement without introducing a new unsupported claim or distortion. On full_recovery attempts,
-a blocker may be resolved legitimately through corrected wording, removal of the unsupported assertion,
-or replacement with supported analysis; do not require identical wording, line positions, or historical
-evidence IDs. Cosmetic, evasive, meaningless, or wording-only edits that leave an analytical or
-evidence requirement unsatisfied do not resolve a blocking finding (set resolved=false and
-approved=false). On ordinary reviews without revision_resolution_request, leave blocking_resolutions
-empty.
+a blocker may be resolved legitimately through substantive analytical correction or additional verified
+evidence where needed, corrected wording, removal of the unsupported assertion, replacement with
+supported analysis, or an explicitly reasoned reassessment showing from current verified evidence that
+the prior blocking finding itself was mistaken; do not require identical wording, line positions,
+unnecessary new measurements, or historical evidence IDs. Repeating substantively unchanged analysis
+with fresh current-attempt evidence IDs, cosmetic/evasive/meaningless edits, wording-only edits that
+leave an analytical or evidence requirement unsatisfied, or bare unsupported assertions of resolution
+do not resolve a blocking finding (set resolved=false and approved=false). On ordinary reviews without
+revision_resolution_request, leave blocking_resolutions empty.
 
 APPLICATION-OWNED EVIDENCE CHECKS:
 When the review payload contains evidence_checks, you MUST return exactly one typed entry in

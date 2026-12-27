@@ -25,8 +25,8 @@ from lib.measurements import (
 from lib.population import Population, ROW_SCOPE, frame_digest
 from generated_modules.data_profiler import ProfilerReport
 from schema import (
-    AggregateClaim, AnalyticalObligation, AnalystDraft, AnalystOutput, ChartSpec, CriticReport, DraftChart,
-    DraftObligation, StrategyExploration,
+    AggregateClaim, AnalyticalObligation, AnalystDraft, AnalystOutput, ChartSpec, CriticalFinding,
+    CriticReport, DraftChart, DraftObligation, StrategyExploration,
 )
 
 Metric = str
@@ -1976,6 +1976,80 @@ def _report_binding_digest(report: AnalystOutput | None, ledger: EvidenceLedger)
     return hashlib.sha256(data.encode()).hexdigest()
 
 
+_ALLOWED_FINDING_TYPES = frozenset(get_args(CriticalFinding.model_fields["finding_type"].annotation))
+_HEX_SHA256 = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _norm_optional_instructions(value: Any) -> str | None:
+    return value if isinstance(value, str) and value.strip() else None
+
+
+def blocker_binding_digest(
+    entry: Mapping[str, Any],
+    *,
+    fallback_revision_instructions: Any = None,
+) -> str:
+    """Deterministic SHA-256 provenance binding over one substantive blocking finding."""
+    src_instr = _norm_optional_instructions(entry.get("source_revision_instructions"))
+    if src_instr is None:
+        src_instr = _norm_optional_instructions(fallback_revision_instructions)
+    payload = {
+        "finding_id": entry.get("finding_id"),
+        "source_attempt": entry.get("source_attempt"),
+        "source_review_digest": entry.get("source_review_digest"),
+        "finding_type": entry.get("finding_type"),
+        "severity": entry.get("severity"),
+        "affected_insight": entry.get("affected_insight"),
+        "reason": entry.get("reason"),
+        "aligned_structural_failures": list(entry.get("aligned_structural_failures") or ()),
+        "fix_instructions": list(entry.get("fix_instructions") or ()),
+        "source_revision_instructions": src_instr,
+        "original_text": entry.get("original_text"),
+    }
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+    ).hexdigest()
+
+
+def shared_requirements_binding_digest(shared_requirements: Sequence[Mapping[str, Any]]) -> str | None:
+    """Deterministic SHA-256 binding over active review-level shared requirements."""
+    if not shared_requirements:
+        return None
+    canonical = [
+        {
+            "source_attempt": req.get("source_attempt"),
+            "source_review_digest": req.get("source_review_digest"),
+            "linked_finding_ids": list(req.get("linked_finding_ids") or ()),
+            "structural_failures": list(req.get("structural_failures") or ()),
+            "required_rewrites": [
+                {
+                    "issue_type": rw.get("issue_type"),
+                    "fix_instruction": rw.get("fix_instruction"),
+                }
+                for rw in (req.get("required_rewrites") or ())
+                if isinstance(rw, Mapping)
+            ],
+            "revision_instructions": _norm_optional_instructions(req.get("revision_instructions")),
+        }
+        for req in shared_requirements
+    ]
+    return hashlib.sha256(
+        json.dumps(canonical, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+    ).hexdigest()
+
+
+def build_blocker_bindings(
+    outstanding_blockers: Sequence[Mapping[str, Any]],
+    shared_requirements: Sequence[Mapping[str, Any]] = (),
+) -> tuple[tuple[tuple[str, str], ...], str | None]:
+    """Derive compact immutable provenance bindings from authoritative active mission blockers."""
+    bindings = tuple(
+        (str(entry["finding_id"]), blocker_binding_digest(entry))
+        for entry in outstanding_blockers
+    )
+    return bindings, shared_requirements_binding_digest(shared_requirements)
+
+
 @dataclass
 class Attempt:
     evidence: EvidenceLedger = field(default_factory=EvidenceLedger)
@@ -1989,6 +2063,9 @@ class Attempt:
     draft_obligations: tuple[DraftObligation, ...] = ()
     draft_charts: tuple[DraftChart, ...] = ()
     revisions: list[dict] = field(default_factory=list)
+    outstanding_blocker_ids: tuple[str, ...] = ()
+    outstanding_blocker_bindings: tuple[tuple[str, str], ...] = ()
+    shared_requirements_digest: str | None = None
     revision_resolution_request: dict | None = None
     evidence_checks: list[dict] = field(default_factory=list)
     _evidence_checks_report_digest: str | None = field(default=None, repr=False, compare=False)
@@ -2120,6 +2197,12 @@ class Attempt:
         parts = [self.review_payload(), self.evidence.source_fingerprints, bindings, history_digest, original]
         if self.coverage_source_json is not None:
             parts.append(self.coverage_source_json)
+        if self.outstanding_blocker_ids:
+            parts.append(list(self.outstanding_blocker_ids))
+        if self.outstanding_blocker_bindings:
+            parts.append({"outstanding_blocker_bindings": [list(pair) for pair in self.outstanding_blocker_bindings]})
+        if self.shared_requirements_digest is not None:
+            parts.append({"shared_requirements_digest": self.shared_requirements_digest})
         data = json.dumps(
             parts,
             sort_keys=True, separators=(",", ":"),
@@ -2152,50 +2235,245 @@ class Attempt:
             return "All original CDO obligations must be answered for publication."
         return None
 
-    def resolution_blocker(self, critic: CriticReport) -> str | None:
-        """Enforce explicit, complete, non-contradictory Critic resolution of original blocking findings."""
+    def _validate_resolution_request_envelope(self) -> tuple[list[str] | None, str | None]:
+        """Validate revision_resolution_request structure, draft/attempt binding, provenance, and active blocker coverage."""
+        raw_active_ids = list(self.outstanding_blocker_ids)
+        if raw_active_ids and (
+            any(not isinstance(fid, str) or not fid.strip() or fid != fid.strip() for fid in raw_active_ids)
+            or len(set(raw_active_ids)) != len(raw_active_ids)
+        ):
+            return None, "Active mission blocking finding IDs are invalid or duplicated."
+
+        binding_map: dict[str, str] = {}
+        binding_ids: list[str] = []
+        for pair in self.outstanding_blocker_bindings:
+            if not isinstance(pair, (tuple, list)) or len(pair) != 2:
+                return None, "Active mission blocker provenance bindings are malformed."
+            fid, digest = pair
+            if (
+                not isinstance(fid, str) or not fid.strip() or fid != fid.strip()
+                or fid in binding_map
+                or not isinstance(digest, str) or _HEX_SHA256.match(digest) is None
+            ):
+                return None, "Active mission blocker provenance bindings are invalid or duplicated."
+            binding_map[fid] = digest
+            binding_ids.append(fid)
+
+        if raw_active_ids and binding_ids and raw_active_ids != binding_ids:
+            return None, "Active mission blocking finding IDs disagree with blocker provenance bindings."
+
+        if self.shared_requirements_digest is not None:
+            if not isinstance(self.shared_requirements_digest, str) or _HEX_SHA256.match(self.shared_requirements_digest) is None:
+                return None, "Active mission shared requirements binding digest is invalid."
+            if not (binding_ids or raw_active_ids):
+                return None, "Active mission shared requirements require active mission blockers."
+
+        active_ids = binding_ids or raw_active_ids
+
         if self.revision_resolution_request is None:
-            unresolved = [item.finding_id for item in critic.blocking_resolutions if not item.resolved]
-            if unresolved:
-                return f"Unresolved blocking finding resolution(s): {', '.join(unresolved)}."
-            return None
+            if active_ids:
+                return None, (
+                    "Active mission blocking finding(s) require an explicit resolution request "
+                    f"and Critic resolution before publication: {', '.join(active_ids)}."
+                )
+            return None, None
 
         req = self.revision_resolution_request
+        if not isinstance(req, dict):
+            return None, "Post-Critic revision resolution request is malformed."
         raw_items = req.get("blocking_findings")
         if not isinstance(raw_items, list) or not raw_items:
-            return "Post-Critic revision resolution request is missing expected blocking findings."
+            return None, "Post-Critic revision resolution request is missing expected blocking findings."
+
+        mode = req.get("mode", "targeted_revision")
+        if mode not in {"targeted_revision", "full_recovery"}:
+            return None, "Unknown resolution request mode."
+        attempt_num = req.get("revision_attempt") if mode == "targeted_revision" else req.get("review_attempt")
+        if not isinstance(attempt_num, int) or isinstance(attempt_num, bool) or attempt_num < 1:
+            label = "revision_attempt" if mode == "targeted_revision" else "review_attempt"
+            prefix = "Post-Critic revision" if mode == "targeted_revision" else "Full recovery"
+            return None, f"{prefix} resolution request is missing a valid {label}."
+        if self.evidence_history and attempt_num != len(self.evidence_history) + 1:
+            label = "revision_attempt" if mode == "targeted_revision" else "review_attempt"
+            prefix = "Post-Critic revision" if mode == "targeted_revision" else "Full recovery"
+            return None, f"{prefix} resolution request {label} is stale."
+
+        history_by_attempt = {snap.attempt_number: snap for snap in self.evidence_history}
+        fallback_instr = req.get("source_revision_instructions") if mode == "targeted_revision" else None
+
         expected_ids: list[str] = []
+        item_digests: dict[str, str] = {}
         for item in raw_items:
-            fid = item.get("finding_id") if isinstance(item, dict) else None
-            if not isinstance(fid, str) or not fid.strip() or fid in expected_ids:
-                return "Post-Critic revision resolution request has invalid or duplicate finding IDs."
+            if not isinstance(item, dict):
+                return None, "Post-Critic revision resolution request contains a malformed blocking finding."
+            fid = item.get("finding_id")
+            if not isinstance(fid, str) or not fid.strip() or fid != fid.strip() or fid in expected_ids:
+                return None, "Post-Critic revision resolution request has invalid or duplicate finding IDs."
+            src_attempt = item.get("source_attempt")
+            if (
+                not isinstance(src_attempt, int)
+                or isinstance(src_attempt, bool)
+                or src_attempt < 1
+                or src_attempt >= attempt_num
+            ):
+                return None, "Post-Critic revision resolution request has an invalid or stale source_attempt."
+            src_review_digest = item.get("source_review_digest")
+            if not isinstance(src_review_digest, str) or not src_review_digest.strip() or src_review_digest != src_review_digest.strip():
+                return None, "Post-Critic revision resolution request is missing a valid source_review_digest."
+            ftype = item.get("finding_type")
+            if not isinstance(ftype, str) or ftype not in _ALLOWED_FINDING_TYPES:
+                return None, "Post-Critic revision resolution request has a missing or invalid finding_type."
+            if item.get("severity") != "block":
+                return None, "Post-Critic revision resolution request blocking finding must have severity='block'."
+            affected = item.get("affected_insight")
+            if not isinstance(affected, str) or not affected.strip():
+                return None, "Post-Critic revision resolution request is missing affected_insight."
+            reason = item.get("reason")
+            if not isinstance(reason, str) or not reason.strip():
+                return None, "Post-Critic revision resolution request is missing reason."
+            aligned_sf = item.get("aligned_structural_failures")
+            if not isinstance(aligned_sf, list) or any(not isinstance(s, str) for s in aligned_sf):
+                return None, "Post-Critic revision resolution request has invalid aligned_structural_failures."
+            fix_instrs = item.get("fix_instructions")
+            if not isinstance(fix_instrs, list) or any(not isinstance(s, str) for s in fix_instrs):
+                return None, "Post-Critic revision resolution request has invalid fix_instructions."
+            orig_text = item.get("original_text")
+            if not isinstance(orig_text, str) or not orig_text.strip():
+                return None, "Post-Critic revision resolution request is missing original_text."
+            if "source_revision_instructions" in item and item["source_revision_instructions"] is not None:
+                if not isinstance(item["source_revision_instructions"], str):
+                    return None, "Post-Critic revision resolution request has invalid source_revision_instructions."
+            if mode == "targeted_revision":
+                target = item.get("target")
+                rev_text = item.get("revised_text")
+                if not isinstance(target, str) or "/" not in target or not target.strip():
+                    return None, "Post-Critic revision resolution request is missing a valid target."
+                if not isinstance(rev_text, str) or not rev_text.strip():
+                    return None, "Post-Critic revision resolution request is missing revised_text."
+                if (
+                    item.get("source_attempt") != req.get("source_attempt")
+                    or item.get("source_review_digest") != req.get("source_review_digest")
+                ):
+                    return None, "Post-Critic revision resolution request item provenance disagrees with request header."
+            if history_by_attempt:
+                snap = history_by_attempt.get(src_attempt)
+                if snap is None or snap.review_digest is None or snap.review_decision_json is None:
+                    return None, "Resolution request references an unrecorded source_attempt."
+                if snap.review_digest != src_review_digest:
+                    return None, "Resolution request source_review_digest does not match recorded review history."
             expected_ids.append(fid)
+            item_digests[fid] = blocker_binding_digest(item, fallback_revision_instructions=fallback_instr)
+
+        raw_shared = req.get("shared_requirements")
+        shared_list: list[Mapping[str, Any]] = []
+        if raw_shared is not None:
+            if mode != "full_recovery" or not isinstance(raw_shared, list):
+                return None, "Resolution request shared_requirements is malformed."
+            for sr in raw_shared:
+                if not isinstance(sr, dict):
+                    return None, "Resolution request shared_requirements entry is malformed."
+                sr_attempt = sr.get("source_attempt")
+                sr_digest = sr.get("source_review_digest")
+                linked = sr.get("linked_finding_ids")
+                sr_sf = sr.get("structural_failures")
+                sr_rw = sr.get("required_rewrites")
+                if (
+                    not isinstance(sr_attempt, int) or isinstance(sr_attempt, bool)
+                    or sr_attempt < 1 or sr_attempt >= attempt_num
+                    or not isinstance(sr_digest, str) or not sr_digest.strip() or sr_digest != sr_digest.strip()
+                    or not isinstance(linked, list) or not linked
+                    or any(not isinstance(fid, str) or not fid.strip() or fid != fid.strip() for fid in linked)
+                    or not isinstance(sr_sf, list) or any(not isinstance(s, str) for s in sr_sf)
+                    or not isinstance(sr_rw, list)
+                    or any(
+                        not isinstance(rw, dict)
+                        or not isinstance(rw.get("issue_type"), str)
+                        or not isinstance(rw.get("fix_instruction"), str)
+                        for rw in sr_rw
+                    )
+                ):
+                    return None, "Resolution request shared_requirements entry has invalid provenance or fields."
+                if history_by_attempt:
+                    snap = history_by_attempt.get(sr_attempt)
+                    if snap is None or snap.review_digest is None or snap.review_decision_json is None:
+                        return None, "Resolution request shared_requirements references an unrecorded source_attempt."
+                    if snap.review_digest != sr_digest:
+                        return None, "Resolution request shared_requirements source_review_digest does not match recorded history."
+                shared_list.append(sr)
+
+        if active_ids and set(expected_ids) != set(active_ids):
+            missing_from_req = [fid for fid in active_ids if fid not in set(expected_ids)]
+            if missing_from_req:
+                return None, (
+                    "Resolution request is missing active mission blocking finding(s): "
+                    f"{', '.join(missing_from_req)}."
+                )
+            extra_in_req = [fid for fid in expected_ids if fid not in set(active_ids)]
+            return None, (
+                "Resolution request contains unexpected blocking finding(s): "
+                f"{', '.join(extra_in_req)}."
+            )
+
+        if binding_map:
+            mismatched = [fid for fid in binding_ids if item_digests.get(fid) != binding_map[fid]]
+            if mismatched:
+                return None, (
+                    "Resolution request blocker provenance or content does not match active mission blocker(s): "
+                    f"{', '.join(mismatched)}."
+                )
+
+        actual_shared_digest = shared_requirements_binding_digest(shared_list)
+        if self.shared_requirements_digest is not None:
+            if mode != "full_recovery" or actual_shared_digest != self.shared_requirements_digest:
+                return None, "Resolution request shared requirements do not match active mission shared requirements."
+        elif binding_map and actual_shared_digest is not None:
+            return None, "Resolution request contains unexpected shared requirements."
 
         # Bind the resolution requirement to the reviewed draft for both targeted revision and full recovery.
-        mode = req.get("mode", "targeted_revision")
         if mode == "targeted_revision":
+            req_src_attempt = req.get("source_attempt")
+            req_src_draft = req.get("source_draft_digest")
+            if (
+                not isinstance(req_src_attempt, int) or isinstance(req_src_attempt, bool)
+                or req_src_attempt < 1 or req_src_attempt >= attempt_num
+                or not isinstance(req_src_draft, str) or not req_src_draft.strip()
+            ):
+                return None, "Post-Critic revision resolution request header provenance is invalid."
             rev_entries = [r for r in self.revisions if isinstance(r, dict) and r.get("stage") == "post_critic_revision"]
             if not rev_entries:
-                return "Post-Critic revision audit record is missing for resolution verification."
+                return None, "Post-Critic revision audit record is missing for resolution verification."
             latest_rev = rev_entries[-1]
             if (latest_rev.get("status") != "validated"
                     or not isinstance(req.get("revised_draft_digest"), str)
                     or latest_rev.get("after") != req.get("revised_draft_digest")
                     or latest_rev.get("source_review_digest") != req.get("source_review_digest")):
-                return "Post-Critic revision resolution request does not match the reviewed revised draft."
-        elif mode == "full_recovery":
+                return None, "Post-Critic revision resolution request does not match the reviewed revised draft."
+        else:
             current_digest = req.get("current_draft_digest")
-            review_attempt = req.get("review_attempt")
             if not isinstance(current_digest, str) or not current_digest.strip():
-                return "Full recovery resolution request is missing current_draft_digest."
+                return None, "Full recovery resolution request is missing current_draft_digest."
             attempt_after = [
                 r.get("after") for r in self.revisions
-                if isinstance(r, dict) and r.get("attempt") == review_attempt and isinstance(r.get("after"), str)
+                if isinstance(r, dict) and r.get("attempt") == attempt_num and isinstance(r.get("after"), str)
             ]
             if attempt_after and attempt_after[-1] != current_digest:
-                return "Full recovery resolution request does not match the reviewed current draft."
-        else:
-            return "Unknown resolution request mode."
+                return None, "Full recovery resolution request does not match the reviewed current draft."
+
+        return expected_ids, None
+
+    def resolution_blocker(self, critic: CriticReport) -> str | None:
+        """Enforce explicit, complete, non-contradictory Critic resolution of original blocking findings."""
+        expected_ids, envelope_error = self._validate_resolution_request_envelope()
+        if envelope_error is not None:
+            return envelope_error
+        if expected_ids is None:
+            unresolved = [item.finding_id for item in critic.blocking_resolutions if not item.resolved]
+            if unresolved:
+                return f"Unresolved blocking finding resolution(s): {', '.join(unresolved)}."
+            if critic.blocking_resolutions:
+                unexpected = [item.finding_id for item in critic.blocking_resolutions]
+                return f"Critic review returned unexpected blocking finding resolution(s): {', '.join(unexpected)}."
+            return None
 
         seen_ids: list[str] = []
         by_id: dict[str, Any] = {}
