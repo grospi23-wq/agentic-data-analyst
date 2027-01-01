@@ -319,8 +319,11 @@ async def _run_analysis_code(deps: AnalystDeps, code: str) -> str:
 
 @analyst_agent.tool
 async def execute_python_analysis(ctx: RunContext[AnalystDeps], code: str, structured: bool = False) -> str:
-    """Explore the current attempt. For a bounded aggregate table or summary, set structured=true
-    and end with the desired expression. Exploratory outputs cannot support published claims.
+    """Explore the current attempt using DataFrames in dfs[table_name], pandas as pd and NumPy as np.
+    Local structured exploration requires structured=true and a final expression.
+    Structured output is limited to 8 rows × 6 columns per DataFrame and 12 entries per
+    dictionary or list, subject to additional serialization limits.
+    Exploratory outputs cannot support published claims.
     """
     payload: dict[str, Any] = {}
     try:
