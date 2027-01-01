@@ -1,0 +1,748 @@
+"""Compact Critic-facing projection of canonical review data and ranking comparison cues.
+
+Canonical Attempt.review_payload(), Attempt.digest(), retry_review_context(), and
+analyst_retry_context() remain untouched. This module builds a non-redundant view for
+critic_agent bound to the exact canonical attempt digest, surfaces clear grouped-ranking
+summaries once per claim alongside prose, preserves uncited and failed measurements, and
+emits deterministic cues when co-cited comparable ranked claims have conflicting extrema.
+"""
+
+from __future__ import annotations
+
+from collections import Counter
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+import json
+from typing import Any
+
+from lib.measurements import GroupedResult, GroupRow, MeasurementResult, MeasurementSpec, ScalarClaim
+from lib.validation import Attempt, Evidence, REFERENCE
+from schema import AggregateClaim, AnalystOutput
+
+_REDUNDANT_INTERACTION_FIELDS = frozenset({
+    "observed_group_keys",
+    "observed_group_values",
+    "filters_canonical",
+    "distinct_values_by_dimension",
+})
+
+
+def _compact_ratio_details(result: MeasurementResult) -> str:
+    support = result.ratio
+    if support is None:
+        return "ratio support unavailable"
+    if support.numerator_sum is None or support.denominator_sum is None:
+        parts = ["paired sums unavailable"]
+    else:
+        x, y = support.numerator_sum, support.denominator_sum
+        x_txt = x.value if x.precision == "exact" else f"{x.value} ({x.precision})"
+        y_txt = y.value if y.precision == "exact" else f"{y.value} ({y.precision})"
+        parts = [f"sums={x_txt}/{y_txt}"]
+    if result.unknown or support.missing_numerator or support.missing_denominator or support.missing_both:
+        parts.append(
+            f"incomplete={result.unknown} "
+            f"(num_miss={support.missing_numerator}, den_miss={support.missing_denominator}, both={support.missing_both})"
+        )
+    if support.zero_denominators:
+        parts.append(f"zero_den={support.zero_denominators}")
+    if support.negative_denominators:
+        parts.append(f"neg_den={support.negative_denominators}")
+    return ", ".join(parts)
+
+
+def _format_group_key(columns: Sequence[str], row_key: Sequence[Any]) -> str:
+    """Format a typed group key clearly while distinguishing missing keys from text 'missing'."""
+    parts: list[str] = []
+    for column, part in zip(columns, row_key, strict=True):
+        if part is None:
+            parts.append(f"{column}=missing")
+        elif part.kind == "text":
+            parts.append(f"{column}={json.dumps(part.value, ensure_ascii=False)}")
+        else:
+            parts.append(f"{column}={part.kind}({part.value})")
+    return ", ".join(parts)
+
+
+def _canonical_group_identity(columns: Sequence[str], row_key: Sequence[Any]) -> tuple[tuple[str, str], ...]:
+    """Column-name-bound canonical group key identity independent of grouping column ordering."""
+    return tuple(sorted(
+        (column, "__MISSING__" if part is None else part.model_dump_json())
+        for column, part in zip(columns, row_key, strict=True)
+    ))
+
+
+def _short_measure_name(spec: MeasurementSpec) -> str:
+    if spec.method == "ratio_of_sums":
+        return f"ratio_of_sums({spec.numerator_column}/{spec.denominator_column}, {spec.ratio_scale})"
+    if spec.method == "pearson" and spec.column is not None and spec.second_column is not None:
+        return f"pearson({spec.column}, {spec.second_column})"
+    if spec.event is not None:
+        return f"{spec.method}({spec.event.describe()})"
+    if spec.column is not None:
+        return f"{spec.method}({spec.column})"
+    return spec.method
+
+
+def _compact_spec_fields(spec: MeasurementSpec) -> dict[str, Any]:
+    fields: dict[str, Any] = {
+        "table": spec.table,
+        "population": spec.population,
+        "method": spec.method,
+    }
+    if spec.column is not None:
+        fields["column"] = spec.column
+    if spec.second_column is not None:
+        fields["second_column"] = spec.second_column
+    if spec.method == "ratio_of_sums":
+        fields["numerator_column"] = spec.numerator_column
+        fields["denominator_column"] = spec.denominator_column
+        fields["missing_policy"] = spec.missing_policy
+        fields["ratio_scale"] = spec.ratio_scale
+    if spec.filters:
+        fields["filters"] = [pred.describe() for pred in spec.filters]
+    if spec.event is not None:
+        fields["event"] = spec.event.describe()
+    if spec.denominator_policy is not None:
+        fields["denominator_policy"] = spec.denominator_policy
+    return fields
+
+
+@dataclass(frozen=True)
+class _DerivedRanking:
+    ranking_available: bool
+    all_groups_shown: bool
+    leaders_complete: bool
+    leader_keys: frozenset[tuple[tuple[str, str], ...]]
+    laggard_keys: frozenset[tuple[tuple[str, str], ...]] | None
+    summary: dict[str, Any]
+
+
+def _derive_ranking(spec: MeasurementSpec, result: GroupedResult) -> _DerivedRanking:
+    """Derive ranking availability, coverage, canonical extrema keys, and summary once."""
+    assert spec.grouping is not None
+    cols = spec.grouping.columns
+    groups = result.groups
+    all_groups_shown = result.omitted_groups == 0 and len(groups) == result.group_count
+    ranking_available = bool(result.defined and groups)
+    summary: dict[str, Any] = {
+        "ranking_available": ranking_available,
+        "all_groups_shown": all_groups_shown,
+        "group_count": result.group_count,
+        "shown_groups": len(groups),
+        "omitted_groups": result.omitted_groups,
+    }
+    if not ranking_available:
+        return _DerivedRanking(
+            ranking_available=False,
+            all_groups_shown=all_groups_shown,
+            leaders_complete=False,
+            leader_keys=frozenset(),
+            laggard_keys=None,
+            summary=summary,
+        )
+
+    top_rank = groups[0].rank
+    leaders = [row for row in groups if row.rank == top_rank]
+    leaders_complete = result.omitted_groups == 0 or groups[-1].rank > top_rank
+    leader_keys = frozenset(_canonical_group_identity(cols, row.key) for row in leaders)
+    leader_entry: dict[str, Any] = {
+        "rank": top_rank,
+        "value": leaders[0].measure.value,
+        "tied": len(leaders) > 1,
+        "groups": [_format_group_key(cols, row.key) for row in leaders],
+    }
+    if not leaders_complete:
+        leader_entry["may_be_truncated"] = True
+    summary["leaders"] = leader_entry
+
+    bot_rank = groups[-1].rank
+    bottom = [row for row in groups if row.rank == bot_rank]
+    bottom_entry: dict[str, Any] = {
+        "rank": bot_rank,
+        "value": bottom[0].measure.value,
+        "tied": len(bottom) > 1,
+        "groups": [_format_group_key(cols, row.key) for row in bottom],
+    }
+    laggard_keys: frozenset[tuple[tuple[str, str], ...]] | None = None
+    if all_groups_shown:
+        laggard_keys = frozenset(_canonical_group_identity(cols, row.key) for row in bottom)
+        summary["laggards"] = bottom_entry
+        if top_rank == bot_rank and len(groups) > 1:
+            summary["all_groups_tied"] = True
+    else:
+        summary["global_minimum_known"] = False
+        summary["lowest_shown"] = bottom_entry
+        summary["truncation_note"] = (
+            f"{result.omitted_groups} group(s) omitted beyond display limit; "
+            "omitted groups may tie the cutoff rank or rank lower, and global minimum is not observed."
+        )
+    return _DerivedRanking(
+        ranking_available=True,
+        all_groups_shown=all_groups_shown,
+        leaders_complete=leaders_complete,
+        leader_keys=leader_keys,
+        laggard_keys=laggard_keys,
+        summary=summary,
+    )
+
+
+def _format_group_row(
+    spec: MeasurementSpec,
+    row: GroupRow,
+    *,
+    shared_unit: str | None,
+    shared_precision: str | None,
+    ranked: bool = True,
+) -> str:
+    assert spec.grouping is not None
+    m = row.measure
+    key_text = _format_group_key(spec.grouping.columns, row.key)
+    value_text = m.value if m.value is not None else "undefined"
+    if shared_unit is None:
+        value_text = f"{value_text} {m.unit}"
+    details = [f"n={m.valid}/{m.eligible}"]
+    if m.unknown:
+        details.append(f"unknown={m.unknown}")
+    if m.denominator is not None:
+        details.append(f"{m.numerator}/{m.denominator}")
+    if spec.method == "ratio_of_sums":
+        details.append(_compact_ratio_details(m))
+    if shared_precision is None:
+        details.append(m.precision)
+    if row.share is not None:
+        details.append(f"share={row.share.value}% ({row.share.precision})")
+    if row.cumulative is not None:
+        details.append(f"cumulative={row.cumulative.value}% ({row.cumulative.precision})")
+    if m.limitation:
+        details.append(f"limitation={m.limitation}")
+    body = f"{key_text} | {value_text} ({'; '.join(details)})"
+    return f"Rank {row.rank} | {body}" if ranked else body
+
+
+def _compact_grouping_info(spec: MeasurementSpec, *, include_limit: bool) -> dict[str, Any]:
+    assert spec.grouping is not None
+    info: dict[str, Any] = {
+        "columns": list(spec.grouping.columns),
+        "missing": spec.grouping.missing,
+        "view": spec.grouping.view,
+    }
+    if include_limit:
+        info["limit"] = spec.grouping.limit
+    return info
+
+
+def _project_comparison(
+    spec: MeasurementSpec,
+    result: GroupedResult | None,
+    *,
+    status: str | None = None,
+    reason: str | None = None,
+    ranked: bool = True,
+) -> dict[str, Any]:
+    """Preserve requested comparison operation, typed keys, available operands, and failure reason."""
+    assert spec.grouping is not None and spec.grouping.comparison is not None
+    comp_spec = spec.grouping.comparison
+    cols = spec.grouping.columns
+    computed = result is not None and result.comparison is not None
+    comp: dict[str, Any] = {
+        "operation": comp_spec.operation,
+        "status": "computed" if computed else (status or "undefined"),
+        "baseline_key": _format_group_key(cols, comp_spec.baseline),
+        "target_key": _format_group_key(cols, comp_spec.target),
+    }
+
+    if result is not None:
+        operands_by_key = {row.key: row for row in result.groups}
+        for row in result.comparison_groups:
+            operands_by_key[row.key] = row
+        left = operands_by_key.get(comp_spec.baseline)
+        right = operands_by_key.get(comp_spec.target)
+        if left is not None:
+            comp["baseline_value"] = left.measure.value
+        if right is not None:
+            comp["target_value"] = right.measure.value
+        shown_keys = {row.key for row in result.groups}
+        off_screen = [
+            _format_group_row(spec, operand, shared_unit=None, shared_precision=None, ranked=ranked)
+            for operand in (left, right)
+            if operand is not None and operand.key not in shown_keys
+        ]
+        if off_screen:
+            comp["off_screen_groups"] = off_screen
+
+    if computed:
+        assert result is not None and result.comparison is not None
+        comp["value"] = result.comparison.value
+        comp["unit"] = result.comparison_unit
+        comp["precision"] = result.comparison.precision
+    else:
+        comp_reason = (result.limitation if result is not None else None) or reason
+        if comp_reason:
+            comp["reason"] = comp_reason
+    return comp
+
+
+def _project_grouped_result(spec: MeasurementSpec, result: GroupedResult) -> dict[str, Any]:
+    assert spec.grouping is not None
+    derived = _derive_ranking(spec, result)
+    scope_parts = [
+        f"{result.eligible} eligible of {result.source_rows} rows",
+        f"{result.valid} valid",
+        f"{result.unknown} unknown",
+    ]
+    if result.filter_unknown:
+        scope_parts.append(f"{result.filter_unknown} filter_unknown")
+    if result.missing_key_rows:
+        scope_parts.append(f"{result.missing_key_rows} missing_key_rows")
+    scope_parts.append(f"{len(result.groups)} of {result.group_count} groups shown")
+    if result.omitted_groups:
+        scope_parts.append(f"{result.omitted_groups} omitted")
+
+    units = {row.measure.unit for row in result.groups}
+    precisions = {row.measure.precision for row in result.groups}
+    shared_unit = next(iter(units)) if len(units) == 1 else None
+    shared_precision = next(iter(precisions)) if len(precisions) == 1 else None
+
+    out: dict[str, Any] = {
+        "grouping": _compact_grouping_info(spec, include_limit=bool(result.omitted_groups)),
+        "scope": ", ".join(scope_parts),
+    }
+    if shared_unit is not None:
+        out["unit"] = shared_unit
+    if shared_precision is not None:
+        out["precision"] = shared_precision
+    out["ranking_summary"] = derived.summary
+    group_lines = [
+        _format_group_row(
+            spec,
+            row,
+            shared_unit=shared_unit,
+            shared_precision=shared_precision,
+            ranked=derived.ranking_available,
+        )
+        for row in result.groups
+    ]
+    out["rows" if derived.ranking_available else "groups"] = group_lines
+    if result.total is not None:
+        out["total"] = f"{result.total.value} ({result.total.precision})"
+    if spec.grouping.comparison is not None:
+        out["comparison"] = _project_comparison(spec, result, ranked=derived.ranking_available)
+    if result.limitation is not None:
+        out["limitation"] = result.limitation
+    return out
+
+
+def _project_scalar_result(spec: MeasurementSpec, result: MeasurementResult) -> dict[str, Any]:
+    count_parts = [
+        f"{result.eligible} eligible of {result.source_rows} rows",
+        f"{result.valid} valid",
+        f"{result.unknown} unknown",
+    ]
+    if result.filter_unknown:
+        count_parts.append(f"{result.filter_unknown} filter_unknown")
+    out: dict[str, Any] = {
+        "value": result.value,
+        "unit": result.unit,
+        "precision": result.precision,
+        "counts": ", ".join(count_parts),
+    }
+    if result.denominator is not None:
+        out["numerator"] = result.numerator
+        out["denominator"] = result.denominator
+    if spec.method == "ratio_of_sums":
+        out["ratio_support"] = _compact_ratio_details(result)
+    if result.limitation is not None:
+        out["limitation"] = result.limitation
+    return out
+
+
+def _project_claim(
+    claim_ref: int,
+    claim: AggregateClaim | ScalarClaim,
+    record: Evidence | None,
+) -> dict[str, Any]:
+    entry: dict[str, Any] = {
+        "claim_ref": claim_ref,
+        "evidence_id": claim.evidence_id,
+    }
+    if record is not None:
+        entry["source"] = record.source
+        if record.origin is not None:
+            entry["origin"] = record.origin
+        if record.source == "measurement":
+            entry["required"] = record.required
+    entry["label"] = claim.label
+    if isinstance(claim, ScalarClaim):
+        entry.update(_compact_spec_fields(claim.spec))
+        if isinstance(claim.result, GroupedResult):
+            entry.update(_project_grouped_result(claim.spec, claim.result))
+        else:
+            entry.update(_project_scalar_result(claim.spec, claim.result))
+        return entry
+    entry.update({
+        "table": claim.table,
+        "population": claim.population,
+        "method": "missing_count" if claim.missing_column is not None else "row_count",
+        "value": claim.value,
+        "unit": claim.unit,
+        "numerator": claim.numerator,
+        "denominator": claim.denominator,
+    })
+    if claim.missing_column is not None:
+        entry["column"] = claim.missing_column
+    return entry
+
+
+def _project_uncited_record(key: str, record: Evidence) -> dict[str, Any]:
+    entry: dict[str, Any] = {
+        "evidence_id": key,
+        "source": record.source,
+        "status": record.status,
+    }
+    if record.origin is not None:
+        entry["origin"] = record.origin
+    if record.source == "measurement":
+        entry["required"] = record.required
+    if record.spec is not None:
+        entry["label"] = record.spec.label()
+        entry.update(_compact_spec_fields(record.spec))
+        if record.result is not None:
+            if isinstance(record.result, GroupedResult):
+                entry.update(_project_grouped_result(record.spec, record.result))
+            else:
+                entry.update(_project_scalar_result(record.spec, record.result))
+        elif record.spec.grouping is not None:
+            entry["grouping"] = _compact_grouping_info(record.spec, include_limit=False)
+            if record.spec.grouping.comparison is not None:
+                entry["comparison"] = _project_comparison(
+                    record.spec,
+                    None,
+                    status=record.status,
+                    reason=record.reason,
+                    ranked=False,
+                )
+    elif record.table is not None:
+        entry["table"] = record.table
+    if record.invalid_key is not None:
+        entry["invalid_key"] = record.invalid_key
+    if record.reason is not None and entry.get("limitation") != record.reason:
+        entry["reason"] = record.reason
+    return entry
+
+
+def _is_redundant_profiler_record(record: Evidence, profiles: Mapping[str, Any]) -> bool:
+    """True when an uncited computed profiler record is already covered by profiler + populations/join_audits."""
+    return (
+        record.source == "profiler"
+        and record.status == "computed"
+        and record.table is not None
+        and record.table in profiles
+        and record.spec is not None
+        and not record.spec.filters
+        and record.spec.grouping is None
+        and record.spec.method in {"row_count", "missing_count", "missing_percent"}
+    )
+
+
+def _compact_evidence_checks(checks: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Strip duplicate per-row group key/value arrays already present in cited_claims."""
+    compacted: list[dict[str, Any]] = []
+    for check in checks:
+        item = dict(check)
+        candidates = item.get("candidate_interaction_claims")
+        if isinstance(candidates, list) and candidates:
+            item["candidate_interaction_claims"] = [
+                {k: v for k, v in rec.items() if k not in _REDUNDANT_INTERACTION_FIELDS}
+                if isinstance(rec, Mapping)
+                else rec
+                for rec in candidates
+            ]
+        ratios = item.get("verified_ratios")
+        if isinstance(ratios, list) and ratios:
+            item["verified_ratios"] = [
+                {k: v for k, v in rec.items() if k != "filters_canonical"}
+                if isinstance(rec, Mapping)
+                else rec
+                for rec in ratios
+            ]
+        compacted.append(item)
+    return compacted
+
+
+@dataclass(frozen=True)
+class _RankedClaimInfo:
+    claim_ref: int
+    scope_key: tuple[str, str, tuple[str, ...], tuple[str, ...], str]
+    table: str
+    population: str
+    filters: tuple[str, ...]
+    grouping_columns: tuple[str, ...]
+    grouping_missing: str
+    measure: str
+    ranking: _DerivedRanking
+
+
+def _extract_ranked_claims(report: AnalystOutput) -> dict[int, _RankedClaimInfo]:
+    ranked: dict[int, _RankedClaimInfo] = {}
+    for idx, claim in enumerate(report.claims, 1):
+        if (
+            not isinstance(claim, ScalarClaim)
+            or not isinstance(claim.result, GroupedResult)
+            or claim.spec.grouping is None
+        ):
+            continue
+        spec = claim.spec
+        derived = _derive_ranking(spec, claim.result)
+        if not derived.ranking_available:
+            continue
+        grouping = spec.grouping
+        filters_canonical = tuple(pred.model_dump_json() for pred in spec.filters)
+        scope_key = (
+            spec.table,
+            spec.population,
+            filters_canonical,
+            tuple(sorted(grouping.columns)),
+            grouping.missing,
+        )
+        ranked[idx] = _RankedClaimInfo(
+            claim_ref=idx,
+            scope_key=scope_key,
+            table=spec.table,
+            population=spec.population,
+            filters=tuple(pred.describe() for pred in spec.filters),
+            grouping_columns=grouping.columns,
+            grouping_missing=grouping.missing,
+            measure=_short_measure_name(spec),
+            ranking=derived,
+        )
+    return ranked
+
+
+def _leaders_definitely_differ(items: Sequence[_RankedClaimInfo]) -> bool:
+    for i, left in enumerate(items):
+        lr = left.ranking
+        for right in items[i + 1:]:
+            rr = right.ranking
+            if lr.leaders_complete and rr.leaders_complete:
+                if lr.leader_keys != rr.leader_keys:
+                    return True
+            elif lr.leaders_complete and not rr.leaders_complete:
+                if not rr.leader_keys.issubset(lr.leader_keys):
+                    return True
+            elif rr.leaders_complete and not lr.leaders_complete:
+                if not lr.leader_keys.issubset(rr.leader_keys):
+                    return True
+    return False
+
+
+def _citation_surfaces(report: AnalystOutput) -> list[tuple[str, set[int]]]:
+    """Collect cited claim sets per report line, hypothesis, limitation, and obligation."""
+    surfaces: list[tuple[str, set[int]]] = []
+    for idx, line in enumerate(report.final_report_markdown.splitlines(), 1):
+        refs = {int(m) for m in REFERENCE.findall(line)}
+        if len(refs) >= 2:
+            surfaces.append((f"final_report_markdown:line {idx}", refs))
+    hyp_refs = {int(m) for m in REFERENCE.findall(report.hypothesis_validation)}
+    if len(hyp_refs) >= 2:
+        surfaces.append(("hypothesis_validation", hyp_refs))
+    for idx, line in enumerate(report.material_limitations):
+        refs = {int(m) for m in REFERENCE.findall(line)}
+        if len(refs) >= 2:
+            surfaces.append((f"material_limitations[{idx}]", refs))
+    for ob in report.obligations:
+        refs = set(ob.claim_refs) | {int(m) for m in REFERENCE.findall(ob.summary)}
+        if len(refs) >= 2:
+            surfaces.append((f"obligation:{ob.obligation_id}", refs))
+    return surfaces
+
+
+def build_ranking_comparison_cues(report: AnalystOutput | None) -> list[dict[str, Any]]:
+    """Emit deterministic Critic cues when co-cited comparable ranked claims have conflicting extrema.
+
+    Comparable claims must match on table, population, filters, grouping column set, and
+    grouping missing-key policy. Ties are compared as full rank-tied key sets. Truncated
+    rankings (omitted_groups > 0) never have a global minimum inferred.
+    """
+    if report is None or len(report.claims) < 2:
+        return []
+    ranked = _extract_ranked_claims(report)
+    if len(ranked) < 2:
+        return []
+
+    locations_by_group: dict[
+        tuple[tuple[str, str, tuple[str, ...], tuple[str, ...], str], tuple[int, ...]],
+        list[str],
+    ] = {}
+    for location, refs in _citation_surfaces(report):
+        by_scope: dict[tuple[str, str, tuple[str, ...], tuple[str, ...], str], list[int]] = {}
+        for ref in sorted(refs):
+            info = ranked.get(ref)
+            if info is not None:
+                by_scope.setdefault(info.scope_key, []).append(ref)
+        for scope_key, comparable_refs in by_scope.items():
+            if len(comparable_refs) < 2:
+                continue
+            group_key = (scope_key, tuple(comparable_refs))
+            locs = locations_by_group.setdefault(group_key, [])
+            if location not in locs:
+                locs.append(location)
+
+    cues: list[dict[str, Any]] = []
+    for (_, claim_refs), locations in sorted(locations_by_group.items(), key=lambda kv: kv[0][1]):
+        items = [ranked[ref] for ref in claim_refs]
+        leaders_differ = _leaders_definitely_differ(items)
+        complete_items = [item for item in items if item.ranking.all_groups_shown]
+        has_truncated = len(complete_items) < len(items)
+        laggards_differ: bool | None
+        if len(complete_items) < 2:
+            laggards_differ = None
+        else:
+            laggards_differ = len({item.ranking.laggard_keys for item in complete_items}) > 1
+        if not leaders_differ and laggards_differ is not True:
+            continue
+
+        first = items[0]
+        cue_summary_keys = (
+            "all_groups_shown",
+            "omitted_groups",
+            "leaders",
+            "laggards",
+            "all_groups_tied",
+            "global_minimum_known",
+            "lowest_shown",
+        )
+        claim_entries = [
+            {
+                "claim_ref": item.claim_ref,
+                "measure": item.measure,
+                **{k: item.ranking.summary[k] for k in cue_summary_keys if k in item.ranking.summary},
+            }
+            for item in items
+        ]
+
+        cue: dict[str, Any] = {
+            "cue_id": f"RC{len(cues) + 1}",
+            "claim_refs": list(claim_refs),
+            "table": first.table,
+            "population": first.population,
+            "grouping": {
+                "columns": list(first.grouping_columns),
+                "missing": first.grouping_missing,
+            },
+            "filters": list(first.filters),
+            "text_locations": locations,
+            "leaders_differ": leaders_differ,
+            "laggards_differ": laggards_differ,
+            "claims": claim_entries,
+            "review_note": (
+                "Co-cited ranked claims have differing observed extrema. Differing rankings are valid "
+                "on their own, but verify that prose at the listed locations attributes leaders, "
+                "laggards, ties, and any truncation accurately to each cited claim."
+            ),
+        }
+        if has_truncated:
+            cue["has_truncated_rankings"] = True
+        cues.append(cue)
+    return cues
+
+
+def critic_review_payload(
+    attempt: Attempt,
+    profiles: Mapping[str, Any],
+    *,
+    review_digest: str | None = None,
+) -> dict[str, Any]:
+    """Build and verify the compact Critic-facing projection bound to the canonical Attempt."""
+    expected_digest = attempt.digest()
+    if review_digest is not None and review_digest != expected_digest:
+        raise ValueError("Critic review projection digest disagrees with the canonical attempt candidate.")
+
+    canonical = attempt.review_payload()
+    records = attempt.evidence.records
+    report = attempt.report
+
+    cited_claims: list[dict[str, Any]] = []
+    cited_ids: set[str] = set()
+    compact_report: dict[str, Any] | None = None
+    if report is not None:
+        raw_report = canonical["report"]
+        assert isinstance(raw_report, dict)
+        compact_report = {k: v for k, v in raw_report.items() if k != "claims"}
+        for idx, claim in enumerate(report.claims, 1):
+            rec = records.get(claim.evidence_id)
+            if rec is not None and rec.status != "computed":
+                raise ValueError(f"Cited claim {idx} does not correspond to computed current evidence.")
+            cited_claims.append(_project_claim(idx, claim, rec))
+            cited_ids.add(claim.evidence_id)
+        if len(cited_claims) != len(report.claims):
+            raise ValueError("Projected cited_claims count disagrees with compiled report claims.")
+
+    uncited_evidence: list[dict[str, Any]] = []
+    python_statuses: Counter[str] = Counter()
+    expected_uncited_meas = 0
+    for key, rec in records.items():
+        if key in cited_ids:
+            continue
+        if rec.source == "python":
+            python_statuses[rec.status] += 1
+            continue
+        if _is_redundant_profiler_record(rec, profiles):
+            continue
+        if rec.source == "measurement":
+            expected_uncited_meas += 1
+        uncited_evidence.append(_project_uncited_record(key, rec))
+
+    actual_uncited_meas = sum(1 for item in uncited_evidence if item.get("source") == "measurement")
+    if actual_uncited_meas != expected_uncited_meas:
+        raise ValueError("Uncited measurement projection disagrees with the canonical evidence ledger.")
+
+    payload: dict[str, Any] = {
+        "attempt": canonical["attempt"],
+        "review_digest": expected_digest,
+        "primary_questions": canonical["primary_questions"],
+        "business_hypothesis": canonical["business_hypothesis"],
+        "cross_sheet_hypothesis": canonical["cross_sheet_hypothesis"],
+        "obligations": canonical["obligations"],
+    }
+    if "planning_mode" in canonical:
+        payload["planning_mode"] = canonical["planning_mode"]
+    if "exploration" in canonical:
+        payload["exploration"] = canonical["exploration"]
+
+    payload["report"] = compact_report
+    payload["cited_claims"] = cited_claims
+
+    ranking_cues = build_ranking_comparison_cues(report)
+    if ranking_cues:
+        payload["ranking_comparison_cues"] = ranking_cues
+
+    if uncited_evidence:
+        payload["uncited_evidence"] = uncited_evidence
+    if python_statuses:
+        payload["exploratory_python_calls"] = dict(sorted(python_statuses.items()))
+
+    payload["selected_evidence"] = canonical["selected_evidence"]
+    payload["revisions"] = canonical["revisions"]
+    payload["invalid_measurement_requests"] = canonical["invalid_measurement_requests"]
+    payload["join_audits"] = canonical["join_audits"]
+    payload["populations"] = canonical["populations"]
+    payload["profiler"] = dict(profiles)
+    payload["publication_charts"] = canonical["publication_charts"]
+    payload["check_failures"] = canonical["check_failures"]
+    payload["validation_scope"] = canonical["validation_scope"]
+
+    if "proposed_presentation" in canonical:
+        payload["proposed_presentation"] = canonical["proposed_presentation"]
+    if "presentation_preview_error" in canonical:
+        payload["presentation_preview_error"] = canonical["presentation_preview_error"]
+    if "measurement_replay" in canonical:
+        payload["measurement_replay"] = canonical["measurement_replay"]
+    if "revision_resolution_request" in canonical:
+        payload["revision_resolution_request"] = canonical["revision_resolution_request"]
+    if "evidence_checks" in canonical:
+        payload["evidence_checks"] = _compact_evidence_checks(canonical["evidence_checks"])
+
+    return payload
+
+
+__all__ = ["build_ranking_comparison_cues", "critic_review_payload"]

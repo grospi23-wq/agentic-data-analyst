@@ -130,7 +130,9 @@ async def test_review_and_recovery_paths(mode, runtime, sources, monkeypatch):
     assert bool(result["pptx_path"]) == (mode == "approved")
     assert runtime.critic.await_count == runtime.analyst.await_count == (1 if mode == "approved" else 4)
     payload = json.loads(runtime.critic.call_args.args[0])
-    assert payload["report"] == attempt.report.model_dump(mode="json")
+    assert attempt.review_payload()["report"] == attempt.report.model_dump(mode="json")
+    assert payload["report"] == {k: v for k, v in attempt.report.model_dump(mode="json").items() if k != "claims"}
+    assert len(payload["cited_claims"]) == len(attempt.report.claims)
     assert payload["revisions"][-1]["stage"] == "narrative_coverage"
     assert attempt.original_draft.selected_evidence != json.loads(attempt.coverage_source_json)["selected_evidence"]
     assert attempt.original_draft.final_report_markdown == json.loads(attempt.coverage_source_json)["final_report_markdown"]

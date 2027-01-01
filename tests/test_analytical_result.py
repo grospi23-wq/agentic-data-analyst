@@ -44,7 +44,9 @@ async def test_analysis_only_is_reviewed_and_detached(kind, sources, runtime, mo
     assert released.review_digest == attempt.review.digest == attempt.digest()
     assert released.narrative == result["narrative"] and "2 rows" in released.narrative
     assert released.claims[0].result.value == "2"
-    assert released.claims[0].evidence_id in payload["evidence"]
+    assert released.claims[0].evidence_id in attempt.review_payload()["evidence"]
+    assert payload["cited_claims"][0]["evidence_id"] == released.claims[0].evidence_id
+    assert payload["review_digest"] == attempt.digest()
     assert released.obligations[0].claim_refs == [1]
     assert released.critic_warnings == (warning(),)
     assert released.population_limitations and released.populations["Sales"].included_count == 2
@@ -105,7 +107,7 @@ async def test_mixed_pearson_proposals_do_not_lose_verified_claims(tmp_path, run
 
     def critic(prompt):
         payload = json.loads(prompt)
-        assert payload["evidence_checks"] and len(payload["report"]["claims"]) == 4
+        assert payload["evidence_checks"] and len(payload["cited_claims"]) == 4
         assert len(payload["publication_charts"]) == int(valid)
         assert ("proposed_presentation" in payload) == render
         return SimpleNamespace(output=CriticReport(

@@ -123,7 +123,8 @@ async def test_historical_ids_cannot_be_cited(sources, runtime):
     from lib.report_compiler import evidence_ref
     assert len(keys) == 3 and result["validation_status"] == "scoped_checks_passed"
     assert keys[0] not in prompts[1] and evidence_ref(keys[0]) in prompts[1]
-    assert keys[0] not in run_retry.critic_payloads[1]["evidence"]
+    assert keys[0] not in json.dumps(run_retry.critic_payloads[1])
+    assert keys[0] not in runtime.validate.call_args.args[0].review_payload()["evidence"]
 
 
 @pytest.mark.parametrize("kind", ["csv", "multi"])

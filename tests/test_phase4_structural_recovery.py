@@ -258,8 +258,8 @@ async def test_realistic_function_model_recovers_incrementally_without_repeating
             assert res_req["mode"] == "full_recovery"
             assert [b["finding_id"] for b in res_req["blocking_findings"]] == ["BF1"]
             assert any(
-                isinstance(c.get("spec"), dict) and c["spec"].get("method") == "event_rate"
-                for c in payload["report"]["claims"]
+                c.get("method") == "event_rate"
+                for c in payload["cited_claims"]
             )
             return SimpleNamespace(output=CriticReport(
                 approved=True, presentation_approved=True,
@@ -318,8 +318,12 @@ async def test_realistic_function_model_recovers_incrementally_without_repeating
     assert all(e["origin"] == "replay" for e in replay_diag["entries"])
 
     critic_payload = json.loads(runtime.critic.await_args.args[0])
-    replayed_records = [r for r in critic_payload["evidence"].values() if r["source"] == "measurement" and r["origin"] == "replay"]
-    tool_records = [r for r in critic_payload["evidence"].values() if r["source"] == "measurement" and r["origin"] == "tool"]
+    all_projected_meas = [
+        r for r in (*critic_payload["cited_claims"], *critic_payload.get("uncited_evidence", ()))
+        if r.get("source") == "measurement"
+    ]
+    replayed_records = [r for r in all_projected_meas if r.get("origin") == "replay"]
+    tool_records = [r for r in all_projected_meas if r.get("origin") == "tool"]
     assert len(replayed_records) == 4 and len(tool_records) == 1
     assert critic_payload["measurement_replay"] == replay_diag
 

@@ -695,9 +695,12 @@ async def test_end_to_end_typed_profiler_critic_gating_and_retry_recovery(tmp_pa
     assert result["presentation_status"] == "generated" and result["pptx_path"] is not None
     assert "33.33%" in result["narrative"] and "1/3" in result["narrative"]
     assert len(critic_payloads) == 2
-    # Critic receives full canonical evidence (keyed by evidence_id) with unrounded stored value.
+    # Canonical review_payload retains full evidence keyed by evidence_id, and the compact Critic
+    # projection preserves evidence_id provenance and the unrounded stored value.
+    canonical_review = runtime.validate.call_args.args[0].review_payload()
+    assert all("/" in key for key in canonical_review["evidence"])
     final_critic = critic_payloads[1]
-    assert all("/" in key for key in final_critic["evidence"])
-    mp_claim = final_critic["report"]["claims"][1]
-    assert mp_claim["spec"]["method"] == "missing_percent"
-    assert mp_claim["result"]["value"] == "33.33333333333333333333333333333333"
+    assert all("/" in item["evidence_id"] for item in final_critic["cited_claims"])
+    mp_claim = final_critic["cited_claims"][1]
+    assert mp_claim["method"] == "missing_percent"
+    assert mp_claim["value"] == "33.33333333333333333333333333333333"

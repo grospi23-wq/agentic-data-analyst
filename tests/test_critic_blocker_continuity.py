@@ -227,7 +227,7 @@ async def test_substantive_stratified_analytical_rejection_blocks_without_resolu
         assert [b["finding_id"] for b in res_req["blocking_findings"]] == ["BF1"]
         if call_n == 2:
             # Attempt 2 still lacks regional stratification -> BF1 remains unresolved!
-            assert len(payload["report"]["claims"]) == 1
+            assert len(payload["cited_claims"]) == 1
             return SimpleNamespace(output=CriticReport(
                 approved=False,
                 score=0.25,
@@ -242,7 +242,7 @@ async def test_substantive_stratified_analytical_rejection_blocks_without_resolu
                 evidence_check_responses=ev,
             ))
         # Attempt 3 has grouped regional revenue -> explicitly resolve BF1 and approve.
-        assert len(payload["report"]["claims"]) == 2
+        assert len(payload["cited_claims"]) == 2
         return SimpleNamespace(output=CriticReport(
             approved=True, presentation_approved=True,
             score=0.90,
@@ -331,9 +331,9 @@ async def test_justified_reassessment_of_erroneous_prior_finding_publishes_witho
         assert [b["finding_id"] for b in res_req["blocking_findings"]] == ["BF1"]
         # Confirm current verified grouped claim is present in current evidence without historical authorization.
         grouped_claims = [
-            c for c in payload["report"]["claims"]
-            if isinstance(c.get("spec"), dict) and isinstance(c["spec"].get("grouping"), dict)
-            and c["spec"]["grouping"].get("columns") == ["region"]
+            c for c in payload["cited_claims"]
+            if isinstance(c.get("grouping"), dict)
+            and c["grouping"].get("columns") == ["region"]
         ]
         assert len(grouped_claims) == 1
         return SimpleNamespace(output=CriticReport(

@@ -493,7 +493,9 @@ async def test_stress_scenario_32_claims_103_citations_bounded_and_complete(tmp_
 
     # Every one of the 32 canonical claims appears EXACTLY ONCE in speaker notes (no 103x duplication).
     critic_payload = json.loads(runtime.critic.await_args.args[0])
-    compiled_report = AnalystOutput.model_validate(critic_payload["report"])
+    assert len(critic_payload["cited_claims"]) == 32
+    attempt = runtime.validate.call_args.args[0]
+    compiled_report = AnalystOutput.model_validate(attempt.review_payload()["report"])
     assert len(compiled_report.claims) == 32
     for c_idx, claim in enumerate(compiled_report.claims, 1):
         canonical = f"[C{c_idx}] {describe_claim(claim)}"

@@ -32,10 +32,19 @@ evidence selection only: it adds references the draft already cited, and removes
 selections the draft never mentioned. It never edits text, obligation accounting or claims; the
 original submission is preserved by digest. Judge the compiled report itself on its merits.
 The application compiles selected_evidence into ordered claims. Each numbered marker and
-chart reference in the compiled report addresses that one-based claim position. Check that
-the cited measurement actually supports the adjacent interpretation and its scope.
-Review the complete report, structured claims and charts, current evidence catalog and
-application check failures. Validation notes are assertions. Block material unsupported
+chart reference in the compiled report addresses that one-based claim position in cited_claims,
+presented once per claim alongside report prose. For grouped rankings, inspect ranking_summary
+(leaders, laggards when complete, ties, omitted_groups) and rows carefully; never infer a global
+minimum from a truncated ranking (global_minimum_known=false). Check that the cited measurement
+actually supports the adjacent interpretation and its scope.
+When ranking_comparison_cues is present, co-cited ranked claims on the same scope have differing
+observed leaders and/or laggards. Differing rankings are valid on their own—do not reject merely
+because two measures rank groups differently—but you MUST verify whether the prose at each listed
+location accurately attributes leaders, laggards, ties, and truncation to each cited claim. Block
+as a Track 1 data hallucination / mathematical error if prose assigns one claim's leader or laggard
+to a claim whose verified ranking disagrees, or claims a global minimum on a truncated ranking.
+Review the complete report, cited_claims, charts, uncited_evidence (including any failed, invalid,
+or undefined measurements), profiler summaries, and application check failures. Validation notes are assertions. Block material unsupported
 claims (including quantities expressed in words), missing material limitations, misleading interpretations, unresolved mandatory checks and incorrect arithmetic.
 Review each scalar method, cohort, grain, event definition, known and unknown outcomes,
 denominator choice, precision and source-unit limitations. Computation verifies the specified

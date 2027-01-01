@@ -195,9 +195,11 @@ async def test_service_schema_and_disclosure_reach_review_and_publication(tmp_pa
     runtime.analyst.side_effect = analyst
     result = await run_analysis_pipeline(str(path), csv_schema={"amount": "decimal"}, csv_missing_values={"amount": ["NA"]})
     assert result["presentation_status"] == "generated", result["reason"]
-    report = json.loads(runtime.critic.await_args.args[0])["report"]
-    measure_result = report["claims"][0]["result"]
+    critic_payload = json.loads(runtime.critic.await_args.args[0])
+    report = critic_payload["report"]
+    measure_result = runtime.validate.call_args.args[0].review_payload()["report"]["claims"][0]["result"]
     assert (measure_result["value"], measure_result["precision"], measure_result["unknown"]) == ("0.3", "exact", 1)
+    assert critic_payload["cited_claims"][0]["value"] == "0.3" and critic_payload["cited_claims"][0]["precision"] == "exact"
     note, = [s for s in report["numeric_limitations"] if "precise" in s]
     assert "text" in note and "1.00000000000000001" not in note
     assert note in " ".join(s.text for slide in Presentation(result["pptx_path"]).slides for s in slide.shapes if s.has_text_frame)

@@ -278,8 +278,9 @@ async def test_mission_scalar_claim_publication(route, tamper, sources, runtime,
     else:
         assert result["presentation_status"] == "generated", result["reason"]
         assert "7 source column units" in result["narrative"]
-        reviewed = json.loads(runtime.critic.await_args.args[0])["report"]["claims"][0]
-        assert reviewed["result"]["value"] == "7"
+        reviewed = json.loads(runtime.critic.await_args.args[0])["cited_claims"][0]
+        assert reviewed["value"] == "7"
+        assert runtime.validate.call_args.args[0].review_payload()["report"]["claims"][0]["result"]["value"] == "7"
         deck = Presentation(result["pptx_path"])
         notes = " ".join(slide.notes_slide.notes_text_frame.text for slide in deck.slides if slide.has_notes_slide)
         assert "7 source column units" in notes and "2 eligible of 2 rows" in notes
@@ -366,8 +367,9 @@ async def test_sql_decimal_survives_review_and_powerpoint(tmp_path, runtime, mon
     runtime.analyst.side_effect = analyst
     result = await run_analysis_pipeline(url, is_sql=True)
     assert result["presentation_status"] == "generated", result["reason"]
-    payload = json.loads(runtime.critic.await_args.args[0])["report"]
-    assert payload["claims"][0]["result"]["value"] == "9007199254740992.99"
+    payload = json.loads(runtime.critic.await_args.args[0])
+    assert payload["cited_claims"][0]["value"] == "9007199254740992.99"
+    assert runtime.validate.call_args.args[0].review_payload()["report"]["claims"][0]["result"]["value"] == "9007199254740992.99"
     deck = Presentation(result["pptx_path"])
     visible = " ".join(s.text for slide in deck.slides for s in slide.shapes if s.has_text_frame)
     notes = " ".join(slide.notes_slide.notes_text_frame.text for slide in deck.slides if slide.has_notes_slide)
@@ -538,7 +540,8 @@ async def test_mission_recovers_missing_rate_policy(repair_attempt, policy, sour
     reviewed = json.loads(runtime.critic.await_args.args[0])
     repair = reviewed["invalid_measurement_requests"][invalid_id]
     assert repair["corrected_by"] == correction_id
-    assert repair["corrected_spec"] == reviewed["report"]["claims"][0]["spec"]
+    assert repair["corrected_by"] == reviewed["cited_claims"][0]["evidence_id"]
+    assert repair["corrected_spec"] == runtime.validate.call_args.args[0].review_payload()["report"]["claims"][0]["spec"]
     assert repair["corrected_spec"]["denominator_policy"] == policy
     assert reviewed["check_failures"] == []
 
@@ -634,7 +637,9 @@ async def test_repaired_contract_stays_mandatory_after_critic_retry(retry, sourc
             from lib.validation import check_claims
             ctx_direct = context(pd.DataFrame({"amount": [2, 5]}), "Sales")
             alt = await measure(ctx_direct, "event_rate", table="Sales", event=event, denominator_policy="all_eligible")
-            required_known = MeasurementSpec.model_validate(first_review["report"]["claims"][0]["spec"]).model_dump_json()
+            required_known = MeasurementSpec.model_validate(
+                runtime.validate.call_args_list[0].args[0].review_payload()["report"]["claims"][0]["spec"]
+            ).model_dump_json()
             direct_issues = check_claims(report_for(alt["claim"]), ctx_direct.deps.evidence, ctx_direct.frames, {required_known})
             assert any(
                 issue.startswith("Missing required measurement") and "known event outcomes" in issue

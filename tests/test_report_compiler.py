@@ -226,5 +226,6 @@ async def test_valid_draft_is_compiled_once_and_bound_to_critic(sources, runtime
     assert runtime.analyst.await_count == runtime.critic.await_count == len(calls) == 1
     payload = json.loads(runtime.critic.await_args.args[0])
     assert payload["selected_evidence"] == calls[0]["selected_evidence"]
-    assert payload["report"]["claims"][0]["result"]["value"] == "7"
+    assert payload["cited_claims"][0]["value"] == "7"
+    assert runtime.validate.call_args.args[0].review_payload()["report"]["claims"][0]["result"]["value"] == "7"
     assert payload["report"]["final_report_markdown"] == "Measured total [[1]]"

@@ -51,6 +51,7 @@ from memory_manager import MemoryManager, MemorySourceConflict
 import prompt_builders as pb
 from lib.path_utils import SourcePathError, resolve_file_path, resolve_sql_connection, sqlite_source_path
 from lib.data_discovery_lib import load_file_discovery, load_sql_discovery, GlobalDiscoveryMap
+from lib.critic_review import critic_review_payload
 from lib.csv_ingestion import CsvMissingValues, CsvSchema
 from lib.evidence_checks import evidence_check_requires_analytical_recovery
 from lib.joins import JoinAudit, JoinBatch, JoinError, run_join_plan
@@ -778,7 +779,11 @@ async def _shared_phase5_synthesis(
                         revised_draft_digest=draft_digest(draft),
                     )
                     digest = attempt.digest()
-                    review = json.dumps({"profiler": profiles, **attempt.review_payload()})
+                    review = json.dumps(
+                        critic_review_payload(attempt, profiles, review_digest=digest),
+                        separators=(",", ":"),
+                        ensure_ascii=False,
+                    )
                     decision = (await critic_agent.run(review)).output
                     valid_decision = CriticReport.model_validate(decision.model_dump())
                     attempt.review = Review(digest, valid_decision.model_dump_json())
@@ -952,7 +957,11 @@ async def _shared_phase5_synthesis(
                             shared_requirements=shared_requirements,
                         )
                     digest = attempt.digest()
-                    review = json.dumps({"profiler": profiles, **attempt.review_payload()})
+                    review = json.dumps(
+                        critic_review_payload(attempt, profiles, review_digest=digest),
+                        separators=(",", ":"),
+                        ensure_ascii=False,
+                    )
                     decision = (await critic_agent.run(review)).output
                     valid_decision = CriticReport.model_validate(decision.model_dump())
                     attempt.review = Review(digest, valid_decision.model_dump_json())

@@ -252,7 +252,9 @@ async def test_measured_percentage_and_native_chart(layout_change, sources, runt
     result = await run_route("csv", sources)
     assert result["validation_status"] == "scoped_checks_passed"
     payload = json.loads(runtime.critic.await_args.args[0])
-    assert payload["evidence"][payload["report"]["claims"][0]["evidence_id"]]["status"] == "computed"
+    canonical = runtime.validate.call_args.args[0].review_payload()
+    assert canonical["evidence"][canonical["report"]["claims"][0]["evidence_id"]]["status"] == "computed"
+    assert payload["cited_claims"][0]["evidence_id"] == canonical["report"]["claims"][0]["evidence_id"]
     if layout_change == "none":
         assert result["presentation_status"] == "generated"
         chart, = [s.chart for slide in Presentation(result["pptx_path"]).slides for s in slide.shapes if s.has_chart]

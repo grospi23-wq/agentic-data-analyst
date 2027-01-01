@@ -311,7 +311,8 @@ async def test_domain_mission_publishes_checked_groups_and_editable_chart(domain
     reviewed = json.loads(runtime.critic.await_args.args[0])
     assert reviewed["check_failures"] == []
     if domain == "sports":
-        assert reviewed["report"]["claims"][0]["result"]["comparison"]["value"] == exact_text
+        assert reviewed["cited_claims"][0]["comparison"]["value"] == exact_text
+        assert runtime.validate.call_args.args[0].review_payload()["report"]["claims"][0]["result"]["comparison"]["value"] == exact_text
     if domain == "logistics":
         assert table in reviewed["join_audits"] and reviewed["report"]["join_limitations"]
     deck = Presentation(result["pptx_path"])
@@ -489,7 +490,8 @@ async def test_policy_and_singleton_repair_on_a_fresh_isolated_attempt(sources, 
     reviewed = json.loads(runtime.critic.await_args.args[0])
     resolution = reviewed["invalid_measurement_requests"][invalid]
     assert resolution["corrected_by"].startswith(reviewed["attempt"])
-    assert resolution["corrected_spec"] == reviewed["report"]["claims"][0]["spec"]
+    assert resolution["corrected_by"] == reviewed["cited_claims"][0]["evidence_id"]
+    assert resolution["corrected_spec"] == runtime.validate.call_args.args[0].review_payload()["report"]["claims"][0]["spec"]
 
 
 def test_seeded_rounded_statistics_against_standard_library_references():

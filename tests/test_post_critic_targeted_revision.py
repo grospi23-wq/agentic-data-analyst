@@ -661,9 +661,9 @@ async def test_analytical_critic_rejection_retains_full_analyst_recovery(runtime
         assert res_req["mode"] == "full_recovery"
         assert [b["finding_id"] for b in res_req["blocking_findings"]] == ["BF1"]
         assert any(
-            claim.get("spec", {}).get("grouping", {}).get("columns") == ["group_name", "status"]
-            for claim in payload["report"]["claims"]
-            if isinstance(claim.get("spec"), dict) and isinstance(claim["spec"].get("grouping"), dict)
+            claim.get("grouping", {}).get("columns") == ["group_name", "status"]
+            for claim in payload["cited_claims"]
+            if isinstance(claim.get("grouping"), dict)
         )
         return SimpleNamespace(output=CriticReport(
             approved=True, presentation_approved=True, score=0.86, findings=[],
@@ -922,9 +922,9 @@ async def test_review_continuity_preserves_critic_feedback_and_validated_context
         assert res_req["mode"] == "full_recovery"
         assert [b["finding_id"] for b in res_req["blocking_findings"]] == ["BF1"]
         assert any(
-            claim.get("spec", {}).get("grouping", {}).get("columns") == ["group_name", "status"]
-            for claim in payload["report"]["claims"]
-            if isinstance(claim.get("spec"), dict) and isinstance(claim["spec"].get("grouping"), dict)
+            claim.get("grouping", {}).get("columns") == ["group_name", "status"]
+            for claim in payload["cited_claims"]
+            if isinstance(claim.get("grouping"), dict)
         )
         return SimpleNamespace(output=CriticReport(
             approved=True, presentation_approved=True,

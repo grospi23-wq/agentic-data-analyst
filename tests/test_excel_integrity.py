@@ -259,9 +259,11 @@ async def test_uncached_declared_total_excluded_and_disclosed(tmp_path, runtime)
     runtime.analyst.side_effect = analyst
     result = await run_analysis_pipeline(str(path))
     assert result["presentation_status"] == "generated", result["reason"]
-    report = json.loads(runtime.critic.await_args.args[0])["report"]
-    measured = report["claims"][0]["result"]
+    critic_payload = json.loads(runtime.critic.await_args.args[0])
+    report = critic_payload["report"]
+    measured = runtime.validate.call_args.args[0].review_payload()["report"]["claims"][0]["result"]
     assert (measured["value"], measured["source_rows"], measured["unknown"]) == ("30", 2, 0)
+    assert critic_payload["cited_claims"][0]["value"] == "30" and "of 2 rows" in critic_payload["cited_claims"][0]["counts"]
     limits = report["population_limitations"]
     assert "3 loaded, 2 included, 1 excluded" in " ".join(limits)
     assert "total" in " ".join(limits).lower()
