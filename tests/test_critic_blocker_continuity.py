@@ -132,8 +132,10 @@ async def test_analytical_rejection_omitted_resolution_blocks_publication_extern
     assert "missing required blocking finding resolution(s): BF1" in result["reason"]
     runtime.presentation.assert_not_called()
     runtime.correction.assert_not_called()
-    assert runtime.analyst.await_count == 4
-    assert len(critic_payloads) == 4
+    assert runtime.analyst.await_count == 2  # Attempt 1 + Attempt 2; Phase 1B exhausts on Attempt 2 without Attempts 3/4.
+    assert len(critic_payloads) == 3
+    assert critic_payloads[1]["review_digest"] == critic_payloads[2]["review_digest"]
+    assert "critic_protocol_correction" in critic_payloads[2]
     for payload in critic_payloads[1:]:
         res_req = payload["revision_resolution_request"]
         assert res_req["mode"] == "full_recovery"
@@ -984,8 +986,12 @@ async def test_evidence_check_failure_prevents_clearing_analytical_blocker(runti
     result = await missions.execute_analysis_mission(str(region_revenue_csv))
 
     assert result["presentation_status"] == "generated", result["reason"]
-    assert runtime.analyst.await_count == 3
+    # Phase 1B repairs Attempt 2's omitted evidence_check_responses via 1 Critic-only retry while keeping BF1 intact.
+    assert runtime.analyst.await_count == 2
     assert runtime.critic.await_count == 3
+    assert critic_payloads[1]["review_digest"] == critic_payloads[2]["review_digest"]
+    assert "critic_protocol_correction" in critic_payloads[2]
+    assert [b["finding_id"] for b in critic_payloads[2]["revision_resolution_request"]["blocking_findings"]] == ["BF1"]
 
 
 # ---------------------------------------------------------------------------

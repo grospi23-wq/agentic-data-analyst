@@ -15,9 +15,12 @@ from dataclasses import dataclass
 import json
 from typing import Any
 
+from pydantic import ValidationError
+
+from lib.evidence_checks import classify_evidence_check_responses
 from lib.measurements import GroupedResult, GroupRow, MeasurementResult, MeasurementSpec, ScalarClaim
 from lib.validation import Attempt, Evidence, REFERENCE
-from schema import AggregateClaim, AnalystOutput
+from schema import AggregateClaim, AnalystOutput, CriticReport
 
 _REDUNDANT_INTERACTION_FIELDS = frozenset({
     "observed_group_keys",
@@ -745,4 +748,179 @@ def critic_review_payload(
     return payload
 
 
-__all__ = ["build_ranking_comparison_cues", "critic_review_payload"]
+_EVIDENCE_CHECK_FIELD_GUIDE: dict[str, dict[str, Any]] = {
+    "comparable_sums": {
+        "required_fields": [
+            "check_id",
+            "kind",
+            "paired_claim_refs",
+            "separate_claim_refs",
+            "incomparable_claim_refs",
+            "recommendation_respects_scope",
+            "asserts_margin",
+            "asserted_ratios",
+            "asserts_interaction",
+            "asserted_interactions",
+            "rationale",
+        ],
+        "forbidden_fields": ["asserted_associations", "missing_pairs"],
+    },
+    "association": {
+        "required_fields": [
+            "check_id",
+            "kind",
+            "asserted_associations",
+            "missing_pairs",
+            "asserts_interaction",
+            "asserted_interactions",
+            "rationale",
+        ],
+        "forbidden_fields": [
+            "recommendation_respects_scope",
+            "paired_claim_refs",
+            "separate_claim_refs",
+            "incomparable_claim_refs",
+            "asserts_margin",
+            "asserted_ratios",
+        ],
+        "note": (
+            "absent_adjacent_pairs in the input only lists unmeasured adjacent column pairs; "
+            "it is NOT a defect by itself. Leave missing_pairs=[] unless the prose actually "
+            "asserts an association for an unmeasured pair (if prose disclaims or omits it, do not add it to missing_pairs)."
+        ),
+    },
+}
+
+
+def safe_critic_exception_summary(exc: Exception) -> str:
+    """Return a fixed, application-owned summary without leaking raw exception text, keys, inputs, or provider bodies."""
+    if isinstance(exc, ValidationError):
+        return "Critic output failed schema validation."
+    return "Critic output failed structured output validation."
+
+
+def _blocking_resolution_protocol_error(attempt: Attempt, decision: CriticReport) -> str | None:
+    """Positively identify pure protocol faults in blocking_resolutions using only trusted identifiers."""
+    expected_ids, envelope_error = attempt._validate_resolution_request_envelope()
+    if envelope_error is not None:
+        return None  # Envelope integrity error is not a Critic protocol retry fault.
+    if expected_ids is None:
+        if decision.blocking_resolutions:
+            return "Critic review returned unexpected blocking_resolutions when no revision_resolution_request is present."
+        return None
+
+    expected_set = set(expected_ids)
+    by_id: dict[str, Any] = {}
+    for entry in decision.blocking_resolutions:
+        if entry.finding_id in by_id:
+            if entry.finding_id in expected_set:
+                return f"Duplicate blocking finding resolution ID: {entry.finding_id}."
+            return "Duplicate blocking finding resolution ID."
+        by_id[entry.finding_id] = entry
+
+    missing = [fid for fid in expected_ids if fid not in by_id]
+    if missing:
+        return f"Critic review is missing required blocking finding resolution(s): {', '.join(missing)}."
+    if any(fid not in expected_set for fid in by_id):
+        return "Critic review returned unknown blocking_resolutions finding_id(s) not present in revision_resolution_request."
+    blank_rationales = [fid for fid in expected_ids if not by_id[fid].rationale.strip()]
+    if blank_rationales:
+        return f"Blocking finding resolution(s) missing non-empty rationale: {', '.join(blank_rationales)}."
+    return None
+
+
+def critic_protocol_error(attempt: Attempt, decision: CriticReport) -> str | None:
+    """Return a safe application-owned Critic protocol fault eligible for one Critic-only retry, or None.
+
+    Only positively identified pure protocol faults qualify. Any substantive rejection,
+    blocking finding, unresolved blocker, or substantive evidence-check contradiction
+    (including within the same response) takes precedence and returns None.
+    """
+    if (
+        not decision.approved
+        or decision.presentation_approved is False
+        or decision.structural_failures
+        or any(f.severity == "block" for f in decision.findings)
+        or any(not item.resolved for item in decision.blocking_resolutions)
+    ):
+        return None
+
+    ev_status, ev_err = classify_evidence_check_responses(
+        attempt.active_evidence_checks(),
+        decision.evidence_check_responses,
+    )
+    if ev_status == "substantive":
+        return None
+
+    res_err = _blocking_resolution_protocol_error(attempt, decision)
+    if res_err is not None:
+        return res_err
+
+    if ev_status == "protocol":
+        return ev_err
+
+    return None
+
+
+def build_critic_protocol_retry_payload(
+    base_payload: Mapping[str, Any],
+    attempt: Attempt,
+    *,
+    error: str,
+    attempt_number: int,
+) -> dict[str, Any]:
+    """Attach targeted Critic-only protocol repair guidance to the exact unchanged candidate payload."""
+    correction: dict[str, Any] = {
+        "attempt": attempt_number,
+        "review_digest": base_payload["review_digest"],
+        "protocol_error": error,
+        "instructions": (
+            "Your previous CriticReport failed protocol validation on this exact unchanged candidate. "
+            "Repair only the incomplete or malformed protocol fields below without altering your "
+            "substantive analytical judgment unless evidence requires blocking."
+        ),
+    }
+    res_req = attempt.revision_resolution_request
+    if isinstance(res_req, Mapping):
+        req_ids = [
+            item["finding_id"]
+            for item in res_req.get("blocking_findings", ())
+            if isinstance(item, Mapping) and isinstance(item.get("finding_id"), str)
+        ]
+        if req_ids:
+            correction["required_blocking_resolutions"] = req_ids
+    active_checks = attempt.active_evidence_checks()
+    if active_checks:
+        required_checks: list[dict[str, Any]] = []
+        for check in active_checks:
+            kind = check.get("kind")
+            guide = _EVIDENCE_CHECK_FIELD_GUIDE.get(str(kind), {})
+            entry: dict[str, Any] = {
+                "check_id": check.get("check_id"),
+                "kind": kind,
+                **guide,
+            }
+            if kind == "comparable_sums" and "claim_refs" in check:
+                entry["claim_refs_to_partition"] = list(check["claim_refs"])
+            elif kind == "association" and "measured_pairs" in check:
+                entry["measured_claim_refs_to_account_for"] = [
+                    int(m["claim_ref"]) for m in check["measured_pairs"]
+                ]
+                if check.get("absent_adjacent_pairs"):
+                    entry["absent_adjacent_pairs_input_only"] = check["absent_adjacent_pairs"]
+            required_checks.append(entry)
+        correction["required_evidence_checks"] = required_checks
+
+    return {
+        **base_payload,
+        "critic_protocol_correction": correction,
+    }
+
+
+__all__ = [
+    "build_critic_protocol_retry_payload",
+    "build_ranking_comparison_cues",
+    "critic_protocol_error",
+    "critic_review_payload",
+    "safe_critic_exception_summary",
+]

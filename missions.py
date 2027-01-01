@@ -9,11 +9,14 @@ Maintains backward compatibility for tests via function aliases.
 import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import replace
+import inspect
 import json
 import pickle
 import logfire
 import pandas as pd
 import numpy as np
+from pydantic import ValidationError
+from pydantic_ai.exceptions import UnexpectedModelBehavior
 from pydantic_ai.usage import UsageLimits
 from tempfile import TemporaryDirectory
 from uuid import uuid4
@@ -51,7 +54,12 @@ from memory_manager import MemoryManager, MemorySourceConflict
 import prompt_builders as pb
 from lib.path_utils import SourcePathError, resolve_file_path, resolve_sql_connection, sqlite_source_path
 from lib.data_discovery_lib import load_file_discovery, load_sql_discovery, GlobalDiscoveryMap
-from lib.critic_review import critic_review_payload
+from lib.critic_review import (
+    build_critic_protocol_retry_payload,
+    critic_protocol_error,
+    critic_review_payload,
+    safe_critic_exception_summary,
+)
 from lib.csv_ingestion import CsvMissingValues, CsvSchema
 from lib.evidence_checks import evidence_check_requires_analytical_recovery
 from lib.joins import JoinAudit, JoinBatch, JoinError, run_join_plan
@@ -92,6 +100,110 @@ def _load_specialist_prompt(specialist_type: SpecialistType) -> str:
 
 
 _ANALYST_RETRY_TEMPLATE = load_prompt("analyst_retry")
+
+
+def _critic_retry_kwargs() -> dict:
+    """Pass strict 1-request UsageLimits on Critic-only retries when supported by the callable."""
+    limits = UsageLimits(request_limit=1, tool_calls_limit=0)
+    run_fn = critic_agent.run
+    side_effect = getattr(run_fn, "side_effect", None)
+    target = side_effect if callable(side_effect) else run_fn
+    try:
+        sig = inspect.signature(target)
+    except (TypeError, ValueError):
+        return {"usage_limits": limits}
+    if "usage_limits" in sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    ):
+        return {"usage_limits": limits}
+    return {}
+
+
+async def _run_critic_review(
+    attempt: Attempt,
+    profiles: dict,
+    *,
+    attempt_number: int,
+    call_path: str,
+) -> bool:
+    """Execute Critic review with at most one Critic-only retry for pure protocol errors.
+
+    Returns True when Critic protocol retry was exhausted (caller must fail closed without
+    starting a new Analyst attempt or measurement replay). Infrastructure, budget, HTTP,
+    timeout, and cancellation exceptions are never retried as Critic protocol errors.
+    """
+    digest = attempt.digest()
+    base_payload = critic_review_payload(attempt, profiles, review_digest=digest)
+    review = json.dumps(base_payload, separators=(",", ":"), ensure_ascii=False)
+
+    initial_error: str | None = None
+    decision: CriticReport | None = None
+    try:
+        raw_decision = (await critic_agent.run(review)).output
+        decision = CriticReport.model_validate(raw_decision.model_dump())
+    except (UnexpectedModelBehavior, ValidationError) as exc:
+        initial_error = safe_critic_exception_summary(exc)
+    else:
+        initial_error = critic_protocol_error(attempt, decision)
+        if initial_error is None:
+            attempt.review = Review(digest, decision.model_dump_json())
+            return False
+
+    # Pure Critic protocol error: allow at most one corrective Critic-only retry on the exact same candidate.
+    if attempt.digest() != digest:
+        raise ValueError("Candidate digest changed before Critic-only corrective retry.")
+    retry_payload = build_critic_protocol_retry_payload(
+        base_payload,
+        attempt,
+        error=initial_error,
+        attempt_number=attempt_number,
+    )
+    retry_review = json.dumps(retry_payload, separators=(",", ":"), ensure_ascii=False)
+    audit_entry: dict = {
+        "stage": "critic_protocol_retry",
+        "attempt": attempt_number,
+        "call_path": call_path,
+        "review_digest": digest,
+        "initial_error": initial_error,
+        "status": "exhausted",
+    }
+    logfire.warn(
+        "Critic protocol retry triggered",
+        attempt=attempt_number,
+        call_path=call_path,
+        error=initial_error,
+    )
+
+    retry_decision: CriticReport | None = None
+    final_error: str | None = None
+    try:
+        raw_retry = (await critic_agent.run(retry_review, **_critic_retry_kwargs())).output
+        retry_decision = CriticReport.model_validate(raw_retry.model_dump())
+    except (UnexpectedModelBehavior, ValidationError) as exc:
+        final_error = safe_critic_exception_summary(exc)
+    else:
+        final_error = critic_protocol_error(attempt, retry_decision)
+        if final_error is None:
+            if attempt.digest() != digest:
+                raise ValueError("Candidate digest changed during Critic-only corrective retry.")
+            audit_entry["status"] = "repaired"
+            attempt.critic_protocol_retries.append(audit_entry)
+            attempt.review = Review(digest, retry_decision.model_dump_json())
+            return False
+
+    audit_entry["final_error"] = final_error
+    attempt.critic_protocol_retries.append(audit_entry)
+    if retry_decision is not None:
+        attempt.review = Review(digest, retry_decision.model_dump_json())
+    else:
+        attempt.error = f"Critic protocol failed after corrective retry on attempt {attempt_number}: {final_error}"
+    logfire.error(
+        "Critic protocol retry exhausted",
+        attempt=attempt_number,
+        call_path=call_path,
+        error=final_error,
+    )
+    return True
 
 
 def _validate_candidate(attempt: Attempt, draft: AnalystDraft, frames: dict[str, pd.DataFrame],
@@ -710,11 +822,13 @@ async def _shared_phase5_synthesis(
                           outstanding_blocker_ids=tuple(fid for fid, _ in blocker_bindings),
                           outstanding_blocker_bindings=blocker_bindings,
                           shared_requirements_digest=shared_digest)
+        critic_protocol_exhausted = False
         if pending_targeted_revision is not None:
             source_num, source_attempt, base_draft, request, meta = pending_targeted_revision
             pending_targeted_revision = None
             attempt.evidence = _clone_evidence_ledger(source_attempt.evidence)
             attempt.revisions = source_attempt.revisions.copy()
+            attempt.critic_protocol_retries = source_attempt.critic_protocol_retries.copy()
             _append_post_critic_review_audit(attempt.revisions, source_attempt, source_num)
             attempt.replay_history = source_attempt.replay_history.copy()
             attempt.evidence_history = tuple(evidence_history)
@@ -778,15 +892,12 @@ async def _shared_phase5_synthesis(
                         source_review_digest=source_attempt.review.digest if source_attempt.review else "",
                         revised_draft_digest=draft_digest(draft),
                     )
-                    digest = attempt.digest()
-                    review = json.dumps(
-                        critic_review_payload(attempt, profiles, review_digest=digest),
-                        separators=(",", ":"),
-                        ensure_ascii=False,
+                    critic_protocol_exhausted = await _run_critic_review(
+                        attempt,
+                        profiles,
+                        attempt_number=number,
+                        call_path="targeted_revision",
                     )
-                    decision = (await critic_agent.run(review)).output
-                    valid_decision = CriticReport.model_validate(decision.model_dump())
-                    attempt.review = Review(digest, valid_decision.model_dump_json())
             except Exception:
                 attempt.error = f"{stage} failed on attempt {number}."
                 if draft is not None and attempt.report is None:
@@ -796,6 +907,7 @@ async def _shared_phase5_synthesis(
             if previous is not None:
                 attempt.evidence.invalid_requests = previous.evidence.invalid_requests.copy()
                 attempt.revisions = previous.revisions.copy()
+                attempt.critic_protocol_retries = previous.critic_protocol_retries.copy()
                 _append_post_critic_review_audit(attempt.revisions, previous, number - 1)
                 attempt.replay_history = previous.replay_history.copy()
                 attempt.evidence_history = tuple(evidence_history)
@@ -956,15 +1068,12 @@ async def _shared_phase5_synthesis(
                             current_draft_digest=draft_digest(draft),
                             shared_requirements=shared_requirements,
                         )
-                    digest = attempt.digest()
-                    review = json.dumps(
-                        critic_review_payload(attempt, profiles, review_digest=digest),
-                        separators=(",", ":"),
-                        ensure_ascii=False,
+                    critic_protocol_exhausted = await _run_critic_review(
+                        attempt,
+                        profiles,
+                        attempt_number=number,
+                        call_path="standard",
                     )
-                    decision = (await critic_agent.run(review)).output
-                    valid_decision = CriticReport.model_validate(decision.model_dump())
-                    attempt.review = Review(digest, valid_decision.model_dump_json())
             except Exception:
                 attempt.error = f"{stage} failed on attempt {number}."
                 if draft is not None and attempt.report is None:
@@ -989,7 +1098,7 @@ async def _shared_phase5_synthesis(
         if bridge:
             await bridge.emit(5, "Synthesis", "error" if blocker else "done",
                               blocker or "Critic approved and scoped aggregate checks passed.")
-        if not blocker or terminal is not None:
+        if not blocker or terminal is not None or critic_protocol_exhausted:
             return attempt
         evidence_history.append(attempt.snapshot_evidence(number))
         attempt_targets, pending_duplicates = attempt.evidence.required_replay_targets()
@@ -1416,7 +1525,7 @@ async def _mission(route: MissionRoute, source: str | Path, target_sheet: str | 
             attempt = await _relational_analysis(discovery, deps, expected, result, bridge, manager, refresh_family,
                                                  render_presentation=render_presentation)
 
-        result["revision_history"] = attempt.revisions
+        result["revision_history"] = [*attempt.revisions, *attempt.critic_protocol_retries]
         result["measurement_replay"] = attempt.replay_history
         release = attempt.analytical_result()
         review = attempt.review

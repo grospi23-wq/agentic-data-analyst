@@ -1698,9 +1698,7 @@ async def test_v2_meaningless_rewrite_or_missing_resolution_blocks_and_preserves
                 evidence_check_responses=ev,
             ))
 
-        # Subsequent full recovery attempts MUST still carry BF1 in revision_resolution_request (mode="full_recovery").
         res_req = payload["revision_resolution_request"]
-        assert res_req["mode"] == "full_recovery"
         assert [item["finding_id"] for item in res_req["blocking_findings"]] == ["BF1"]
         if attempt3_mode == "unsafe_generic_approval_blocked":
             # Unsafe generic approval without explicit BF1 resolution must NEVER publish!
@@ -1708,8 +1706,13 @@ async def test_v2_meaningless_rewrite_or_missing_resolution_blocks_and_preserves
                 approved=True, score=0.9, findings=[], blocking_resolutions=[],
                 evidence_check_responses=ev,
             ))
-        # Legitimate recovery: explicit BF1 resolution verified against current report & evidence.
-        assert "economic activity" not in payload["report"]["final_report_markdown"]
+        if scenario == "missing_resolution_in_approved_verdict":
+            # Phase 1B Critic-only retry on Attempt 2 (targeted_revision) repairs the omitted BF1 resolution.
+            assert res_req["mode"] == "targeted_revision"
+            assert "critic_protocol_correction" in payload
+        else:
+            assert res_req["mode"] == "full_recovery"
+            assert "economic activity" not in payload["report"]["final_report_markdown"]
         return SimpleNamespace(output=CriticReport(
             approved=True, presentation_approved=True,
             score=0.9,
@@ -1718,7 +1721,7 @@ async def test_v2_meaningless_rewrite_or_missing_resolution_blocks_and_preserves
                 BlockingFindingResolution(
                     finding_id="BF1",
                     resolved=True,
-                    rationale="Current full-recovery report scopes status strictly to recorded sales and profit.",
+                    rationale="Current report scopes status strictly to recorded sales and profit.",
                 ),
             ],
             evidence_check_responses=ev,
@@ -1732,19 +1735,30 @@ async def test_v2_meaningless_rewrite_or_missing_resolution_blocks_and_preserves
     assert runtime.correction.await_count == 1
 
     if attempt3_mode == "unsafe_generic_approval_blocked":
-        # Generic approval on Attempts 3 & 4 NEVER clears BF1 and NEVER publishes!
+        # Generic approval omitting BF1 NEVER clears BF1 and NEVER publishes; Phase 1B exhausts without extra Analyst retries.
         assert result["presentation_status"] == "skipped"
         assert result["pptx_path"] is None
         assert result["critic_decision"] == "rejected"
         assert result["analysis_status"] == "rejected"
         assert "missing required blocking finding resolution(s): BF1" in result["reason"]
-        assert runtime.analyst.await_count == 3  # Attempts 1, 3, 4 (Attempt 2 was targeted revision).
-        assert runtime.critic.await_count == 4
+        if scenario == "missing_resolution_in_approved_verdict":
+            assert runtime.analyst.await_count == 1  # Exhausted on Attempt 2 targeted revision without Attempt 3/4.
+            assert runtime.critic.await_count == 3
+        else:
+            assert runtime.analyst.await_count == 2  # Attempts 1 and 3; exhausted on Attempt 3 without Attempt 4.
+            assert runtime.critic.await_count == 4
         runtime.presentation.assert_not_called()
         return
 
-    # Legitimate recovery path: publishes on Attempt 3 with full audit continuity and compact retry prompts.
+    # Legitimate recovery path publishes cleanly.
     assert result["presentation_status"] == "generated", result["reason"]
+    if scenario == "missing_resolution_in_approved_verdict":
+        # Phase 1B repaired the omitted BF1 resolution via 1 Critic-only retry on Attempt 2 without a new Analyst attempt.
+        assert runtime.analyst.await_count == 1
+        assert runtime.critic.await_count == 3
+        assert any(r["stage"] == "critic_protocol_retry" and r["status"] == "repaired" for r in result["revision_history"])
+        return
+
     assert runtime.analyst.await_count == 2  # Attempt 1 + Attempt 3 recovery.
     assert runtime.critic.await_count == 3
 
@@ -1755,11 +1769,8 @@ async def test_v2_meaningless_rewrite_or_missing_resolution_blocks_and_preserves
     assert final_attempt.evidence_history[1].revision_resolution_request is not None
     post_rev_review = next(r for r in result["revision_history"] if r["stage"] == "post_critic_review")
     assert post_rev_review["attempt"] == 2
-    if scenario == "meaningless_append_unresolved":
-        assert post_rev_review["unresolved_finding_ids"] == ["BF1"]
-        assert "remain unresolved: BF1" in post_rev_review["resolution_blocker"]
-    else:
-        assert "missing required blocking finding resolution" in post_rev_review["resolution_blocker"]
+    assert post_rev_review["unresolved_finding_ids"] == ["BF1"]
+    assert "remain unresolved: BF1" in post_rev_review["resolution_blocker"]
 
     # Subsequent Analyst retry prompt (Attempt 3) carries compact outstanding_blockers without raw payload duplication.
     p3 = analyst_prompts[1]
@@ -1803,9 +1814,9 @@ async def test_v3_missing_resolution_followed_by_stage_error_retains_blockers_in
         if len(critic_payloads) == 1:
             return SimpleNamespace(output=_run17_shaped_critic_rejection(payload))
         if len(critic_payloads) == 2:
-            # Attempt 2 Critic omits BF1 resolution!
+            # Attempt 2 Critic rejects AND omits BF1 resolution (mixed failure -> routes to Attempt 3 without Critic-only retry).
             return SimpleNamespace(output=CriticReport(
-                approved=True, score=0.9, findings=[], blocking_resolutions=[],
+                approved=False, score=0.3, findings=[], blocking_resolutions=[],
                 evidence_check_responses=ev,
             ))
         # Attempt 4 Critic MUST still receive BF1 despite Attempt 3 stage_error!
@@ -2644,7 +2655,9 @@ async def test_targeted_post_critic_revision_blocks_when_critic2_omits_evidence_
     result = await run_route("csv", synthetic_retail_csv)
     assert result["presentation_status"] == "generated", result["reason"]
     assert runtime.correction.await_count == 1
-    assert runtime.analyst.await_count == 2  # Attempt 1 + Attempt 3 full recovery after Attempt 2 failed checks!
+    # Phase 1B repairs Attempt 2's omitted evidence_check_responses via 1 Critic-only retry without a full Analyst retry.
+    assert runtime.analyst.await_count == 1
     assert runtime.critic.await_count == 3
-    post_rev = next(r for r in result["revision_history"] if r["stage"] == "post_critic_review")
-    assert "missing required evidence check response(s)" in post_rev["evidence_check_blocker"]
+    retry_rec = next(r for r in result["revision_history"] if r["stage"] == "critic_protocol_retry")
+    assert retry_rec["attempt"] == 2 and retry_rec["call_path"] == "targeted_revision" and retry_rec["status"] == "repaired"
+    assert "missing required evidence check response(s)" in retry_rec["initial_error"]

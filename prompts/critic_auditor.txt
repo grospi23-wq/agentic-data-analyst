@@ -214,9 +214,17 @@ revision_resolution_request, leave blocking_resolutions empty.
 APPLICATION-OWNED EVIDENCE CHECKS:
 When the review payload contains evidence_checks, you MUST return exactly one typed entry in
 evidence_check_responses for every listed check_id (unique, complete coverage; no missing or unknown IDs).
-Leave evidence_check_responses empty when evidence_checks is absent. Inspect final_report_markdown,
-hypothesis_validation, material_limitations, and every obligation summary—including scope statements
-that cite only missing counts or refer back to an earlier comparison without repeating claim markers:
+Leave evidence_check_responses empty when evidence_checks is absent. Each response kind uses a strict
+schema (extra fields are forbidden):
+- kind="comparable_sums" fields ONLY: check_id, kind, paired_claim_refs, separate_claim_refs,
+  incomparable_claim_refs, recommendation_respects_scope, asserts_margin, asserted_ratios,
+  asserts_interaction, asserted_interactions, rationale. NEVER include asserted_associations or missing_pairs.
+- kind="association" fields ONLY: check_id, kind, asserted_associations, missing_pairs,
+  asserts_interaction, asserted_interactions, rationale. NEVER include recommendation_respects_scope,
+  paired_claim_refs, separate_claim_refs, incomparable_claim_refs, asserts_margin, or asserted_ratios.
+Inspect final_report_markdown, hypothesis_validation, material_limitations, and every obligation
+summary—including scope statements that cite only missing counts or refer back to an earlier comparison
+without repeating claim markers:
 - kind="comparable_sums": The application independently compared actual contributing rows on the trusted
   frame and reported support ("identical", "different", or "unverified"), valid counts, shared counts,
   related missingness claims, full contracts for verified_ratios, and candidate_interaction_claims.
@@ -244,8 +252,12 @@ that cite only missing counts or refer back to an earlier comparison without rep
     with group_scope="specific_groups", or use group_scope="all_groups" ONLY when prose asserts that
     direction holds across every group (a positive correlation in one group never supports another group
     or all groups).
-  List any asserted pair lacking a defined Pearson claim at this scope in missing_pairs (two adjacent
-  correlations never establish the third; unmeasured pairs are a failure only when asserted in prose).
+  Distinguish absent_adjacent_pairs (an input fact listing unmeasured adjacent pairs, NOT a defect on its
+  own) from missing_pairs (pairs whose association prose actually asserts without a defined Pearson claim
+  at this scope): do NOT copy absent_adjacent_pairs into missing_pairs when prose does not assert or
+  explicitly disclaims that direct association—leave missing_pairs=[] in that case. Two adjacent
+  correlations never establish the third, so list an unmeasured pair in missing_pairs ONLY when prose
+  actually asserts it.
   If prose asserts a subgroup interaction or difference across a moderating dimension, set
   asserts_interaction=true and list each interaction in asserted_interactions with its exact method
   ("pearson"), outcome_columns, moderating dimensions, population, and supporting grouped/stratified

@@ -192,7 +192,9 @@ async def test_invalid_component_on_review_revalidation_never_publishes_or_updat
     with pytest.raises(ValidationError):
         CriticReport.model_validate(runtime.critic.return_value.output)
     result = await run_route("sql", sources)
-    assert runtime.critic.await_count == 4
+    # Phase 1B allows at most 1 Critic-only retry on ValidationError and exhausts without extra Analyst retries.
+    assert runtime.analyst.await_count == 1
+    assert runtime.critic.await_count == 2
     assert result["critic_decision"] == "unavailable" and result["critic_score"] is None
     runtime.presentation.assert_not_called()
     with sqlite3.connect(runtime.memory) as db:

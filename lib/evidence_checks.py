@@ -962,6 +962,297 @@ def _verify_asserted_interaction(
     return _check_verified_value_variation(comparable_values_multi)
 
 
+def _check_comparable_sums_substantive(
+    cid: str,
+    check: Mapping[str, Any],
+    resp: ComparableSumsCheckResponse,
+) -> str | None:
+    """Validate substantive comparable_sums claims against measured row support, ratios, and interactions."""
+    pair_map: dict[tuple[int, int], Mapping[str, Any]] = {
+        (min(int(p["claims"][0]), int(p["claims"][1])), max(int(p["claims"][0]), int(p["claims"][1]))): p
+        for p in check["pair_support"]
+    }
+    col_by_claim = check.get("columns_by_claim", {})
+    for a, b in combinations(sorted(resp.paired_claim_refs), 2):
+        if col_by_claim.get(str(a)) == col_by_claim.get(str(b)):
+            continue
+        pair_fact = pair_map.get((a, b))
+        if pair_fact is None or pair_fact.get("support") != "identical":
+            support = pair_fact.get("support") if pair_fact is not None else "unverified"
+            detail = ""
+            if pair_fact is not None and "valid_counts" in pair_fact:
+                va, vb = pair_fact["valid_counts"]
+                shared = pair_fact["shared_valid_rows"]
+                detail = f" (valid counts {va} vs {vb}, shared rows {shared})"
+            return (
+                f"Evidence check {cid} failed: claims {a} and {b} are described as paired/same-row, "
+                f"but measured row support is {support}{detail}. Measure both amounts on verified "
+                "identical rows (ratio_of_sums or matching not_missing filters) or revise text to state "
+                "separate coverage explicitly."
+            )
+
+    if resp.asserts_margin and not resp.asserted_ratios:
+        return (
+            f"Evidence check {cid} failed: asserts_margin=True requires explicit asserted_ratios entries "
+            "bound to exact verified ratio_of_sums contracts (numerator, denominator, scale, population, "
+            "filters, grouping, missing_policy, claim_ref)."
+        )
+    for ar in resp.asserted_ratios:
+        ratio_err = _verify_asserted_ratio(cid, ar, check)
+        if ratio_err is not None:
+            return ratio_err
+
+    if resp.asserts_interaction and not resp.asserted_interactions:
+        return (
+            f"Evidence check {cid} failed: asserts_interaction=True requires explicit "
+            "asserted_interactions entries bound to actual stratified/grouped measurements."
+        )
+    sum_cols = set(col_by_claim.values())
+    for inter in resp.asserted_interactions:
+        inter_err = _verify_asserted_interaction(cid, inter, check, allowed_sum_columns=sum_cols)
+        if inter_err is not None:
+            return inter_err
+
+    if not resp.recommendation_respects_scope:
+        return (
+            f"Evidence check {cid} failed: report interpretation or recommendation does not respect "
+            "the verified row-support scope of the comparable sums."
+        )
+    return None
+
+
+def _check_association_substantive(
+    cid: str,
+    check: Mapping[str, Any],
+    resp: AssociationCheckResponse,
+) -> tuple[str | None, set[int]]:
+    """Validate substantive association verdicts and return (error_or_None, covered_claim_refs)."""
+    if resp.missing_pairs:
+        formatted = ", ".join(f"({a}, {b})" for a, b in resp.missing_pairs)
+        return (
+            f"Evidence check {cid} failed: report asserts association(s) without a matching defined "
+            f"Pearson claim at the stated scope: {formatted}. Measure each missing pair with "
+            "measure_table(method='pearson') or remove the unsupported association."
+        ), set()
+
+    is_grouped = check.get("grouping") is not None
+    grouping_cols = tuple(check["grouping"]["columns"]) if is_grouped else ()
+    measured_by_ref: dict[int, Mapping[str, Any]] = {
+        int(item["claim_ref"]): item for item in check["measured_pairs"]
+    }
+    allowed_pairs: set[tuple[str, str]] = {
+        tuple(item["columns"]) for item in check["measured_pairs"]
+    }
+    covered_refs: set[int] = set()
+
+    for assoc in resp.asserted_associations:
+        pair = tuple(sorted(assoc.columns))
+        if not assoc.claim_refs:
+            return (
+                f"Evidence check {cid} failed: asserted association ({pair[0]}, {pair[1]}) "
+                "lacks a supporting Pearson claim reference at the stated scope."
+            ), covered_refs
+        if not is_grouped and assoc.group_scope != "ungrouped":
+            return (
+                f"Evidence check {cid} failed: ungrouped Pearson check requires group_scope='ungrouped' "
+                f"(got {assoc.group_scope!r})."
+            ), covered_refs
+        if is_grouped and assoc.group_scope == "ungrouped":
+            return (
+                f"Evidence check {cid} failed: grouped Pearson check for ({pair[0]}, {pair[1]}) requires "
+                "group_scope='specific_groups' with exact typed group_keys or group_scope='all_groups'."
+            ), covered_refs
+        for ref in assoc.claim_refs:
+            measured = measured_by_ref.get(ref)
+            if measured is None:
+                return (
+                    f"Evidence check {cid} failed: claim {ref} is not a defined Pearson claim "
+                    "at this check's scope."
+                ), covered_refs
+            measured_pair = tuple(measured["columns"])
+            if measured_pair != pair:
+                return (
+                    f"Evidence check {cid} failed: asserted association ({pair[0]}, {pair[1]}) "
+                    f"is not established by claim {ref}, which measures ({measured_pair[0]}, {measured_pair[1]}). "
+                    "Measure the asserted pair directly with measure_table(method='pearson') or remove the claim."
+                ), covered_refs
+            if not is_grouped:
+                if assoc.direction != "unspecified":
+                    actual_sign = measured["sign"]
+                    if assoc.direction != actual_sign:
+                        return (
+                            f"Evidence check {cid} failed: asserted direction {assoc.direction!r} for "
+                            f"({pair[0]}, {pair[1]}) contradicts measured Pearson sign {actual_sign!r} in claim {ref}."
+                        ), covered_refs
+            else:
+                group_entries = measured.get("group_signs", ())
+                by_key_token: dict[str, Mapping[str, Any]] = {
+                    _canonical_group_key_token(entry["group_key"]): entry
+                    for entry in group_entries
+                }
+                if assoc.group_scope == "specific_groups":
+                    seen_tokens: set[str] = set()
+                    for raw_key in assoc.group_keys:
+                        if len(raw_key) != len(grouping_cols):
+                            return (
+                                f"Evidence check {cid} failed: asserted group key length ({len(raw_key)}) "
+                                f"does not match grouping columns {list(grouping_cols)}."
+                            ), covered_refs
+                        serialized = _serialize_group_key(raw_key)
+                        token = _canonical_group_key_token(serialized)
+                        if token in seen_tokens:
+                            return (
+                                f"Evidence check {cid} failed: duplicate typed group key in group_keys "
+                                f"for ({pair[0]}, {pair[1]})."
+                            ), covered_refs
+                        seen_tokens.add(token)
+                        g_entry = by_key_token.get(token)
+                        if g_entry is None:
+                            label = _group_key_label(grouping_cols, tuple(raw_key))
+                            return (
+                                f"Evidence check {cid} failed: asserted group ({label}) for "
+                                f"({pair[0]}, {pair[1]}) is absent from measured grouped Pearson claim {ref}."
+                            ), covered_refs
+                        if assoc.direction != "unspecified" and g_entry["sign"] != assoc.direction:
+                            actual_sign = g_entry["sign"] or "undefined"
+                            return (
+                                f"Evidence check {cid} failed: asserted direction {assoc.direction!r} for "
+                                f"({pair[0]}, {pair[1]}) in group ({g_entry['group_label']}) contradicts "
+                                f"measured Pearson sign {actual_sign!r} in claim {ref}."
+                            ), covered_refs
+                else:  # assoc.group_scope == "all_groups"
+                    if not group_entries:
+                        return (
+                            f"Evidence check {cid} failed: grouped Pearson claim {ref} has no measured groups "
+                            "to support an all_groups assertion."
+                        ), covered_refs
+                    omitted = int(measured.get("omitted_groups", 0))
+                    if assoc.direction != "unspecified" and omitted > 0:
+                        return (
+                            f"Evidence check {cid} failed: cannot verify an all_groups direction "
+                            f"{assoc.direction!r} for ({pair[0]}, {pair[1]}) because claim {ref} omits "
+                            f"{omitted} group(s)."
+                        ), covered_refs
+                    if assoc.direction != "unspecified":
+                        for g_entry in group_entries:
+                            if g_entry["sign"] != assoc.direction:
+                                actual_sign = g_entry["sign"] or "undefined"
+                                return (
+                                    f"Evidence check {cid} failed: asserted all_groups direction "
+                                    f"{assoc.direction!r} for ({pair[0]}, {pair[1]}) is contradicted by "
+                                    f"group ({g_entry['group_label']}) with measured sign "
+                                    f"{actual_sign!r} in claim {ref}."
+                                ), covered_refs
+            covered_refs.add(ref)
+
+    if resp.asserts_interaction and not resp.asserted_interactions:
+        return (
+            f"Evidence check {cid} failed: asserts_interaction=True requires explicit "
+            "asserted_interactions entries bound to actual stratified/grouped Pearson measurements."
+        ), covered_refs
+    for inter in resp.asserted_interactions:
+        inter_err = _verify_asserted_interaction(cid, inter, check, allowed_outcome_pairs=allowed_pairs)
+        if inter_err is not None:
+            return inter_err, covered_refs
+    return None, covered_refs
+
+
+def classify_evidence_check_responses(
+    checks: Sequence[Mapping[str, Any]],
+    responses: Sequence[EvidenceCheckResponse],
+) -> tuple[Literal["ok", "protocol", "substantive"], str | None]:
+    """Classify Critic evidence-check responses without string matching.
+
+    Substantive contradictions ALWAYS take precedence over pure protocol faults, even within
+    the same response (e.g. falsely paired sums plus an unclassified claim). Pure protocol
+    messages include only trusted application-owned identifiers.
+    """
+    if not checks:
+        if responses:
+            return (
+                "protocol",
+                "Critic review returned unexpected evidence_check_responses when no evidence checks apply.",
+            )
+        return "ok", None
+
+    expected_ids: list[str] = []
+    checks_by_id: dict[str, Mapping[str, Any]] = {}
+    for check in checks:
+        cid = check.get("check_id")
+        if not isinstance(cid, str) or not cid.strip() or cid in checks_by_id:
+            return "substantive", "Application evidence checks contain invalid or duplicate check IDs."
+        expected_ids.append(cid)
+        checks_by_id[cid] = check
+
+    # Pass 1: check substantive contradictions across EVERY matching response first.
+    covered_by_id: dict[str, set[int]] = {}
+    for resp in responses:
+        check = checks_by_id.get(resp.check_id)
+        if check is None or resp.kind != check.get("kind"):
+            continue
+        if isinstance(resp, ComparableSumsCheckResponse):
+            sub_err = _check_comparable_sums_substantive(resp.check_id, check, resp)
+            if sub_err is not None:
+                return "substantive", sub_err
+        elif isinstance(resp, AssociationCheckResponse):
+            sub_err, covered_refs = _check_association_substantive(resp.check_id, check, resp)
+            if sub_err is not None:
+                return "substantive", sub_err
+            covered_by_id[resp.check_id] = covered_refs
+
+    # Pass 2: positively identify pure protocol faults using only trusted identifiers.
+    seen_ids: list[str] = []
+    by_id: dict[str, EvidenceCheckResponse] = {}
+    for resp in responses:
+        if resp.check_id in by_id:
+            if resp.check_id in checks_by_id:
+                return "protocol", f"Duplicate evidence check response ID: {resp.check_id}."
+            return "protocol", "Duplicate evidence check response ID."
+        seen_ids.append(resp.check_id)
+        by_id[resp.check_id] = resp
+
+    missing = [cid for cid in expected_ids if cid not in by_id]
+    if missing:
+        return "protocol", f"Critic review is missing required evidence check response(s): {', '.join(missing)}."
+    if any(cid not in checks_by_id for cid in seen_ids):
+        return (
+            "protocol",
+            "Critic review returned unknown evidence_check_responses check_id(s) not present in evidence_checks.",
+        )
+
+    for cid in expected_ids:
+        check = checks_by_id[cid]
+        resp = by_id[cid]
+        expected_kind = check.get("kind")
+        if resp.kind != expected_kind:
+            return "protocol", f"Evidence check {cid} response kind does not match expected kind {expected_kind!r}."
+        if not resp.rationale.strip():
+            return "protocol", f"Evidence check {cid} is missing a non-empty rationale."
+        if isinstance(resp, ComparableSumsCheckResponse):
+            expected_claims = set(check["claim_refs"])
+            covered_claims = (
+                set(resp.paired_claim_refs)
+                | set(resp.separate_claim_refs)
+                | set(resp.incomparable_claim_refs)
+            )
+            if covered_claims != expected_claims:
+                return (
+                    "protocol",
+                    f"Evidence check {cid} does not partition all required claim_refs {sorted(expected_claims)}.",
+                )
+        elif isinstance(resp, AssociationCheckResponse):
+            measured_refs = {int(item["claim_ref"]) for item in check["measured_pairs"]}
+            uncovered = sorted(measured_refs - covered_by_id.get(cid, set()))
+            if uncovered:
+                return (
+                    "protocol",
+                    f"Evidence check {cid} did not account for cited Pearson claim(s) in asserted_associations: "
+                    f"{', '.join(str(r) for r in uncovered)}.",
+                )
+
+    return "ok", None
+
+
 def verify_evidence_check_responses(
     checks: Sequence[Mapping[str, Any]],
     responses: Sequence[EvidenceCheckResponse],
@@ -969,8 +1260,7 @@ def verify_evidence_check_responses(
     """Validate complete, unique coverage and cross-check Critic attestations against measured facts."""
     if not checks:
         if responses:
-            unknown = ", ".join(item.check_id for item in responses)
-            return f"Critic review returned unexpected evidence check response(s) when no checks apply: {unknown}."
+            return "Critic review returned unexpected evidence check response(s) when no checks apply."
         return None
 
     expected_ids: list[str] = []
@@ -986,16 +1276,17 @@ def verify_evidence_check_responses(
     by_id: dict[str, EvidenceCheckResponse] = {}
     for resp in responses:
         if resp.check_id in by_id:
-            return f"Duplicate evidence check response ID: {resp.check_id}."
+            if resp.check_id in checks_by_id:
+                return f"Duplicate evidence check response ID: {resp.check_id}."
+            return "Duplicate evidence check response ID."
         seen_ids.append(resp.check_id)
         by_id[resp.check_id] = resp
 
     missing = [cid for cid in expected_ids if cid not in by_id]
     if missing:
         return f"Critic review is missing required evidence check response(s): {', '.join(missing)}."
-    unknown = [cid for cid in seen_ids if cid not in checks_by_id]
-    if unknown:
-        return f"Critic review returned unknown evidence check response(s): {', '.join(unknown)}."
+    if any(cid not in checks_by_id for cid in seen_ids):
+        return "Critic review returned unknown evidence check response(s)."
 
     for cid in expected_ids:
         check = checks_by_id[cid]
@@ -1023,192 +1314,21 @@ def verify_evidence_check_responses(
                     parts.append(f"unknown claims {extra_c}")
                 return f"Evidence check {cid} does not account cleanly for checked sum claims ({'; '.join(parts)})."
 
-            pair_map: dict[tuple[int, int], Mapping[str, Any]] = {
-                (min(int(p["claims"][0]), int(p["claims"][1])), max(int(p["claims"][0]), int(p["claims"][1]))): p
-                for p in check["pair_support"]
-            }
-            col_by_claim = check.get("columns_by_claim", {})
-            for a, b in combinations(sorted(resp.paired_claim_refs), 2):
-                if col_by_claim.get(str(a)) == col_by_claim.get(str(b)):
-                    continue
-                pair_fact = pair_map.get((a, b))
-                if pair_fact is None or pair_fact.get("support") != "identical":
-                    support = pair_fact.get("support") if pair_fact is not None else "unverified"
-                    detail = ""
-                    if pair_fact is not None and "valid_counts" in pair_fact:
-                        va, vb = pair_fact["valid_counts"]
-                        shared = pair_fact["shared_valid_rows"]
-                        detail = f" (valid counts {va} vs {vb}, shared rows {shared})"
-                    return (
-                        f"Evidence check {cid} failed: claims {a} and {b} are described as paired/same-row, "
-                        f"but measured row support is {support}{detail}. Measure both amounts on verified "
-                        "identical rows (ratio_of_sums or matching not_missing filters) or revise text to state "
-                        "separate coverage explicitly."
-                    )
-
-            if resp.asserts_margin and not resp.asserted_ratios:
-                return (
-                    f"Evidence check {cid} failed: asserts_margin=True requires explicit asserted_ratios entries "
-                    "bound to exact verified ratio_of_sums contracts (numerator, denominator, scale, population, "
-                    "filters, grouping, missing_policy, claim_ref)."
-                )
-            for ar in resp.asserted_ratios:
-                ratio_err = _verify_asserted_ratio(cid, ar, check)
-                if ratio_err is not None:
-                    return ratio_err
-
-            if resp.asserts_interaction and not resp.asserted_interactions:
-                return (
-                    f"Evidence check {cid} failed: asserts_interaction=True requires explicit "
-                    "asserted_interactions entries bound to actual stratified/grouped measurements."
-                )
-            sum_cols = set(col_by_claim.values())
-            for inter in resp.asserted_interactions:
-                inter_err = _verify_asserted_interaction(cid, inter, check, allowed_sum_columns=sum_cols)
-                if inter_err is not None:
-                    return inter_err
-
-            if not resp.recommendation_respects_scope:
-                return (
-                    f"Evidence check {cid} failed: report interpretation or recommendation does not respect "
-                    "the verified row-support scope of the comparable sums."
-                )
+            sub_err = _check_comparable_sums_substantive(cid, check, resp)
+            if sub_err is not None:
+                return sub_err
 
         elif isinstance(resp, AssociationCheckResponse):
-            if resp.missing_pairs:
-                formatted = ", ".join(f"({a}, {b})" for a, b in resp.missing_pairs)
-                return (
-                    f"Evidence check {cid} failed: report asserts association(s) without a matching defined "
-                    f"Pearson claim at the stated scope: {formatted}. Measure each missing pair with "
-                    "measure_table(method='pearson') or remove the unsupported association."
-                )
-
-            is_grouped = check.get("grouping") is not None
-            grouping_cols = tuple(check["grouping"]["columns"]) if is_grouped else ()
-            measured_by_ref: dict[int, Mapping[str, Any]] = {
-                int(item["claim_ref"]): item for item in check["measured_pairs"]
-            }
-            allowed_pairs: set[tuple[str, str]] = {
-                tuple(item["columns"]) for item in check["measured_pairs"]
-            }
-            covered_refs: set[int] = set()
-
-            for assoc in resp.asserted_associations:
-                pair = tuple(sorted(assoc.columns))
-                if not assoc.claim_refs:
-                    return (
-                        f"Evidence check {cid} failed: asserted association ({pair[0]}, {pair[1]}) "
-                        "lacks a supporting Pearson claim reference at the stated scope."
-                    )
-                if not is_grouped and assoc.group_scope != "ungrouped":
-                    return (
-                        f"Evidence check {cid} failed: ungrouped Pearson check requires group_scope='ungrouped' "
-                        f"(got {assoc.group_scope!r})."
-                    )
-                if is_grouped and assoc.group_scope == "ungrouped":
-                    return (
-                        f"Evidence check {cid} failed: grouped Pearson check for ({pair[0]}, {pair[1]}) requires "
-                        "group_scope='specific_groups' with exact typed group_keys or group_scope='all_groups'."
-                    )
-                for ref in assoc.claim_refs:
-                    measured = measured_by_ref.get(ref)
-                    if measured is None:
-                        return (
-                            f"Evidence check {cid} failed: claim {ref} is not a defined Pearson claim "
-                            "at this check's scope."
-                        )
-                    measured_pair = tuple(measured["columns"])
-                    if measured_pair != pair:
-                        return (
-                            f"Evidence check {cid} failed: asserted association ({pair[0]}, {pair[1]}) "
-                            f"is not established by claim {ref}, which measures ({measured_pair[0]}, {measured_pair[1]}). "
-                            "Measure the asserted pair directly with measure_table(method='pearson') or remove the claim."
-                        )
-                    if not is_grouped:
-                        if assoc.direction != "unspecified":
-                            actual_sign = measured["sign"]
-                            if assoc.direction != actual_sign:
-                                return (
-                                    f"Evidence check {cid} failed: asserted direction {assoc.direction!r} for "
-                                    f"({pair[0]}, {pair[1]}) contradicts measured Pearson sign {actual_sign!r} in claim {ref}."
-                                )
-                    else:
-                        group_entries = measured.get("group_signs", ())
-                        by_key_token: dict[str, Mapping[str, Any]] = {
-                            _canonical_group_key_token(entry["group_key"]): entry
-                            for entry in group_entries
-                        }
-                        if assoc.group_scope == "specific_groups":
-                            seen_tokens: set[str] = set()
-                            for raw_key in assoc.group_keys:
-                                if len(raw_key) != len(grouping_cols):
-                                    return (
-                                        f"Evidence check {cid} failed: asserted group key length ({len(raw_key)}) "
-                                        f"does not match grouping columns {list(grouping_cols)}."
-                                    )
-                                serialized = _serialize_group_key(raw_key)
-                                token = _canonical_group_key_token(serialized)
-                                if token in seen_tokens:
-                                    return (
-                                        f"Evidence check {cid} failed: duplicate typed group key in group_keys "
-                                        f"for ({pair[0]}, {pair[1]})."
-                                    )
-                                seen_tokens.add(token)
-                                g_entry = by_key_token.get(token)
-                                if g_entry is None:
-                                    label = _group_key_label(grouping_cols, tuple(raw_key))
-                                    return (
-                                        f"Evidence check {cid} failed: asserted group ({label}) for "
-                                        f"({pair[0]}, {pair[1]}) is absent from measured grouped Pearson claim {ref}."
-                                    )
-                                if assoc.direction != "unspecified" and g_entry["sign"] != assoc.direction:
-                                    actual_sign = g_entry["sign"] or "undefined"
-                                    return (
-                                        f"Evidence check {cid} failed: asserted direction {assoc.direction!r} for "
-                                        f"({pair[0]}, {pair[1]}) in group ({g_entry['group_label']}) contradicts "
-                                        f"measured Pearson sign {actual_sign!r} in claim {ref}."
-                                    )
-                        else:  # assoc.group_scope == "all_groups"
-                            if not group_entries:
-                                return (
-                                    f"Evidence check {cid} failed: grouped Pearson claim {ref} has no measured groups "
-                                    "to support an all_groups assertion."
-                                )
-                            omitted = int(measured.get("omitted_groups", 0))
-                            if assoc.direction != "unspecified" and omitted > 0:
-                                return (
-                                    f"Evidence check {cid} failed: cannot verify an all_groups direction "
-                                    f"{assoc.direction!r} for ({pair[0]}, {pair[1]}) because claim {ref} omits "
-                                    f"{omitted} group(s)."
-                                )
-                            if assoc.direction != "unspecified":
-                                for g_entry in group_entries:
-                                    if g_entry["sign"] != assoc.direction:
-                                        actual_sign = g_entry["sign"] or "undefined"
-                                        return (
-                                            f"Evidence check {cid} failed: asserted all_groups direction "
-                                            f"{assoc.direction!r} for ({pair[0]}, {pair[1]}) is contradicted by "
-                                            f"group ({g_entry['group_label']}) with measured sign "
-                                            f"{actual_sign!r} in claim {ref}."
-                                        )
-                    covered_refs.add(ref)
-
-            uncovered = sorted(set(measured_by_ref) - covered_refs)
+            sub_err, covered_refs = _check_association_substantive(cid, check, resp)
+            if sub_err is not None:
+                return sub_err
+            measured_refs = {int(item["claim_ref"]) for item in check["measured_pairs"]}
+            uncovered = sorted(measured_refs - covered_refs)
             if uncovered:
                 return (
                     f"Evidence check {cid} did not account for cited Pearson claim(s) in asserted_associations: "
                     f"{', '.join(str(r) for r in uncovered)}."
                 )
-
-            if resp.asserts_interaction and not resp.asserted_interactions:
-                return (
-                    f"Evidence check {cid} failed: asserts_interaction=True requires explicit "
-                    "asserted_interactions entries bound to actual stratified/grouped Pearson measurements."
-                )
-            for inter in resp.asserted_interactions:
-                inter_err = _verify_asserted_interaction(cid, inter, check, allowed_outcome_pairs=allowed_pairs)
-                if inter_err is not None:
-                    return inter_err
 
     return None
 
@@ -1278,6 +1398,7 @@ __all__ = [
     "SignLabel",
     "SupportStatus",
     "build_evidence_checks",
+    "classify_evidence_check_responses",
     "evidence_check_requires_analytical_recovery",
     "verify_evidence_check_responses",
 ]

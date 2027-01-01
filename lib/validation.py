@@ -2037,6 +2037,7 @@ class Attempt:
     draft_obligations: tuple[DraftObligation, ...] = ()
     draft_charts: tuple[DraftChart, ...] = ()
     revisions: list[dict] = field(default_factory=list)
+    critic_protocol_retries: list[dict] = field(default_factory=list, repr=False, compare=False)
     outstanding_blocker_ids: tuple[str, ...] = ()
     outstanding_blocker_bindings: tuple[tuple[str, str], ...] = ()
     shared_requirements_digest: str | None = None
@@ -2459,30 +2460,29 @@ class Attempt:
         if envelope_error is not None:
             return envelope_error
         if expected_ids is None:
-            unresolved = [item.finding_id for item in critic.blocking_resolutions if not item.resolved]
-            if unresolved:
-                return f"Unresolved blocking finding resolution(s): {', '.join(unresolved)}."
+            if any(not item.resolved for item in critic.blocking_resolutions):
+                return "Critic review returned unresolved unexpected blocking finding resolution(s)."
             if critic.blocking_resolutions:
-                unexpected = [item.finding_id for item in critic.blocking_resolutions]
-                return f"Critic review returned unexpected blocking finding resolution(s): {', '.join(unexpected)}."
+                return "Critic review returned unexpected blocking finding resolution(s)."
             return None
 
+        expected_set = set(expected_ids)
         seen_ids: list[str] = []
         by_id: dict[str, Any] = {}
         for entry in critic.blocking_resolutions:
             if entry.finding_id in by_id:
-                return f"Duplicate blocking finding resolution ID: {entry.finding_id}."
+                if entry.finding_id in expected_set:
+                    return f"Duplicate blocking finding resolution ID: {entry.finding_id}."
+                return "Duplicate blocking finding resolution ID."
             seen_ids.append(entry.finding_id)
             by_id[entry.finding_id] = entry
 
-        expected_set = set(expected_ids)
         seen_set = set(seen_ids)
         missing = [fid for fid in expected_ids if fid not in seen_set]
         if missing:
             return f"Critic review is missing required blocking finding resolution(s): {', '.join(missing)}."
-        unknown = [fid for fid in seen_ids if fid not in expected_set]
-        if unknown:
-            return f"Critic review returned unknown blocking finding resolution(s): {', '.join(unknown)}."
+        if any(fid not in expected_set for fid in seen_ids):
+            return "Critic review returned unknown blocking finding resolution(s)."
 
         unresolved = [fid for fid in expected_ids if not by_id[fid].resolved or not by_id[fid].rationale.strip()]
         if unresolved:
