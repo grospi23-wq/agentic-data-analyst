@@ -29,7 +29,7 @@ from lib.presentation import (
     reviewed_sections,
     verify_presentation_coverage,
 )
-from lib.report_compiler import CompilationError, compile_report, diagnose_draft, evidence_ref
+from lib.report_compiler import compile_report, diagnose_draft, evidence_ref
 from lib.selection import reconcile_selection
 from lib.validation import VALIDATION_SCOPE, describe_claim
 from schema import (
@@ -39,7 +39,6 @@ from schema import (
     CriticReport,
     DraftChart,
     DraftObligation,
-    DraftPresentationPlan,
     PresentationSpec,
     SlideContent,
     SpecialistType,
@@ -197,19 +196,11 @@ async def run_reference_decision_mission(csv_path: Path, runtime):
             ),
             final_report_markdown="\n".join(report_lines),
             charts=[DraftChart(chart_type="bar", evidence_refs=[ref_ov], group_series="measure")],
-            presentation_plan=DraftPresentationPlan(
-                lead_obligation_id="H_business",
-                supporting_obligation_ids=["Q1", "Q2"],
-                lead_chart_index=1,
-                obligation_table_refs={"Q1": [ref_st, ref_ov], "Q2": [ref_mx]},
-                next_step_line_index=4,
-                obligation_limitation_indices={"Q1": [1, 2]},
-            ),
         )
         return SimpleNamespace(output=draft)
 
     runtime.analyst.side_effect = analyst
-    runtime.critic.return_value.output = CriticReport(approved=True, score=0.94, findings=[])
+    runtime.critic.return_value.output = CriticReport(approved=True, presentation_approved=True, score=0.94, findings=[])
     return await missions.execute_analysis_mission(str(csv_path))
 
 
@@ -391,15 +382,6 @@ async def run_stress_mission(csv_path: Path, runtime):
                 DraftChart(chart_type="line", evidence_refs=[refs[1]], group_series="measure"),
                 DraftChart(chart_type="pie", evidence_refs=[refs[2]], group_series="share"),
             ],
-            presentation_plan=DraftPresentationPlan(
-                lead_obligation_id="H_business",
-                supporting_obligation_ids=["Q1", "Q2", "Q3", "Q4"],
-                lead_chart_index=1,
-                obligation_chart_indices={"Q2": 2, "Q3": 3},
-                obligation_table_refs={"Q4": [refs[10], refs[15], refs[20], refs[25], refs[31]]},
-                next_step_line_index=len(narrative_lines),
-                obligation_limitation_indices={"Q1": [1], "Q2": [2]},
-            ),
         )
         return SimpleNamespace(output=draft)
 
@@ -410,6 +392,7 @@ async def run_stress_mission(csv_path: Path, runtime):
         return SimpleNamespace(
             output=CriticReport(
                 approved=True,
+                presentation_approved=True,
                 score=0.91,
                 findings=[warning()],
                 evidence_check_responses=evidence_check_responses_for(payload),
@@ -440,22 +423,23 @@ async def test_reference_decision_example_end_to_end(tmp_path, runtime):
     assert preview["slide_count"] >= 2
     assert "Keep assignments in place for now." in preview["slides"][0]["title"]
     assert preview["slides"][0]["next_step"] == "Compare the teams on a similar mix of work before shifting cases."
-    assert preview["slides"][0]["chart"]["chart_type"] == "bar"
+    # The pooled series alone cannot illustrate the reversal.
+    assert "chart" not in preview["slides"][0]
+    assert preview["slides"][3]["chart"]["claim_refs"] == [1]
 
     deck = Presentation(result["pptx_path"])
     _assert_clean_geometry(deck)
-    assert len(deck.slides) <= 4
     vis_slides = [_slide_visible_text(s) for s in deck.slides]
     notes_list = _deck_notes_list(deck)
     all_notes = "\n".join(notes_list)
 
-    # Opening slide: headline, horizontal bar chart of overall rates (45%, 75%), next step banner.
-    assert len(deck.slides) == 3  # No trailing filler scope slide when all caveats are surfaced inline.
+    # Three findings, a separately titled pooled chart and the unscoped caveat.
+    assert len(deck.slides) == 5
     assert "Keep assignments in place for now." in vis_slides[0]
     assert "Compare the teams on a similar mix of work before shifting cases." in vis_slides[0]
     assert "H_business" not in vis_slides[0] and "Q1" not in vis_slides[1]
     assert VALIDATION_SCOPE not in "\n".join(vis_slides)
-    chart, = [s.chart for s in deck.slides[0].shapes if s.has_chart]
+    chart, = [s.chart for s in deck.slides[3].shapes if s.has_chart]
     assert [c.label for c in chart.plots[0].categories] == ["Team B", "Team A"]
     assert list(chart.series[0].values) == [75.0, 45.0]
     assert chart.plots[0].data_labels.number_format == '0"%"'
@@ -468,9 +452,9 @@ async def test_reference_decision_example_end_to_end(tmp_path, runtime):
     for expected in ("90% (9 / 10)", "80% (72 / 90)", "40% (36 / 90)", "30% (3 / 10)", "45% (45 / 100)", "75% (75 / 100)"):
         assert expected in flat_tbl
     assert "Higher value" in tbl_cells[0]
-    # Small-cell and non-causal caveats visible on Slide 2 without implying causal superiority.
+    # The scoped caveat stays inline and the global caveat belongs in scope.
     assert "small denominators" in vis_slides[1]
-    assert "do not establish causal superiority" in vis_slides[1]
+    assert "do not establish causal superiority" in vis_slides[-1]
 
     # Speaker notes store each canonical claim exactly once.
     for c_idx in (1, 2, 3):
@@ -491,9 +475,10 @@ async def test_stress_scenario_32_claims_103_citations_bounded_and_complete(tmp_
     deck = Presentation(result["pptx_path"])
     _assert_clean_geometry(deck)
 
-    # Target: <= 8 visible slides, substantive Page 1, early visual on Page 1 or 2.
+    # Keep the deck compact. None of these charts cover the mixed findings in full.
     assert len(deck.slides) <= 8
-    assert any(s.has_chart for s in deck.slides[0].shapes) or any(s.has_chart for s in deck.slides[1].shapes)
+    assert all("Verified visual" in _slide_visible_text(slide)
+               for slide in deck.slides if any(s.has_chart for s in slide.shapes))
     all_charts = [s.chart for slide in deck.slides for s in slide.shapes if s.has_chart]
     assert len(all_charts) == 3
 
@@ -730,7 +715,7 @@ def test_tampered_table_chart_labels_and_notes_fail_closed(tmp_path, tamper):
             verify_presentation_coverage(pspec, report, critic)
 
 
-def test_presentation_plan_selector_validation_and_selection_reconciliation():
+def test_retired_selectors_do_not_affect_compilation_or_selection():
     from lib.population import Population, frame_digest
     from lib.validation import Evidence, EvidenceLedger
     from schema import AnalyticalObligation
@@ -756,25 +741,20 @@ def test_presentation_plan_selector_validation_and_selection_reconciliation():
     ref = evidence_ref(key)
     obligations = (AnalyticalObligation(obligation_id="H_business", kind="business_hypothesis", prompt="Check total"),)
 
-    # Invalid lead_obligation_id fails compilation and diagnostics.
-    bad_draft = AnalystDraft(
+    legacy_draft = AnalystDraft(
         selected_evidence=[ref],
         obligations=[DraftObligation(obligation_id="H_business", status="answered", evidence_refs=[ref], summary=f"Total [[{ref}]].")],
         validation_notes=["Ok."],
         hypothesis_validation=f"Confirmed [[{ref}]].",
         final_report_markdown=f"Verified total [[{ref}]].",
-        presentation_plan=DraftPresentationPlan(lead_obligation_id="UNKNOWN"),
+        presentation_plan={"lead_chart_index": 1, "obligation_chart_indices": {"H_business": 1, "Q1": 1},
+                           "lead_table_refs": ["ev:RETIRED"], "next_step_line_index": 99},
     )
-    with pytest.raises(CompilationError, match="lead_obligation_id"):
-        compile_report(bad_draft, ledger, obligations)
-    diags = diagnose_draft(bad_draft, ledger, obligations=obligations)
-    assert any("lead_obligation_id" in d for d in diags)
-
-    # Table ref in presentation_plan is recognized by selection reconciliation.
-    missing_sel = bad_draft.model_copy(update={
-        "selected_evidence": [],
-        "presentation_plan": DraftPresentationPlan(lead_obligation_id="H_business", lead_table_refs=[ref]),
-    })
+    assert "presentation_plan" not in AnalystDraft.model_json_schema()["properties"]
+    assert "presentation_plan" not in legacy_draft.model_dump()
+    assert compile_report(legacy_draft, ledger, obligations).claims[0].result.value == "30"
+    assert diagnose_draft(legacy_draft, ledger, obligations=obligations) == []
+    missing_sel = legacy_draft.model_copy(update={"selected_evidence": []})
     reconciled, audit = reconcile_selection(missing_sel, ledger, {"Sales": frame})
     assert audit is not None and ref in reconciled.selected_evidence
 

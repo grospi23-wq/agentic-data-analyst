@@ -362,7 +362,7 @@ async def test_scripted_end_to_end_decisions_for_operations_i_and_ii(n, expect_r
         captured_critic_payloads.append(payload)
         assert "evidence_checks" not in payload  # ratio_of_sums + no pearson -> no risk check required.
         assert payload["exploration"]["competing_explanation"].startswith("Unequal case mix")
-        return SimpleNamespace(output=CriticReport(approved=True, score=0.92, findings=[]))
+        return SimpleNamespace(output=CriticReport(approved=True, presentation_approved=True, score=0.92, findings=[]))
 
     runtime.auto_obligations = False
     runtime.single.side_effect = cdo_script
@@ -1013,7 +1013,7 @@ async def test_missing_pearson_pair_forces_full_analytical_recovery_never_wordin
         assert res_req["mode"] == "full_recovery"
         assert [b["finding_id"] for b in res_req["blocking_findings"]] == ["BF1"]
         return SimpleNamespace(output=CriticReport(
-            approved=True, score=0.91, findings=[],
+            approved=True, presentation_approved=True, score=0.91, findings=[],
             blocking_resolutions=[
                 BlockingFindingResolution(
                     finding_id="BF1",
@@ -1094,7 +1094,7 @@ async def test_scope_wording_correction_on_separate_sums_revalidates_and_recheck
             ))
         res_req = payload["revision_resolution_request"]
         return SimpleNamespace(output=CriticReport(
-            approved=True, score=0.90, findings=[],
+            approved=True, presentation_approved=True, score=0.90, findings=[],
             blocking_resolutions=[
                 BlockingFindingResolution(finding_id=item["finding_id"], resolved=True, rationale="Scope wording fixed.")
                 for item in res_req["blocking_findings"]
@@ -1195,7 +1195,7 @@ async def test_exploration_persists_into_retry_prompt_and_may_be_dropped_without
             return SimpleNamespace(output=CriticReport(
                 approved=False, score=0.4, findings=[], revision_instructions="Clarify findings.",
             ))
-        return SimpleNamespace(output=CriticReport(approved=True, score=0.9, findings=[]))
+        return SimpleNamespace(output=CriticReport(approved=True, presentation_approved=True, score=0.9, findings=[]))
 
     runtime.auto_obligations = False
     runtime.analyst.side_effect = analyst
@@ -2223,7 +2223,7 @@ async def test_v2_unmeasured_profit_margin_and_unsupported_interaction_force_ana
         assert res_req["mode"] == "full_recovery"
         assert [b["finding_id"] for b in res_req["blocking_findings"]] == ["BF1"]
         return SimpleNamespace(output=CriticReport(
-            approved=True, score=0.95, findings=[],
+            approved=True, presentation_approved=True, score=0.95, findings=[],
             blocking_resolutions=[
                 BlockingFindingResolution(
                     finding_id="BF1",
@@ -2347,7 +2347,7 @@ async def test_v2_unsupported_interaction_forces_full_analytical_recovery_and_pa
         assert res_req["mode"] == "full_recovery"
         assert [b["finding_id"] for b in res_req["blocking_findings"]] == ["BF1"]
         return SimpleNamespace(output=CriticReport(
-            approved=True, score=0.95, findings=[],
+            approved=True, presentation_approved=True, score=0.95, findings=[],
             blocking_resolutions=[
                 BlockingFindingResolution(
                     finding_id="BF1",

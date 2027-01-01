@@ -680,7 +680,7 @@ async def test_end_to_end_typed_profiler_critic_gating_and_retry_recovery(tmp_pa
         critic_payloads.append(payload)
         approved = len(critic_payloads) > 1
         return SimpleNamespace(output=CriticReport(
-            approved=approved,
+            approved=approved, presentation_approved=approved,
             score=0.88 if approved else 0.25,
             findings=[],
             revision_instructions=None if approved else "Clarify cost missingness framing.",

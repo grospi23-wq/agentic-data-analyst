@@ -104,7 +104,7 @@ async def test_narrow_undefined_ratio_exception_is_not_immutable_and_still_publi
         critic_calls += 1
         approved = critic_calls > 1
         return SimpleNamespace(output=CriticReport(
-            approved=approved, score=0.82 if approved else 0.3, findings=[],
+            approved=approved, presentation_approved=approved, score=0.82 if approved else 0.3, findings=[],
             revision_instructions=None if approved else "Clarify scope.",
         ))
 
@@ -114,6 +114,7 @@ async def test_narrow_undefined_ratio_exception_is_not_immutable_and_still_publi
     assert runtime.analyst.await_count == 2 and critic_calls == 2
     assert result["presentation_status"] == "generated"
     assert "full group ranking is unavailable" in result["narrative"]
+    assert any("full group ranking is unavailable" in note for note in result["analytical_result"].numeric_limitations)
 
 
 # ---------------------------------------------------------------------------
@@ -516,7 +517,7 @@ async def test_missing_required_measurement_on_retry_is_diagnosed_and_recovers(s
         critic_calls += 1
         approved = critic_calls > 1
         return SimpleNamespace(output=CriticReport(
-            approved=approved, score=0.82 if approved else 0.3, findings=[],
+            approved=approved, presentation_approved=approved, score=0.82 if approved else 0.3, findings=[],
             revision_instructions=None if approved else "Expand explanation.",
         ))
 

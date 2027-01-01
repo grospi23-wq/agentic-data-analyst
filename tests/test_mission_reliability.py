@@ -200,7 +200,7 @@ def runtime(tmp_path, monkeypatch):
     mocks = []
     for agent, output in [(missions.orchestrator_agent, single), (missions.multi_orchestrator_agent, multi),
                           (missions.analyst_agent, report), (missions.critic_agent, CriticReport(
-                              approved=True, score=0.82, findings=[]))]:
+                              approved=True, presentation_approved=True, score=0.82, findings=[]))]:
         run = AsyncMock(return_value=SimpleNamespace(output=output))
         monkeypatch.setattr(agent, "run", run)
         mocks.append(run)
@@ -359,7 +359,7 @@ async def test_empty_source_is_accessible(tmp_path, runtime):
 async def test_outcome_matrix(kind, scenario, analysis, decision, score, presentation,
                               sources, runtime, monkeypatch, tmp_path):
     if scenario in {"zero", "reject"}:
-        runtime.critic.return_value.output = CriticReport(approved=scenario == "zero", score=score, findings=[])
+        runtime.critic.return_value.output = CriticReport(approved=scenario == "zero", presentation_approved=True, score=score, findings=[])
     elif scenario == "no_report":
         runtime.analyst.side_effect = RuntimeError("Synthetic error.")
     elif scenario == "no_critic":
@@ -375,6 +375,7 @@ async def test_outcome_matrix(kind, scenario, analysis, decision, score, present
     result = await run_route(kind, sources)
     assert (result["analysis_status"], result["critic_decision"], result["critic_score"],
             result["presentation_status"]) == (analysis, decision, score, presentation)
+    assert (result["analytical_result"] is not None) == (analysis == "completed")
     assert bool(result["pptx_path"]) == (presentation == "generated")
     assert bool(result["reason"]) == (presentation != "generated")
     if presentation == "skipped":
@@ -387,7 +388,7 @@ async def test_cli_and_gui_use_actual_decisions(sources, runtime, monkeypatch, c
     monkeypatch.setattr(main.logfire, "configure", Mock())
     monkeypatch.setattr(sys, "argv", ["main.py", sources["csv"]])
     for approved, score, expected_exit in [(True, 0.82, 0), (False, 0.0, 2)]:
-        runtime.critic.return_value.output = CriticReport(approved=approved, score=score, findings=[])
+        runtime.critic.return_value.output = CriticReport(approved=approved, presentation_approved=approved, score=score, findings=[])
         assert await main.main() == expected_exit
         terminal = capsys.readouterr().out
         updates = [item async for item in gui.run_analysis(sources["csv"], "", "", progress=Mock())]
@@ -398,7 +399,7 @@ async def test_cli_and_gui_use_actual_decisions(sources, runtime, monkeypatch, c
         assert bool(artifact) == approved
         if not approved:
             assert "❌ [Mission]" in gui_log and "✅ [Mission]" not in gui_log
-    runtime.critic.return_value.output = CriticReport(approved=True, score=0.82, findings=[])
+    runtime.critic.return_value.output = CriticReport(approved=True, presentation_approved=True, score=0.82, findings=[])
     monkeypatch.setattr(pptx_renderer, "render_pptx", Mock(side_effect=RuntimeError("Synthetic formatting failure.")))
     assert await main.main() == 3
     monkeypatch.setenv("EXECUTION_BACKEND", "invalid")

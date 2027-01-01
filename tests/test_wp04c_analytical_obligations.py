@@ -346,7 +346,7 @@ async def test_optional_exploratory_finding_can_be_withdrawn_while_mandatory_obl
         payload = json.loads(prompt)
         # Revision diff clearly shows the withdrawn optional finding while obligations remain intact.
         assert "removed_obligations" not in payload["revisions"][-1]
-        return SimpleNamespace(output=CriticReport(approved=True, score=0.85, findings=[]))
+        return SimpleNamespace(output=CriticReport(approved=True, presentation_approved=True, score=0.85, findings=[]))
 
     runtime.analyst.side_effect = analyst
     runtime.critic.side_effect = critic

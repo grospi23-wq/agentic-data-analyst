@@ -18,9 +18,8 @@ direction, unverified margin, unverified interaction, or unsupported paired-row 
 resolve it rigorously: measure missing pairs, ratios, or aligned-row totals with measure_table when needed for
 analytical recovery, or correct overstated scope wording explicitly without inventing unsupported claims.
 Resolve every reported check failure while preserving relevant analytical coverage, dimension-level findings, verified
-missingness citations, and useful valid visual comparisons from the prior attempt—do not drop valid findings or charts
-merely to satisfy structural validation. Fix invalid multi-ref grouped charts by splitting each grouped claim into its
-own single-ref chart rather than removing charts altogether.
+missingness citations, and material limitations. Preserve useful compatible charts when possible.
+Charts are optional. Never remove analytical evidence to fit a chart.
 Account for every original obligation_id in obligations, and reuse eligible current evidence already in Current evidence
 (profiler evidence where adequate and deterministically replayed required evidence, origin="replay", subject to
 obligation eligibility rules) instead of issuing new measure_table calls.
@@ -29,9 +28,7 @@ Keep genuinely unresolved business obligations and unsupported material claims i
 obligations accordingly); place methodological caveats and already application-disclosed permitted mathematical
 limitations (such as a narrow undefined ratio group with zero denominator) in material_limitations instead of
 unsupported_claims when obligations are genuinely answered.
-Keep hypothesis_validation and each obligation summary concise and standalone for executive slides; if you supply
-presentation_plan, verify every obligation_id, chart index, table report_ref, limitation index, and next_step_line_index
-matches the revised draft.
+Keep hypothesis_validation and each obligation summary concise, standalone and appropriately qualified.
 
 Previous decision and diagnostics:
 {revision_instructions}

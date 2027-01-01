@@ -244,7 +244,7 @@ async def test_substantive_stratified_analytical_rejection_blocks_without_resolu
         # Attempt 3 has grouped regional revenue -> explicitly resolve BF1 and approve.
         assert len(payload["report"]["claims"]) == 2
         return SimpleNamespace(output=CriticReport(
-            approved=True,
+            approved=True, presentation_approved=True,
             score=0.90,
             findings=[],
             blocking_resolutions=[
@@ -337,7 +337,7 @@ async def test_justified_reassessment_of_erroneous_prior_finding_publishes_witho
         ]
         assert len(grouped_claims) == 1
         return SimpleNamespace(output=CriticReport(
-            approved=True,
+            approved=True, presentation_approved=True,
             score=0.91,
             findings=[],
             blocking_resolutions=[
@@ -433,7 +433,7 @@ async def test_intermediate_stage_failures_preserve_analytical_blockers_into_att
         assert res_req["review_attempt"] == 4
         assert [b["finding_id"] for b in res_req["blocking_findings"]] == ["BF1"]
         return SimpleNamespace(output=CriticReport(
-            approved=True,
+            approved=True, presentation_approved=True,
             score=0.89,
             findings=[],
             blocking_resolutions=[
@@ -569,7 +569,7 @@ async def test_multiple_analytical_blockers_partial_resolution_new_finding_dedup
         assert res_req["blocking_findings"][1]["source_attempt"] == 2
         assert res_req["shared_requirements"][0]["structural_failures"] == [shared_sf]
         return SimpleNamespace(output=CriticReport(
-            approved=True,
+            approved=True, presentation_approved=True,
             score=0.92,
             findings=[],
             blocking_resolutions=[
@@ -664,7 +664,7 @@ async def test_mixed_analytical_and_textual_findings_register_all_blockers_and_u
             "unsupported_claim",
         ]
         return SimpleNamespace(output=CriticReport(
-            approved=True,
+            approved=True, presentation_approved=True,
             score=0.91,
             findings=[],
             blocking_resolutions=[
@@ -779,7 +779,7 @@ async def test_cleared_analytical_blocker_allows_targeted_revision_for_new_local
         assert res_req["mode"] == "targeted_revision"
         assert [b["finding_id"] for b in res_req["blocking_findings"]] == ["BF2"]
         return SimpleNamespace(output=CriticReport(
-            approved=True,
+            approved=True, presentation_approved=True,
             score=0.92,
             findings=[],
             blocking_resolutions=[
@@ -877,7 +877,7 @@ async def test_unresolved_prior_analytical_blocker_prevents_targeted_route_and_u
         assert res_req["mode"] == "full_recovery"
         assert [b["finding_id"] for b in res_req["blocking_findings"]] == ["BF1", "BF2"]
         return SimpleNamespace(output=CriticReport(
-            approved=True,
+            approved=True, presentation_approved=True,
             score=0.91,
             findings=[],
             blocking_resolutions=[
@@ -969,7 +969,7 @@ async def test_evidence_check_failure_prevents_clearing_analytical_blocker(runti
             ))
         # Attempt 3 still carries BF1 because Attempt 2 failed evidence checks!
         return SimpleNamespace(output=CriticReport(
-            approved=True,
+            approved=True, presentation_approved=True,
             score=0.92,
             findings=[],
             blocking_resolutions=[
@@ -1311,7 +1311,7 @@ async def test_warning_only_rejection_and_ordinary_first_pass_approval_controls(
                 evidence_check_responses=ev,
             ))
         return SimpleNamespace(output=CriticReport(
-            approved=True,
+            approved=True, presentation_approved=True,
             score=0.90,
             findings=[],
             blocking_resolutions=[],
@@ -1453,7 +1453,7 @@ async def test_v2_case_and_whitespace_distinct_blockers_end_to_end_require_both_
                 evidence_check_responses=ev,
             ))
         return SimpleNamespace(output=CriticReport(
-            approved=True,
+            approved=True, presentation_approved=True,
             score=0.92,
             findings=[],
             blocking_resolutions=[

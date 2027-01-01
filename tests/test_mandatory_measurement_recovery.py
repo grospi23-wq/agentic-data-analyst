@@ -290,7 +290,7 @@ async def test_case_b_operator_alias_recovers_in_single_analyst_attempt(runtime,
 
     runtime.analyst.side_effect = analyst
     runtime.critic.side_effect = lambda prompt: SimpleNamespace(output=CriticReport(
-        approved=True, score=0.90, findings=[],
+        approved=True, presentation_approved=True, score=0.90, findings=[],
         evidence_check_responses=evidence_check_responses_for(json.loads(prompt)),
     ))
 
@@ -427,7 +427,7 @@ async def test_optional_erroneous_calls_preserve_existing_behavior(case_kind, ba
 
     runtime.analyst.side_effect = analyst
     runtime.critic.side_effect = lambda prompt: SimpleNamespace(output=CriticReport(
-        approved=True, score=0.90, findings=[],
+        approved=True, presentation_approved=True, score=0.90, findings=[],
         evidence_check_responses=evidence_check_responses_for(json.loads(prompt)),
     ))
 

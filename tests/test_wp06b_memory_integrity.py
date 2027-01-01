@@ -21,7 +21,7 @@ from test_mission_reliability import runtime, sources
 
 
 def decision(*reasons, approved=True, subject="Coverage"):
-    return CriticReport(approved=approved, score=.82, findings=[
+    return CriticReport(approved=approved, presentation_approved=approved, score=.82, findings=[
         CriticalFinding(finding_type="missing_limitations", affected_insight=subject, reason=reason, severity="warn")
         for reason in reasons
     ])

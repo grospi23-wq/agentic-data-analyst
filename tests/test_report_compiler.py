@@ -124,6 +124,10 @@ async def test_unselected_or_malformed_references_never_bind_to_positions(field)
         draft.material_limitations = [f"[[{other}]]"]
     elif field == "chart":
         draft.charts = [DraftChart(chart_type="bar", evidence_refs=[other])]
+        report = compile_report(draft, ctx.deps.evidence)
+        assert not report.charts and len(report.claims) == 1
+        assert report.skipped_charts == ["Chart 1: Evidence outside the analytical selection."]
+        return
     else:
         draft.final_report_markdown += {"narrative": f"[[{other}]]", "mixed": "[[1]]",
                                         "nested": f"[[[{ref}]]]", "open": "[[broken"}[field]

@@ -233,7 +233,7 @@ async def test_localized_post_critic_revision_succeeds_without_full_regeneration
             return SimpleNamespace(output=_run17_shaped_critic_rejection(payload))
         res_req = payload["revision_resolution_request"]
         return SimpleNamespace(output=CriticReport(
-            approved=True,
+            approved=True, presentation_approved=True,
             score=0.88,
             findings=[],
             blocking_resolutions=[
@@ -666,7 +666,7 @@ async def test_analytical_critic_rejection_retains_full_analyst_recovery(runtime
             if isinstance(claim.get("spec"), dict) and isinstance(claim["spec"].get("grouping"), dict)
         )
         return SimpleNamespace(output=CriticReport(
-            approved=True, score=0.86, findings=[],
+            approved=True, presentation_approved=True, score=0.86, findings=[],
             blocking_resolutions=[
                 BlockingFindingResolution(
                     finding_id="BF1",
@@ -733,7 +733,7 @@ async def test_failed_or_rejected_post_critic_revision_never_publishes_and_falls
             res_req = payload["revision_resolution_request"]
             assert res_req["mode"] == "full_recovery"
             return SimpleNamespace(output=CriticReport(
-                approved=True, score=0.87, findings=[],
+                approved=True, presentation_approved=True, score=0.87, findings=[],
                 blocking_resolutions=[
                     BlockingFindingResolution(finding_id=item["finding_id"], resolved=True, rationale="Resolved on full recovery.")
                     for item in res_req["blocking_findings"]
@@ -748,7 +748,7 @@ async def test_failed_or_rejected_post_critic_revision_never_publishes_and_falls
         assert res_req["mode"] == "full_recovery"
         assert [item["finding_id"] for item in res_req["blocking_findings"]] == ["BF1"]
         return SimpleNamespace(output=CriticReport(
-            approved=True, score=0.89, findings=[],
+            approved=True, presentation_approved=True, score=0.89, findings=[],
             blocking_resolutions=[
                 BlockingFindingResolution(finding_id="BF1", resolved=True, rationale="Resolved in full recovery draft.")
             ],
@@ -927,7 +927,7 @@ async def test_review_continuity_preserves_critic_feedback_and_validated_context
             if isinstance(claim.get("spec"), dict) and isinstance(claim["spec"].get("grouping"), dict)
         )
         return SimpleNamespace(output=CriticReport(
-            approved=True,
+            approved=True, presentation_approved=True,
             score=0.9,
             findings=[],
             blocking_resolutions=[
@@ -1019,7 +1019,7 @@ async def test_historical_validated_context_cannot_authorize_citations_after_sta
         assert [b["finding_id"] for b in res_req["blocking_findings"]] == ["BF1"]
         assert any(ob["obligation_id"] == "Q1" and ob["status"] == "answered" for ob in payload["report"]["obligations"])
         return SimpleNamespace(output=CriticReport(
-            approved=True, score=0.88, findings=[],
+            approved=True, presentation_approved=True, score=0.88, findings=[],
             blocking_resolutions=[
                 BlockingFindingResolution(
                     finding_id="BF1",
@@ -1089,7 +1089,7 @@ async def test_real_correction_agent_post_critic_revision_single_http_call(
             for item in (res_req["blocking_findings"] if res_req else [])
         ]
         return SimpleNamespace(output=CriticReport(
-            approved=True, score=0.91, findings=[], blocking_resolutions=resolutions,
+            approved=True, presentation_approved=True, score=0.91, findings=[], blocking_resolutions=resolutions,
             evidence_check_responses=ev,
         ))
 
@@ -1182,7 +1182,7 @@ async def test_supplemented_coverage_draft_falls_back_to_full_recovery(runtime, 
         assert [b["finding_id"] for b in res_req["blocking_findings"]] == ["BF1"]
         assert "economic activity" not in payload["report"]["final_report_markdown"]
         return SimpleNamespace(output=CriticReport(
-            approved=True, score=0.87, findings=[],
+            approved=True, presentation_approved=True, score=0.87, findings=[],
             blocking_resolutions=[
                 BlockingFindingResolution(
                     finding_id="BF1",
@@ -1278,7 +1278,7 @@ async def test_post_critic_revision_preserves_relational_provenance_and_memory(r
         payload = json.loads(prompt)
         res_req = payload["revision_resolution_request"]
         return SimpleNamespace(output=CriticReport(
-            approved=True,
+            approved=True, presentation_approved=True,
             score=0.92,
             findings=[],
             blocking_resolutions=[
@@ -1711,7 +1711,7 @@ async def test_v2_meaningless_rewrite_or_missing_resolution_blocks_and_preserves
         # Legitimate recovery: explicit BF1 resolution verified against current report & evidence.
         assert "economic activity" not in payload["report"]["final_report_markdown"]
         return SimpleNamespace(output=CriticReport(
-            approved=True,
+            approved=True, presentation_approved=True,
             score=0.9,
             findings=[],
             blocking_resolutions=[
@@ -1813,7 +1813,7 @@ async def test_v3_missing_resolution_followed_by_stage_error_retains_blockers_in
         assert res_req["mode"] == "full_recovery"
         assert [b["finding_id"] for b in res_req["blocking_findings"]] == ["BF1"]
         return SimpleNamespace(output=CriticReport(
-            approved=True, score=0.91, findings=[],
+            approved=True, presentation_approved=True, score=0.91, findings=[],
             blocking_resolutions=[
                 BlockingFindingResolution(finding_id="BF1", resolved=True, rationale="Resolved on Attempt 4.")
             ],
@@ -1900,7 +1900,7 @@ async def test_v3_legitimate_full_recovery_resolution_modes_publish_without_hist
         assert res_req["mode"] == "full_recovery"
         assert "target" not in res_req["blocking_findings"][0]  # No brittle line-position requirement!
         return SimpleNamespace(output=CriticReport(
-            approved=True, score=0.92, findings=[],
+            approved=True, presentation_approved=True, score=0.92, findings=[],
             blocking_resolutions=[
                 BlockingFindingResolution(
                     finding_id="BF1", resolved=True,
@@ -2011,7 +2011,7 @@ async def test_v3_multiple_outstanding_blockers_partial_resolution_and_stable_id
         expected = ["BF2", "BF3"] if partial_mode == "complete_partial_with_new_finding" else ["BF1", "BF2"]
         assert ids == expected
         return SimpleNamespace(output=CriticReport(
-            approved=True,
+            approved=True, presentation_approved=True,
             score=0.9,
             findings=[],
             blocking_resolutions=[
@@ -2087,7 +2087,7 @@ async def test_v3_structural_failure_reaches_both_correction_and_critic_resoluti
                 evidence_check_responses=ev,
             ))
         return SimpleNamespace(output=CriticReport(
-            approved=True, score=0.9, findings=[],
+            approved=True, presentation_approved=True, score=0.9, findings=[],
             blocking_resolutions=[
                 BlockingFindingResolution(finding_id="BF1", resolved=True, rationale="Returns caveat added.")
             ],
@@ -2201,7 +2201,7 @@ async def test_v3_mixed_analytical_and_textual_request_rejected_and_preserved_if
         # Attempt 3 Critic still sees the preserved mixed instruction verbatim!
         assert payload["revision_resolution_request"]["blocking_findings"][0]["source_revision_instructions"] == unusual_mixed
         return SimpleNamespace(output=CriticReport(
-            approved=True, score=0.9, findings=[],
+            approved=True, presentation_approved=True, score=0.9, findings=[],
             blocking_resolutions=[
                 BlockingFindingResolution(finding_id="BF1", resolved=True, rationale="Full recovery satisfied all requirements.")
             ],
@@ -2559,7 +2559,7 @@ async def test_v4_missing_resolution_plus_new_blockers_end_to_end(
             ))
         # Legitimate complete explicit resolution of BF1, BF2, BF3 on Attempt 4 publishes!
         return SimpleNamespace(output=CriticReport(
-            approved=True,
+            approved=True, presentation_approved=True,
             score=0.93,
             findings=[],
             blocking_resolutions=[
@@ -2633,7 +2633,7 @@ async def test_targeted_post_critic_revision_blocks_when_critic2_omits_evidence_
             ))
         # Attempt 3 (full recovery) supplies BOTH resolutions and evidence_check_responses -> PUBLISHES!
         return SimpleNamespace(output=CriticReport(
-            approved=True, score=0.91, findings=[], blocking_resolutions=resolutions,
+            approved=True, presentation_approved=True, score=0.91, findings=[], blocking_resolutions=resolutions,
             evidence_check_responses=ev,
         ))
 

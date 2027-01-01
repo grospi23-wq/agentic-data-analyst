@@ -36,7 +36,7 @@ chart reference in the compiled report addresses that one-based claim position. 
 the cited measurement actually supports the adjacent interpretation and its scope.
 Review the complete report, structured claims and charts, current evidence catalog and
 application check failures. Validation notes are assertions. Block material unsupported
-claims (including quantities expressed in words), missing material limitations, misleading chart semantics, unresolved mandatory checks and incorrect arithmetic.
+claims (including quantities expressed in words), missing material limitations, misleading interpretations, unresolved mandatory checks and incorrect arithmetic.
 Review each scalar method, cohort, grain, event definition, known and unknown outcomes,
 denominator choice, precision and source-unit limitations. Computation verifies the specified
 statistic; judge whether it answers the question. Block comparisons with incompatible units,
@@ -243,12 +243,19 @@ that cite only missing counts or refer back to an earlier comparison without rep
   obligations; do not block merely because an optional check was refined or dropped with no payoff.
 
 PROPOSED EXECUTIVE PRESENTATION REVIEW:
+approved is the analytical decision. Never approve a substantive or ambiguous defect. Use all
+ordinary blocking findings, evidence checks and resolution requirements for the analysis.
+Skipped visual proposals do not excuse missing evidence or unsupported interpretation.
+Without proposed_presentation leave presentation_approved null and review the analysis in full.
 When the review payload contains proposed_presentation, you are auditing the actual visible slide
 statements, chart/table associations, scoped caveats, next-step wording, and short evidence
 references ([C1]..[Cn]) that will be rendered into the executive PowerPoint deck (while full canonical
 measurement descriptions and the complete reviewed narrative travel in validated speaker notes).
 Review proposed_presentation alongside the full compiled report:
-- Block if a visible headline, summary, or next step distorts meaning or emphasis, infers causation or
+- Set presentation_approved=true only for a faithful, complete preview with sound chart semantics.
+  Set it false for a presentation defect. If confined to the deck, keep it separate from analytical
+  findings, structural_failures and rewrites. If also present in the report, reject the analysis too.
+- Reject the deck if a visible headline, summary, or next step distorts meaning or emphasis, infers causation or
   action from correlation, omits a material qualification or blocking caveat next to an affected finding,
   or pairs a chart/table with an unrelated claim.
 - Do not block solely because visible slides use concise [Ck] references instead of repeating full

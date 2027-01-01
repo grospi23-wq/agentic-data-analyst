@@ -5,10 +5,16 @@ from decimal import Context, Decimal, ROUND_HALF_EVEN, localcontext
 from fractions import Fraction
 import json
 import math
+import re
 import sys
 
 from lib.measurements import GroupedResult, ScalarClaim
 from schema import ChartDataPoint, ChartSpec
+
+
+class ChartCompatibilityError(ValueError):
+    """Verified measurements cannot be represented by the requested visual."""
+
 
 KeyId = tuple[str, str] | None
 
@@ -175,12 +181,12 @@ def graphical_value(exact):
     with localcontext(Context(prec=15, rounding=ROUND_HALF_EVEN)):
         number = float(+exact)
     if not math.isfinite(number) or (exact and abs(number) < sys.float_info.min):
-        raise ValueError("Chart value is outside the normal spreadsheet range.")
+        raise ChartCompatibilityError("Chart value is outside the normal spreadsheet range.")
     q, plotted = Fraction(exact), Fraction(number)
     if q.denominator == 1 and q != plotted:
-        raise ValueError("The chart would change an integer value.")
+        raise ChartCompatibilityError("The chart would change an integer value.")
     if abs(q - plotted) * 10**16 > abs(q) * 51:
-        raise ValueError("The chart exceeds its decimal conversion error bound.")
+        raise ChartCompatibilityError("The chart exceeds its decimal conversion error bound.")
     return number
 
 
@@ -210,22 +216,22 @@ def _uniform_axis(keys):
 def _group_series(chart, claim):
     r = claim.result
     if not r.defined or not 1 <= len(r.groups) <= 7:
-        raise ValueError("A group chart needs one to seven defined groups.")
+        raise ChartCompatibilityError("A group chart needs one to seven defined groups.")
     rows = list(r.groups)
     series = chart.group_series
     if chart.chart_type == "pie":
         if r.omitted_groups or not r.total or Decimal(r.total.value) <= 0 or series == "cumulative":
-            raise ValueError("A pie requires all nonnegative parts of a verified additive whole.")
+            raise ChartCompatibilityError("A pie requires all nonnegative parts of a verified additive whole.")
     if chart.chart_type == "line" and series != "cumulative":
         kinds = {p.kind if p else None for row in rows for p in row.key}
         if (len(claim.spec.grouping.columns) != 1 or len(kinds) != 1
                 or not kinds <= {"decimal", "integer", "float", "date", "datetime"} or r.omitted_groups):
-            raise ValueError("A line requires a complete numeric or calendar axis, or cumulative rank.")
+            raise ChartCompatibilityError("A line requires a complete numeric or calendar axis, or cumulative rank.")
         if kinds == {"datetime"} and len({row.key[0].native().tz is None for row in rows}) != 1:
-            raise ValueError("A timestamp axis requires a consistent time zone convention.")
+            raise ChartCompatibilityError("A timestamp axis requires a consistent time zone convention.")
         rows.sort(key=lambda row: row.key[0].native())
         if not _uniform_axis([row.key[0] for row in rows]):
-            raise ValueError("A categorical line chart requires evenly spaced observations.")
+            raise ChartCompatibilityError("A categorical line chart requires evenly spaced observations.")
 
     n_cols = len(claim.spec.grouping.columns)
     col_maps = [
@@ -238,12 +244,12 @@ def _group_series(chart, claim):
     for row in rows:
         number = getattr(row, series)
         if number is None or number.value is None or row.measure.value is None:
-            raise ValueError("The chart requests an unavailable group series.")
+            raise ChartCompatibilityError("The chart requests an unavailable group series.")
         canonical = Decimal(number.value)
         if series in {"measure", "share"} and ranks.setdefault(canonical, row.rank) != row.rank:
-            raise ValueError("Reported precision cannot distinguish different group ranks.")
+            raise ChartCompatibilityError("Reported precision cannot distinguish different group ranks.")
         if series == "cumulative" and values and canonical == values[-1] and Decimal(row.measure.value) > 0:
-            raise ValueError("Reported precision cannot distinguish an increase in cumulative share.")
+            raise ChartCompatibilityError("Reported precision cannot distinguish an increase in cumulative share.")
         labels.append(" / ".join(col_maps[col_i][typed_key_id(row.key[col_i])] for col_i in range(n_cols)))
         values.append(canonical)
 
@@ -265,7 +271,8 @@ def publication_chart(chart, claims=()):
     """Only canonical evidence supplies the rendered labels, numbers, series title, and display format."""
     kind = chart.chart_type
     if chart.claim_refs:
-        if chart.data_points or max(chart.claim_refs) > len(claims) or len(set(chart.claim_refs)) != len(chart.claim_refs):
+        if (chart.data_points or any(type(i) is not int or not 1 <= i <= len(claims) for i in chart.claim_refs)
+                or len(set(chart.claim_refs)) != len(chart.claim_refs)):
             raise ValueError("Chart references must be distinct valid claims without proposed data points.")
         selected = [claims[i-1] for i in chart.claim_refs]
     else:
@@ -287,18 +294,18 @@ def publication_chart(chart, claims=()):
     if not selected:
         raise ValueError("An empty chart cannot be published.")
     if kind == "pie" and any(isinstance(c, ScalarClaim) and c.spec.method == "ratio_of_sums" for c in selected):
-        raise ValueError("Ratios are not additive parts of a whole.")
+        raise ChartCompatibilityError("Ratios are not additive parts of a whole.")
     grouped = [c for c in selected if isinstance(c, ScalarClaim) and isinstance(c.result, GroupedResult)]
     if grouped:
         if len(selected) != 1:
-            raise ValueError("A grouped series must come from one common measurement.")
+            raise ChartCompatibilityError("A grouped series must come from one common measurement.")
         title, labels, values, is_percent = _group_series(chart, grouped[0])
     else:
         if chart.group_series != "measure" or len({_measure_identity(c) for c in selected}) != 1:
-            raise ValueError("This chart needs compatible measurements of one quantity.")
+            raise ChartCompatibilityError("This chart needs compatible measurements of one quantity.")
         if kind != "bar":
             if len(selected) > 1:
-                raise ValueError("Use grouped evidence for ordered lines or parts of a whole.")
+                raise ChartCompatibilityError("Use grouped evidence for ordered lines or parts of a whole.")
             kind = "bar"  # An isolated scalar has neither a trend nor a partition.
         labels = [display_scalar_label(c, include_table=True) for c in selected]
         if len(set(labels)) != len(labels):
@@ -318,20 +325,26 @@ def publication_chart(chart, claims=()):
                 raise ValueError("A chart cannot include an undefined measurement.")
             values.append(Decimal(value))
         title = "Verified scalar measurements" if isinstance(selected[0], ScalarClaim) else "Whole-frame aggregate measurements"
+    if any(not text.strip() or re.search(r"[\x00-\x08\x0b-\x1f]", text) for text in [title, *labels]):
+        raise ChartCompatibilityError("A chart title or category cannot be displayed safely.")
     if len(set(labels)) != len(labels):
-        raise ValueError("Chart categories must be unambiguous.")
+        raise ChartCompatibilityError("Chart categories must be unambiguous.")
     if kind == "pie" and any(v < 0 for v in values):
-        raise ValueError("Pie slices require nonnegative values.")
+        raise ChartCompatibilityError("Pie slices require nonnegative values.")
     numbers = [graphical_value(v) for v in values]
     for i, value in enumerate(values):
         for j in range(i):
             gap = Fraction(value) - Fraction(values[j])
             plotted_gap = Fraction(numbers[i]) - Fraction(numbers[j])
             if abs(gap - plotted_gap) * 1000 > abs(gap):
-                raise ValueError("The graphical representation distorts the separation between values.")
-    value_format = chart_number_format(values, is_percent=is_percent)
+                raise ChartCompatibilityError("The graphical representation distorts the separation between values.")
+    with localcontext() as ctx:
+        ctx.prec = max(ctx.prec, max(v.adjusted() for v in values) + 16)
+        value_format = chart_number_format(values, is_percent=is_percent)
     return ChartSpec(
         chart_type=kind,
+        claim_refs=chart.claim_refs or [claims.index(c) + 1 for c in selected],
+        group_series=chart.group_series,
         title=title,
         value_format=value_format,
         data_points=[ChartDataPoint(label=k, value=v) for k, v in zip(labels, numbers)],

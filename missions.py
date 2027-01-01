@@ -626,7 +626,7 @@ async def _shared_phase5_synthesis(
     combined_reports: Dict[str, ProfilerReport],
     strategy: MultiSheetStrategy, 
     mission_label: str = "Mission",
-    bridge: UIBridge | None = None
+    bridge: UIBridge | None = None, render_presentation: bool = True,
 ) -> Attempt:
     """Keep the report, evidence and decision together throughout each attempt."""
     template = _load_specialist_prompt(strategy.specialist_type)
@@ -644,7 +644,7 @@ async def _shared_phase5_synthesis(
     evidence_history: list[HistoricalAttemptEvidence] = []
     pending_duplicates = 0
     missing_profile = any(plan.should_profile and plan.sheet_name not in profiles for plan in strategy.per_sheet_plans)
-    pre_attempt = Attempt(primary_questions=tuple(strategy.primary_questions),
+    pre_attempt = Attempt(primary_questions=tuple(strategy.primary_questions), render_presentation=render_presentation,
                           business_hypothesis=strategy.business_hypothesis,
                           cross_sheet_hypothesis=strategy.cross_sheet_hypothesis,
                           analysis_mode=strategy.analysis_mode,
@@ -669,7 +669,7 @@ async def _shared_phase5_synthesis(
     next_blocker_seq = 1
     for number in range(1, 5):
         blocker_bindings, shared_digest = build_blocker_bindings(outstanding_blockers, shared_requirements)
-        attempt = Attempt(primary_questions=tuple(strategy.primary_questions),
+        attempt = Attempt(primary_questions=tuple(strategy.primary_questions), render_presentation=render_presentation,
                           business_hypothesis=strategy.business_hypothesis,
                           cross_sheet_hypothesis=strategy.cross_sheet_hypothesis,
                           analysis_mode=strategy.analysis_mode,
@@ -1058,7 +1058,11 @@ async def _shared_phase6_formatting(
     """Shared Phase 6: PPTX generation architecture."""
     review = attempt.review
     report, critic = attempt.report, attempt.paired_decision()
-    if attempt.publication_blocker() or report is None or critic is None:
+    if (attempt.publication_blocker() or report is None or critic is None
+            or critic.presentation_approved is not True):
+        return None
+    preview = attempt.presentation_preview()
+    if preview is None:
         return None
         
     stage = "layout"
@@ -1070,7 +1074,7 @@ async def _shared_phase6_formatting(
         spec = PresentationSpec(deck_title=title, subtitle="Critic-reviewed report",
                                 slides=resolve_layout(layout, sections), critic_score=critic.score,
                                 analysis_mode=strategy.analysis_mode)
-        verify_presentation_coverage(spec, report, critic)
+        verify_presentation_coverage(spec, report, critic, reviewed_preview=preview)
         from pptx_renderer import render_pptx, validate_rendered_pptx
 
         stage = "render"
@@ -1170,6 +1174,7 @@ async def _build_planning_context(
 
 async def _single_analysis(
     discovery: GlobalDiscoveryMap, deps: AnalystDeps, result: MissionResult, bridge: UIBridge | None,
+    *, render_presentation: bool = True,
 ) -> Attempt:
     meta = next(iter(discovery.sheets.values()))
     metadata = meta.model_dump_json(exclude=_PRIVATE_SHEET_FIELDS)
@@ -1188,7 +1193,7 @@ async def _single_analysis(
             profile.numeric_limitations.append(note)
     profiles = {meta.name: profile}
     result["profile_results"] = profiles
-    return await _shared_phase5_synthesis(deps, profiles, strategy, result["route"], bridge)
+    return await _shared_phase5_synthesis(deps, profiles, strategy, result["route"], bridge, render_presentation)
 
 
 @asynccontextmanager
@@ -1230,6 +1235,7 @@ async def _optional_history(manager: MemoryManager, key: str | None, result: Mis
 async def _relational_analysis(
     discovery: GlobalDiscoveryMap, deps: AnalystDeps, expected: dict[str, int],
     result: MissionResult, bridge: UIBridge | None, manager: MemoryManager, refresh_family: str | None,
+    *, render_presentation: bool = True,
 ) -> Attempt:
     label = result["route"]
     key = mission_memory_key(discovery.model_dump(), manager.source_path,
@@ -1255,7 +1261,7 @@ async def _relational_analysis(
             result["join_audits"] = batch.audits.copy()
         profiles = await _shared_phase4_profiling(deps.dfs, strategy, label, bridge, deps.evidence.join_audits)
         result["profile_results"] = profiles
-        attempt = await _shared_phase5_synthesis(deps, profiles, strategy, label, bridge)
+        attempt = await _shared_phase5_synthesis(deps, profiles, strategy, label, bridge, render_presentation)
         await _shared_phase5_5_persist_memory(attempt, manager, store, result)
     return attempt
 
@@ -1264,7 +1270,7 @@ async def _mission(route: MissionRoute, source: str | Path, target_sheet: str | 
                    population_overrides: PopulationOverrides | None = None,
                    header_overrides: dict[str, int] | None = None, *,
                    csv_schema: CsvSchema | None = None, csv_missing_values: CsvMissingValues | None = None,
-                   refresh_family: str | None = None) -> MissionResult:
+                   refresh_family: str | None = None, render_presentation: bool = True) -> MissionResult:
     if refresh_family is not None and (not isinstance(refresh_family, str) or not refresh_family.strip()
                                        or refresh_family != refresh_family.strip() or len(refresh_family) > 128):
         return mission_result(route, "Use a nonblank refresh family of up to 128 characters without outer spaces.")
@@ -1324,21 +1330,31 @@ async def _mission(route: MissionRoute, source: str | Path, target_sheet: str | 
             result["reason"] = "Model configuration requires OPENROUTER_API_KEY."
             return result
         if route == "single-sheet":
-            attempt = await _single_analysis(discovery, deps, result, bridge)
+            attempt = await _single_analysis(discovery, deps, result, bridge, render_presentation=render_presentation)
         else:
             assert manager is not None
-            attempt = await _relational_analysis(discovery, deps, expected, result, bridge, manager, refresh_family)
+            attempt = await _relational_analysis(discovery, deps, expected, result, bridge, manager, refresh_family,
+                                                 render_presentation=render_presentation)
 
         result["revision_history"] = attempt.revisions
         result["measurement_replay"] = attempt.replay_history
+        release = attempt.analytical_result()
+        review = attempt.review
         artifact = None
-        if attempt.publication_blocker() is None:
+        if render_presentation and release is not None:
             strategy = result["strategy"]
             assert strategy is not None
             result["presentation_status"] = "failed"
-            artifact = await _shared_phase6_formatting(title, filename, strategy, attempt)
+            decision = attempt.paired_decision()
+            if decision and decision.presentation_approved is True and attempt.presentation_preview() is not None:
+                artifact = await _shared_phase6_formatting(title, filename, strategy, attempt)
+            else:
+                result["reason"] = "No approved presentation preview is available."
         report, critic = attempt.report, attempt.paired_decision()
         blocker = attempt.publication_blocker()
+        if not blocker and (release is None or review != attempt.review):
+            blocker = "The Critic decision changed after analytical review."
+            critic = None
         if attempt.issues is not None:
             result["validation_status"] = ("failed" if attempt.issues or
                                            (attempt.review is not None and critic is None) else "scoped_checks_passed")
@@ -1351,11 +1367,9 @@ async def _mission(route: MissionRoute, source: str | Path, target_sheet: str | 
                 if (critic.approved and resolution_issue is None and evidence_issue is None)
                 else "rejected"
             )
-        if report is not None:
-            result["narrative"] = render_claims(report.final_report_markdown, report)
         if blocker:
             if report is not None:
-                result["narrative"] = "Unpublished draft\n\n" + result["narrative"]
+                result["narrative"] = "Unpublished draft\n\n" + render_claims(report.final_report_markdown, report)
             result["reason"] = blocker
             if critic is not None and (
                 not critic.approved
@@ -1364,15 +1378,13 @@ async def _mission(route: MissionRoute, source: str | Path, target_sheet: str | 
             ):
                 result["analysis_status"] = "rejected"
         else:
-            result["narrative"] = "Critic-reviewed interpretation\n\n" + result["narrative"]
-            for limitation in attempt.evidence.ratio_limitations():
-                result["narrative"] += "\n\n" + limitation
-            result["analysis_status"] = "completed"
+            assert release is not None
+            result.update(analytical_result=release, narrative=release.narrative, analysis_status="completed")
             if artifact:
                 result.update(pptx_path=artifact, presentation_status="generated")
                 if bridge:
                     await bridge.emit(6, "Rendering", "done", "Presentation generated.")
-            else:
+            elif render_presentation and not result["reason"]:
                 result["reason"] = "Presentation generation failed or produced no current artifact."
     except JoinError as exc:
         result["reason"] = str(exc)
@@ -1396,19 +1408,20 @@ async def _mission(route: MissionRoute, source: str | Path, target_sheet: str | 
 async def execute_analysis_mission(file_path: str | Path, target_sheet: str | None = None, bridge: UIBridge | None = None, *,
                                    population_overrides: PopulationOverrides | None = None,
                                    header_overrides: dict[str, int] | None = None, csv_schema: CsvSchema | None = None,
-                                   csv_missing_values: CsvMissingValues | None = None) -> MissionResult:
+                                   csv_missing_values: CsvMissingValues | None = None,
+                                   render_presentation: bool = True) -> MissionResult:
     return await _mission("single-sheet", file_path, target_sheet, bridge, population_overrides, header_overrides,
-                          csv_schema=csv_schema, csv_missing_values=csv_missing_values)
+                          csv_schema=csv_schema, csv_missing_values=csv_missing_values, render_presentation=render_presentation)
 
 
 async def execute_multi_sheet_mission(file_path: str | Path, bridge: UIBridge | None = None, *,
                                       population_overrides: PopulationOverrides | None = None,
                                       header_overrides: dict[str, int] | None = None,
-                                      refresh_family: str | None = None) -> MissionResult:
+                                      refresh_family: str | None = None, render_presentation: bool = True) -> MissionResult:
     return await _mission("multi-sheet", file_path, None, bridge, population_overrides, header_overrides,
-                          refresh_family=refresh_family)
+                          refresh_family=refresh_family, render_presentation=render_presentation)
 
 
 async def execute_sql_mission(connection_input: str, bridge: UIBridge | None = None, *,
-                              refresh_family: str | None = None) -> MissionResult:
-    return await _mission("sql", connection_input, None, bridge, refresh_family=refresh_family)
+                              refresh_family: str | None = None, render_presentation: bool = True) -> MissionResult:
+    return await _mission("sql", connection_input, None, bridge, refresh_family=refresh_family, render_presentation=render_presentation)

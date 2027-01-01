@@ -64,22 +64,6 @@ def _citations(draft: AnalystDraft) -> dict[str, list[str]] | None:
             return None
         if any(ref not in declared for ref in DRAFT_MARKER.findall(item.summary)):
             return None
-    for chart in draft.charts:
-        if len(set(chart.evidence_refs)) != len(chart.evidence_refs):
-            return None
-        for ref in chart.evidence_refs:
-            note(ref, "chart evidence_refs")
-    if draft.presentation_plan is not None:
-        plan = draft.presentation_plan
-        if len(set(plan.lead_table_refs)) != len(plan.lead_table_refs):
-            return None
-        for ref in plan.lead_table_refs:
-            note(ref, "presentation_plan.lead_table_refs")
-        for ob_id, refs in plan.obligation_table_refs.items():
-            if len(set(refs)) != len(refs):
-                return None
-            for ref in refs:
-                note(ref, f"presentation_plan.obligation_table_refs[{ob_id}]")
     return cited
 
 
@@ -127,7 +111,10 @@ def reconcile_selection(
             return False
         return True
 
-    if not all(eligible(ref) for ref in (*selection, *cited)):
+    # Chart proposals never enlarge the analytical selection or create narrative obligations.
+    if not all(eligible(ref) for ref in (*selection, *cited)) or any(
+        not eligible(ref) for chart in draft.charts for ref in chart.evidence_refs
+    ):
         return draft, None
     for item in draft.obligations:
         for ref in item.evidence_refs:
@@ -138,7 +125,7 @@ def reconcile_selection(
     chosen = set(selection)
     missing = [ref for ref in cited if ref not in chosen]
 
-    text_cf = json.dumps(draft.model_dump(exclude={"selected_evidence"}), ensure_ascii=False).casefold()
+    text_cf = json.dumps(draft.model_dump(exclude={"selected_evidence", "charts"}), ensure_ascii=False).casefold()
     candidates = []
     for ref in selection:
         key = index[ref]

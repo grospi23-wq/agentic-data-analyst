@@ -155,7 +155,7 @@ async def test_critic_tool_only_requests_independent_inputs():
 
 async def test_approved_low_value_preserves_publication_and_analytical_join_score(runtime, sources):
     runtime.critic.return_value.output = CriticReport(
-        approved=True, findings=[finding("warn")], score=1, insight_scores=[insight()])
+        approved=True, presentation_approved=True, findings=[finding("warn")], score=1, insight_scores=[insight()])
     result = await run_route("sql", sources)
     runtime.critic.assert_awaited_once()
     assert result["critic_decision"] == "approved" and result["critic_score"] == .85

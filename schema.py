@@ -2,7 +2,7 @@ from enum import Enum
 from fractions import Fraction
 from statistics import mean
 
-from typing import Annotated, List, Literal, Optional, TypedDict
+from typing import Annotated, List, Literal, Optional, TypedDict, get_args
 
 from pydantic import (
     BaseModel, ConfigDict, Field, StringConstraints, TypeAdapter, computed_field, field_validator, model_validator,
@@ -420,7 +420,11 @@ class CriticalFinding(BaseModel):
 
 class CriticReport(BaseModel):
     model_config = ConfigDict(revalidate_instances="always")
-    approved: bool = Field(strict=True)
+    approved: bool = Field(strict=True, description="Approval of the complete analytical report.")
+    presentation_approved: bool | None = Field(
+        default=None, strict=True,
+        description="Explicit approval of proposed_presentation, false for a defective deck, null without a preview.",
+    )
     score: UnitScore = Field(description="Analytical quality of the report, independent of business value.")
     findings: List[CriticalFinding]
     # Track 2: insight value scoring
@@ -536,7 +540,7 @@ class ChartDataPoint(BaseModel):
         return value
 
 class ChartSpec(BaseModel):
-    """Analyst-proposed chart. Only supported category/value pairs are checked."""
+    """Compiled claim selectors or their application-derived, chart-ready projection."""
     chart_type: Literal["bar", "line", "pie"]
     title: str = Field(..., description="A short, descriptive title for the chart.")
     x_label: Optional[str] = Field(default=None, description="Label for the X axis (if applicable).")
@@ -576,23 +580,35 @@ class AggregateClaim(BaseModel):
 class DraftChart(BaseModel):
     """The application derives all chart content from the selected evidence."""
     model_config = ConfigDict(extra="forbid", strict=True)
-    chart_type: Literal["bar", "line", "pie"]
+    chart_type: str = Field(default="", description="Optional visual type: bar, line or pie.")
     evidence_refs: list[str] = Field(
-        min_length=1,
-        max_length=7,
+        default_factory=list,
         description=(
             "Distinct selected report_refs. Use exactly one grouped report_ref for a grouped chart "
             "(never combine multiple grouped claims in one chart), or 1-7 compatible scalar report_refs "
             "measuring the same quantity for a scalar bar chart."
         ),
     )
-    group_series: Literal["measure", "share", "cumulative"] = Field(
+    group_series: str = Field(
         default="measure",
         description=(
             "Series to plot for a single grouped claim (measure, share, or cumulative). "
             "Keep the default 'measure' for scalar bar charts."
         ),
     )
+
+    @field_validator("chart_type", "group_series", mode="before")
+    @classmethod
+    def normalize_selector(cls, value, info):
+        allowed = get_args(ChartSpec.model_fields[info.field_name].annotation)
+        return value if value in allowed else ""
+
+    @field_validator("evidence_refs", mode="before")
+    @classmethod
+    def normalize_refs(cls, value):
+        if isinstance(value, str):
+            return [value]
+        return [] if value is None else value
 
 
 ObligationKind = Literal["business_hypothesis", "cross_sheet_hypothesis", "primary_question"]
@@ -627,63 +643,6 @@ class ObligationResponse(BaseModel):
     summary: str = Field(min_length=1)
 
 
-class DraftPresentationPlan(BaseModel):
-    """Optional compact editorial selectors reusing reviewed obligations, lines, and charts (no second report)."""
-    model_config = ConfigDict(extra="forbid", strict=True)
-    lead_obligation_id: str | None = Field(
-        default=None,
-        description="Optional obligation_id whose reviewed summary anchors the opening slide.",
-    )
-    supporting_obligation_ids: list[str] = Field(
-        default_factory=list,
-        description="Optional ordered supporting obligation_ids in editorial priority order (excluding lead_obligation_id).",
-    )
-    lead_chart_index: int | None = Field(
-        default=None,
-        ge=1,
-        description="Optional 1-based index into charts to display on the opening slide.",
-    )
-    obligation_chart_indices: dict[str, int] = Field(
-        default_factory=dict,
-        description="Optional mapping from obligation_id to 1-based chart index pairing each chart with the finding it supports.",
-    )
-    lead_table_refs: list[str] = Field(
-        default_factory=list,
-        description="Optional selected report_refs to present as a compact verified table on the opening slide.",
-    )
-    obligation_table_refs: dict[str, list[str]] = Field(
-        default_factory=dict,
-        description="Optional mapping from obligation_id to selected report_refs to present as a compact verified table.",
-    )
-    next_step_line_index: int | None = Field(
-        default=None,
-        ge=1,
-        description="Optional 1-based line index in final_report_markdown identifying a justified next-step line.",
-    )
-    lead_limitation_indices: list[int] = Field(
-        default_factory=list,
-        description="Optional 1-based indices into material_limitations scoping caveats on the opening slide.",
-    )
-    obligation_limitation_indices: dict[str, list[int]] = Field(
-        default_factory=dict,
-        description="Optional mapping from obligation_id to 1-based indices into material_limitations scoping caveats next to that finding.",
-    )
-
-
-class PresentationPlan(BaseModel):
-    """Application-compiled editorial selectors bound to compiled obligations, claims, charts, and reviewed lines."""
-    model_config = ConfigDict(extra="forbid")
-    lead_obligation_id: str | None = None
-    supporting_obligation_ids: list[str] = Field(default_factory=list)
-    lead_chart_index: int | None = Field(default=None, ge=1)
-    obligation_chart_indices: dict[str, int] = Field(default_factory=dict)
-    lead_table_claim_refs: list[Annotated[int, Field(strict=True, ge=1)]] = Field(default_factory=list)
-    obligation_table_claim_refs: dict[str, list[Annotated[int, Field(strict=True, ge=1)]]] = Field(default_factory=dict)
-    next_step_line_index: int | None = Field(default=None, ge=1)
-    lead_limitation_indices: list[Annotated[int, Field(strict=True, ge=1)]] = Field(default_factory=list)
-    obligation_limitation_indices: dict[str, list[Annotated[int, Field(strict=True, ge=1)]]] = Field(default_factory=dict)
-
-
 class AnalystDraft(BaseModel):
     """Model-authored fields. Only the application can construct an AnalystOutput."""
     model_config = ConfigDict(extra="forbid", strict=True)
@@ -715,10 +674,25 @@ class AnalystDraft(BaseModel):
     hypothesis_validation: str
     final_report_markdown: str
     charts: list[DraftChart] = Field(default_factory=list)
-    presentation_plan: DraftPresentationPlan | None = Field(
-        default=None,
-        description="Optional compact editorial selector plan reusing reviewed obligations, lines, limitations, and charts.",
-    )
+
+    @field_validator("charts", mode="before")
+    @classmethod
+    def normalize_chart_list(cls, value):
+        if value is None:
+            return []
+        if isinstance(value, dict):
+            return [value]
+        if isinstance(value, list):
+            return [{} if item is None else item for item in value]
+        return value
+
+    @model_validator(mode="before")
+    @classmethod
+    def discard_retired_selectors(cls, data):
+        # Older submissions can still carry layout instructions. Never bind them to evidence.
+        if isinstance(data, dict) and "presentation_plan" in data:
+            return {k: v for k, v in data.items() if k != "presentation_plan"}
+        return data
 
 
 class CorrectedLine(BaseModel):
@@ -758,14 +732,28 @@ class AnalystOutput(BaseModel):
     final_report_markdown: str = Field(
         ..., description="The final business-centric report."
     )
-    charts: List[ChartSpec] = Field(
-        default_factory=list, 
-        description="Structured charts generated directly by the analyst."
-    )
-    presentation_plan: PresentationPlan | None = Field(
-        default=None,
-        description="Optional application-compiled editorial selectors for executive presentation.",
-    )
+    charts: list[ChartSpec] = Field(default_factory=list)
+    skipped_charts: list[str] = Field(default_factory=list)
+
+
+class AnalyticalResult(BaseModel):
+    """Detached release snapshot. Claim references are one-based positions in claims."""
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    review_digest: str
+    narrative: str
+    hypothesis_validation: str
+    obligations: tuple[ObligationResponse, ...]
+    claims: tuple[AggregateClaim | ScalarClaim, ...]
+    source_fingerprints: dict[str, str]
+    populations: dict[str, Population]
+    join_audits: dict[str, JoinAudit]
+    material_limitations: tuple[str, ...]
+    numeric_limitations: tuple[str, ...]
+    population_limitations: tuple[str, ...]
+    join_limitations: tuple[str, ...]
+    critic_warnings: tuple[CriticalFinding, ...]
+    charts: tuple[ChartSpec, ...]
+    skipped_charts: tuple[str, ...]
 
 
 class SheetAnalysisPlan(BaseModel):
@@ -851,6 +839,7 @@ class MissionResult(TypedDict):
     memory_status: Literal["not_used", "available", "unavailable", "partial", "updated", "write_failed"]
     memory_notices: list[str]
     preflight: Literal["not_run", "passed", "failed"]
+    analytical_result: AnalyticalResult | None
     analysis_status: Literal["completed", "rejected", "incomplete"]
     validation_status: Literal["not_checked", "failed", "scoped_checks_passed"]
     critic_decision: Literal["approved", "rejected", "unavailable"]
@@ -870,7 +859,7 @@ class MissionResult(TypedDict):
 
 def mission_result(route: MissionRoute, source_error: str | None = None) -> MissionResult:
     return MissionResult(
-        memory_status="not_used", memory_notices=[],
+        memory_status="not_used", memory_notices=[], analytical_result=None,
         route=route, backend=None, preflight="failed" if source_error else "not_run", analysis_status="incomplete",
         validation_status="not_checked", critic_decision="unavailable", critic_score=None, presentation_status="skipped",
         revision_history=[], measurement_replay=[], pptx_path=None, narrative="", reason=source_error, strategy=None, profile_results={}, populations={}, join_audits={}, join_failure=None,

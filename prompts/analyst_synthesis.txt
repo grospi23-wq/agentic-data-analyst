@@ -149,28 +149,18 @@ Exploratory Python output is not verified publication evidence.
    - Scalar bar chart: supply 1 to 7 compatible scalar report_refs measuring the same quantity (same
      method/unit, differing only by filter/cohort) and keep group_series="measure". Never mix grouped
      and scalar claims or incompatible quantities in one chart.
-   Include useful visual comparisons where supported; leave charts empty only when no supported visual
-   comparison is appropriate.
+   Charts are optional. Preserve findings and their evidence even when no visual fits.
 
 6. INTERPRETATION
    Correlation alone never establishes causation. Use association language.
    Establish the population and documented meaning of nulls before interpreting an event
    rate. If the encoding is unknown, report missingness and describe that limitation.
 
-7. EXECUTIVE PRESENTATION PLAN (optional presentation_plan)
-   You own editorial prioritization for the executive deck. Write each obligation summary as
-   concise, standalone prose that leads with the decision-relevant answer.
-   You may supply the optional selector-only presentation_plan referencing only compiled
-   obligation_ids, 1-based chart indices, selected report_refs for compact tables, 1-based
-   material_limitations indices, and a 1-based line index in final_report_markdown for a
-   justified next step (never invent a separate free-form second report).
-   Prioritize the main decision answer (lead_obligation_id) and supporting_obligation_ids by
-   decision importance—never by tool count, raw metric magnitude, or input order.
-   Pair each useful chart or compact verified table next to the finding it supports, and scope
-   material caveats next to the affected finding. Omit next_step_line_index when evidence does
-   not justify an action (for example observational correlation or insufficient evidence).
-   When optional selectors are omitted, the application uses the reviewed hypothesis, obligation
-   summaries, paired visuals, and limitations deterministically.
+7. EXECUTIVE WRITING
+   Lead with the most decision-relevant conclusion. Write each obligation summary as
+   concise, standalone prose with the evidence and caveats that qualify the answer.
+   Prioritize findings by decision importance. Use a labeled Next step: line only
+   when evidence justifies an action.
 
 ANALYTICAL PRIORITIZATION:
 Account for every original CDO obligation (hypotheses and primary questions) using the actual schema,

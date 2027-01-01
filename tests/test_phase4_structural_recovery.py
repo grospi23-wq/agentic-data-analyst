@@ -262,7 +262,7 @@ async def test_realistic_function_model_recovers_incrementally_without_repeating
                 for c in payload["report"]["claims"]
             )
             return SimpleNamespace(output=CriticReport(
-                approved=True,
+                approved=True, presentation_approved=True,
                 score=0.88,
                 findings=[],
                 blocking_resolutions=[
@@ -274,7 +274,7 @@ async def test_realistic_function_model_recovers_incrementally_without_repeating
                 ],
             ))
         assert "revision_resolution_request" not in payload
-        return SimpleNamespace(output=CriticReport(approved=True, score=0.88, findings=[]))
+        return SimpleNamespace(output=CriticReport(approved=True, presentation_approved=True, score=0.88, findings=[]))
 
     runtime.critic.side_effect = critic_run
 
@@ -526,7 +526,7 @@ async def test_replay_preserves_validated_corrections_and_never_auto_resolves_ou
         nonlocal critic_calls
         critic_calls += 1
         return SimpleNamespace(output=CriticReport(
-            approved=critic_calls > 1, score=0.85 if critic_calls > 1 else 0.3,
+            approved=critic_calls > 1, presentation_approved=critic_calls > 1, score=0.85 if critic_calls > 1 else 0.3,
             findings=[], revision_instructions=None if critic_calls > 1 else "Clarify prose.",
         ))
 
@@ -599,7 +599,7 @@ async def test_required_replayed_while_optional_not_replayed_and_preserved_in_hi
         nonlocal critic_calls
         critic_calls += 1
         return SimpleNamespace(output=CriticReport(
-            approved=critic_calls > 1, score=0.86 if critic_calls > 1 else 0.35,
+            approved=critic_calls > 1, presentation_approved=critic_calls > 1, score=0.86 if critic_calls > 1 else 0.35,
             findings=[], revision_instructions=None if critic_calls > 1 else "Drop off-topic optional cost note.",
         ))
 
@@ -1023,7 +1023,7 @@ async def test_single_multi_and_sql_routes_recover_and_reject_stale_measurement_
         nonlocal critic_calls
         critic_calls += 1
         return SimpleNamespace(output=CriticReport(
-            approved=critic_calls > 1, score=0.84 if critic_calls > 1 else 0.3,
+            approved=critic_calls > 1, presentation_approved=critic_calls > 1, score=0.84 if critic_calls > 1 else 0.3,
             findings=[], revision_instructions=None if critic_calls > 1 else "Refine conclusion.",
         ))
 
@@ -1063,7 +1063,7 @@ async def test_replayed_evidence_remains_subject_to_independent_recomputation_an
     async def critic(prompt):
         nonlocal critic_calls
         critic_calls += 1
-        return SimpleNamespace(output=CriticReport(approved=critic_calls > 1, score=0.85 if critic_calls > 1 else 0.3, findings=[]))
+        return SimpleNamespace(output=CriticReport(approved=critic_calls > 1, presentation_approved=critic_calls > 1, score=0.85 if critic_calls > 1 else 0.3, findings=[]))
 
     runtime.analyst.side_effect = analyst
     runtime.critic.side_effect = critic
@@ -1444,7 +1444,7 @@ async def test_multi_table_function_model_recovers_after_compilation_error_and_c
 
     monkeypatch.setattr(missions.analyst_agent, "run", spying_run)
     runtime.critic.side_effect = lambda prompt: SimpleNamespace(output=CriticReport(
-        approved=True, score=0.82, findings=[],
+        approved=True, presentation_approved=True, score=0.82, findings=[],
         evidence_check_responses=evidence_check_responses_for(json.loads(prompt)),
     ))
 
@@ -1625,7 +1625,7 @@ async def test_three_attempt_evidence_continuity_linkage_privacy_and_non_citabil
         nonlocal critic_calls
         critic_calls += 1
         return SimpleNamespace(output=CriticReport(
-            approved=critic_calls >= 3, score=0.87 if critic_calls >= 3 else 0.3,
+            approved=critic_calls >= 3, presentation_approved=critic_calls >= 3, score=0.87 if critic_calls >= 3 else 0.3,
             findings=[], revision_instructions=None if critic_calls >= 3 else f"Refine round {critic_calls}.",
         ))
 
@@ -1946,7 +1946,7 @@ async def test_attempt_digest_binds_complete_historical_evidence_deterministical
         critic_calls += 1
         critic_prompts.append(prompt)
         return SimpleNamespace(output=CriticReport(
-            approved=critic_calls >= 3, score=0.9 if critic_calls >= 3 else 0.3,
+            approved=critic_calls >= 3, presentation_approved=critic_calls >= 3, score=0.9 if critic_calls >= 3 else 0.3,
             findings=[], revision_instructions=None if critic_calls >= 3 else f"Revise {critic_calls}.",
         ))
 

@@ -128,6 +128,7 @@ async def test_bad_evidence_never_publishes(fault, sources, runtime, monkeypatch
     result = await run_route("csv", sources)
     assert result["validation_status"] == "failed" and result["pptx_path"] is None
     assert result["critic_decision"] == "unavailable" and result["analysis_status"] == "incomplete"
+    assert result["analytical_result"] is None
     runtime.critic.assert_not_called()
     assert runtime.correction.await_count == (4 if fault == "unreferenced_number" else 0)
     runtime.presentation.assert_not_called()
@@ -162,7 +163,7 @@ async def test_retry_isolation_and_exact_decision(stage, sources, runtime):
         audited.append(payload)
         if len(audited) > 1 and stage == "Critic":
             raise ValueError()
-        return SimpleNamespace(output=CriticReport(approved=len(audited) > 1, score=.2 if len(audited) == 1 else .82,
+        return SimpleNamespace(output=CriticReport(approved=len(audited) > 1, presentation_approved=len(audited) > 1, score=.2 if len(audited) == 1 else .82,
                                findings=[], revision_instructions="Recheck the scope."))
 
     runtime.analyst.side_effect, runtime.critic.side_effect = analyst, critic
@@ -331,6 +332,7 @@ async def test_report_changed_while_presentation_renders(monkeypatch, runtime, s
     assert result["critic_score"] is None and result["validation_status"] == "failed"
     assert result["analysis_status"] == "incomplete" and result["pptx_path"] is None
     assert result["presentation_status"] == "failed"
+    assert result["analytical_result"] is None
 
 
 async def test_source_frame_and_object_cells_are_isolated(runtime):

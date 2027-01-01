@@ -310,7 +310,10 @@ async def test_phase6_formatting_logs_value_free_stage_and_error_type_without_se
         charts=[],
     )
     critic = CriticReport(approved=True, score=0.9, findings=[])
+    from lib.presentation import build_presentation_preview
+    critic.presentation_approved = True
     attempt = SimpleNamespace(
+        presentation_preview=lambda: build_presentation_preview(report),
         review="rev-1",
         report=report,
         paired_decision=lambda: critic,

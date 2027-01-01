@@ -82,8 +82,8 @@ def test_schema_and_prompts_clarify_unsupported_claims_charts_and_retry_retentio
     assert "do NOT place a permitted undefined ratio limitation alone in" in synth
     assert "EXACTLY ONE grouped report_ref" in synth
     assert "Scalar bar chart" in synth
-    assert "do not drop valid findings or charts" in retry
-    assert "splitting each grouped claim into its" in retry
+    assert "Preserve useful compatible charts" in retry
+    assert "Never remove analytical evidence to fit a chart" in retry
     assert "material_limitations instead of" in retry
 
 
@@ -623,7 +623,7 @@ async def test_end_to_end_multi_attempt_mission_diagnostics_retry_retention_and_
 
     async def critic_run(prompt):
         seen_critic_prompts.append(prompt)
-        return SimpleNamespace(output=CriticReport(approved=True, score=0.91, findings=[]))
+        return SimpleNamespace(output=CriticReport(approved=True, presentation_approved=True, score=0.91, findings=[]))
 
     runtime.critic.side_effect = critic_run
 
@@ -1076,7 +1076,7 @@ def test_compact_diagnostics_block_untrusted_obligation_ids_cited_in_and_chart_c
 # ===========================================================================
 
 def test_chart_allowlists_match_draft_chart_schema_and_sanitize_unsupported_values():
-    """Closeout 1: Chart allowlists derive directly from DraftChart Literals, preserving
+    """Closeout 1: Chart allowlists derive directly from ChartSpec Literals, preserving
     cumulative proposals and sanitizing unsupported scatter/count values to 'unknown'."""
     from lib.validation import _ALLOWED_CHART_TYPES, _ALLOWED_GROUP_SERIES
 

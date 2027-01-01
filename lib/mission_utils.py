@@ -95,4 +95,4 @@ def mission_exit_code(result: MissionResult) -> int:
         return 2
     if result["analysis_status"] != "completed":
         return 1
-    return 0 if result["presentation_status"] == "generated" else 3
+    return 0 if result["presentation_status"] in {"generated", "skipped"} else 3

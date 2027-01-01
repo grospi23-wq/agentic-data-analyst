@@ -193,18 +193,8 @@ def _clean_markdown_line(line: str) -> str:
 
 
 def _extract_next_step(report: AnalystOutput, value_map: dict[Decimal, str]) -> tuple[str | None, int | None]:
-    """Return (formatted_next_step, 1-based line_index) only from an explicitly selected or labeled reviewed line."""
+    """Return (formatted_next_step, 1-based line_index) only from a labeled reviewed line."""
     lines = report.final_report_markdown.splitlines()
-    plan = report.presentation_plan
-    if plan is not None and plan.next_step_line_index is not None:
-        idx = plan.next_step_line_index
-        if not (1 <= idx <= len(lines)):
-            raise ValueError("presentation_plan.next_step_line_index is out of range.")
-        raw = lines[idx - 1].strip()
-        if not raw or raw.startswith("#"):
-            raise ValueError("presentation_plan.next_step_line_index must point to a non-empty, non-heading line.")
-        cleaned = _NEXT_STEP_PREFIX.sub("", raw).strip() or raw
-        return render_visible_text(cleaned, report, value_map), idx
     for idx, line in enumerate(lines, 1):
         stripped = line.strip()
         if stripped and not stripped.startswith("#") and _NEXT_STEP_PREFIX.match(stripped):
@@ -307,6 +297,7 @@ def _try_build_crosstab_table(claim_refs: list[int], report: AnalystOutput, *, s
             and isinstance(report.claims[ref - 1].result, GroupedResult)
             and report.claims[ref - 1].spec.grouping is not None
             and report.claims[ref - 1].spec.grouping.columns == (col_col,)
+            and report.claims[ref - 1].spec.grouping.missing == strat_claim.spec.grouping.missing
             and _same_metric_contract(strat_claim, report.claims[ref - 1])
         ),
         None,
@@ -338,6 +329,10 @@ def _try_build_crosstab_table(claim_refs: list[int], report: AnalystOutput, *, s
             if g.measure.value is not None:
                 all_decimals.append(Decimal(g.measure.value))
 
+    if overall_lookup.keys() - set(col_ids):
+        if strict:
+            raise ValueError("Overall groups fall outside the cross-tabulation columns.")
+        return None
     row_labels = disambiguate_key_labels(row_ids)
     col_labels = disambiguate_key_labels(col_ids)
     local_map = format_decimal_set(all_decimals)
@@ -416,13 +411,17 @@ def build_table_spec(claim_refs: list[int], report: AnalystOutput, *, strict: bo
         if strict:
             raise ValueError("Table requires at least one valid claim reference.")
         return None
-    if strict and len(valid_refs) != len(claim_refs):
-        raise ValueError("Table claim_refs must be distinct and within compiled claims.")
+    if len(valid_refs) != len(claim_refs):
+        if strict:
+            raise ValueError("Table claim_refs must be distinct and within compiled claims.")
+        return None
 
     crosstab = _try_build_crosstab_table(valid_refs, report, strict=strict)
     if crosstab is not None:
-        if strict and set(crosstab.claim_refs) != set(valid_refs):
-            raise ValueError("Table claim_refs do not match the verified cross-tabulation sources.")
+        if set(crosstab.claim_refs) != set(valid_refs):
+            if strict:
+                raise ValueError("Table claim_refs do not match the verified cross-tabulation sources.")
+            return None
         return crosstab
 
     # Single grouped claim table
@@ -492,8 +491,10 @@ def build_table_spec(claim_refs: list[int], report: AnalystOutput, *, strict: bo
         if strict:
             raise ValueError("Requested table claims cannot be rendered as a compact table.")
         return None
-    if strict and len(scalar_refs) != len(valid_refs):
-        raise ValueError("Table cannot silently drop grouped claims.")
+    if len(scalar_refs) != len(valid_refs):
+        if strict:
+            raise ValueError("Table cannot silently drop grouped claims.")
+        return None
     if len(scalar_refs) > _MAX_SCALAR_TABLE_ROWS:
         if strict:
             raise ValueError("Scalar evidence table exceeds compact display capacity without truncation.")
@@ -570,13 +571,14 @@ def _refs_in_text(text: str) -> list[int]:
     return [int(m) for m in SHORT_REF.findall(text)]
 
 
-def _refs_on_slide(slide: SlideContent, chart_claim_refs: Sequence[int] = ()) -> list[int]:
+def _refs_on_slide(slide: SlideContent) -> list[int]:
     refs: list[int] = []
     for part in _slide_visible_strings(slide):
         refs.extend(_refs_in_text(part))
     if slide.table is not None:
         refs.extend(slide.table.claim_refs)
-    refs.extend(chart_claim_refs)
+    if slide.chart is not None:
+        refs.extend(slide.chart.claim_refs)
     return list(dict.fromkeys(refs))
 
 
@@ -585,7 +587,7 @@ def _attach_audit_notes(
     report: AnalystOutput,
     critic: CriticReport | None,
     *,
-    slide_meta: list[dict[str, Any]],
+    slide_obligations: list[list[ObligationResponse]],
 ) -> None:
     """Populate validated speaker notes once per canonical claim with cross-references and full audit record."""
     slides = [slide for group in sections.values() for slide in group]
@@ -595,9 +597,9 @@ def _attach_audit_notes(
 
     home_slide: dict[int, int] = {}
     slide_refs: list[list[int]] = []
-    for idx, (slide, meta) in enumerate(zip(slides, slide_meta, strict=True), 1):
-        refs = _refs_on_slide(slide, meta.get("chart_claim_refs", ()))
-        for ob in meta.get("obligations", ()):
+    for idx, (slide, meta) in enumerate(zip(slides, slide_obligations, strict=True), 1):
+        refs = _refs_on_slide(slide)
+        for ob in meta:
             refs.extend(ob.claim_refs)
         refs = list(dict.fromkeys(refs))
         slide_refs.append(refs)
@@ -611,18 +613,18 @@ def _attach_audit_notes(
         for idx, claim in enumerate(report.claims, 1)
     }
 
-    for idx, (slide, meta, refs) in enumerate(zip(slides, slide_meta, slide_refs, strict=True), 1):
+    for idx, (slide, meta, refs) in enumerate(zip(slides, slide_obligations, slide_refs, strict=True), 1):
         lines: list[str] = []
         if idx == 1:
             lines.append(f"Hypothesis assessment: {render_short_refs(report.hypothesis_validation, report)}")
             lines.append(f"Validation scope: {VALIDATION_SCOPE}")
 
-        for ob in meta.get("obligations", ()):
+        for ob in meta:
             lines.append(f"Obligation {ob.obligation_id} ({ob.status}): {ob.prompt}")
             lines.append(f"Answer: {render_short_refs(ob.summary, report)}")
 
         if slide.chart is not None:
-            c_refs = meta.get("chart_claim_refs", ())
+            c_refs = slide.chart.claim_refs
             c_tags = ", ".join(f"[C{r}]" for r in c_refs) if c_refs else "verified"
             lines.append(f"Chart mapping: {slide.chart.title} ({slide.chart.chart_type}; claims: {c_tags})")
             lines.append("Graphical values use up to 15 significant digits; canonical precision is in the referenced [Ck] entries.")
@@ -673,37 +675,21 @@ def _all_limitations_and_warnings(report: AnalystOutput, critic: CriticReport | 
 # Core executive deck construction
 # ---------------------------------------------------------------------------
 
-def _validate_checked_charts(report: AnalystOutput) -> list[tuple[int, ChartSpec, list[int]]]:
-    checked: list[tuple[int, ChartSpec, list[int]]] = []
-    for idx, chart in enumerate(report.charts, 1):
-        pub = publication_chart(chart, report.claims)
-        refs = list(chart.claim_refs)
-        if not refs:
-            for dp in chart.data_points:
-                for c_idx, claim in enumerate(report.claims, 1):
-                    if claim.label == dp.label and c_idx not in refs:
-                        refs.append(c_idx)
-        checked.append((idx, pub, refs))
-    return checked
-
-
 def _build_executive_sections(
     report: AnalystOutput,
     critic: CriticReport | None,
-) -> tuple[dict[str, list[SlideContent]], list[dict[str, Any]]]:
+) -> dict[str, list[SlideContent]]:
     if not report.claims:
         raise ValueError("Cannot build an executive presentation without verified claims.")
     if not report.hypothesis_validation.strip() or not report.final_report_markdown.strip():
         raise ValueError("Cannot build an executive presentation without reviewed hypothesis and narrative.")
 
-    checked_charts = _validate_checked_charts(report)
-    chart_by_index = {idx: (pub, refs) for idx, pub, refs in checked_charts}
+    checked_charts = [publication_chart(c, report.claims) for c in report.charts]
     value_map = _collect_claim_decimals(report)
     next_step, next_step_line_idx = _extract_next_step(report, value_map)
 
-    plan = report.presentation_plan
     sections: dict[str, list[SlideContent]] = {}
-    slide_meta: list[dict[str, Any]] = []
+    slide_obligations: list[list[ObligationResponse]] = []
     surfaced_material_indices: set[int] = set()
     assigned_charts: set[int] = set()
 
@@ -716,73 +702,25 @@ def _build_executive_sections(
             surfaced_material_indices.add(m_idx)
         return out
 
+    def matching_chart(refs: set[int]) -> ChartSpec | None:
+        for idx, chart in enumerate(checked_charts, 1):
+            if idx not in assigned_charts and refs and refs == set(chart.claim_refs):
+                assigned_charts.add(idx)
+                return chart
+        return None
+
     if report.obligations:
         ob_by_id = {ob.obligation_id: ob for ob in report.obligations}
-        if plan is not None and plan.lead_obligation_id is not None:
-            if plan.lead_obligation_id not in ob_by_id:
-                raise ValueError(f"Unknown lead_obligation_id {plan.lead_obligation_id!r}.")
-            lead_id = plan.lead_obligation_id
-        elif "H_business" in ob_by_id:
-            lead_id = "H_business"
-        elif "H_cross_sheet" in ob_by_id:
-            lead_id = "H_cross_sheet"
-        else:
-            lead_id = report.obligations[0].obligation_id
-        lead_ob = ob_by_id[lead_id]
+        lead_ob = ob_by_id.get("H_business") or ob_by_id.get("H_cross_sheet") or report.obligations[0]
+        lead_id = lead_ob.obligation_id
+        supporting_ids = [oid for oid in ob_by_id if oid != lead_id]
 
-        supporting_ids: list[str] = []
-        if plan is not None and plan.supporting_obligation_ids:
-            for ob_id in plan.supporting_obligation_ids:
-                if ob_id not in ob_by_id or ob_id == lead_id:
-                    raise ValueError(f"Invalid supporting_obligation_id {ob_id!r}.")
-                if ob_id not in supporting_ids:
-                    supporting_ids.append(ob_id)
-        for ob in report.obligations:
-            if ob.obligation_id != lead_id and ob.obligation_id not in supporting_ids:
-                supporting_ids.append(ob.obligation_id)
-
-        lead_chart_idx: int | None = None
-        ob_chart_map: dict[str, int] = {}
-        if plan is not None:
-            if plan.lead_chart_index is not None:
-                if plan.lead_chart_index not in chart_by_index:
-                    raise ValueError("lead_chart_index is out of range.")
-                lead_chart_idx = plan.lead_chart_index
-                assigned_charts.add(lead_chart_idx)
-            for ob_id, c_idx in plan.obligation_chart_indices.items():
-                if ob_id not in ob_by_id or c_idx not in chart_by_index or c_idx in assigned_charts:
-                    raise ValueError(f"Invalid chart assignment for obligation {ob_id!r}.")
-                if ob_id == lead_id:
-                    lead_chart_idx = c_idx
-                else:
-                    ob_chart_map[ob_id] = c_idx
-                assigned_charts.add(c_idx)
-
-        for c_idx, _, c_refs in checked_charts:
-            if c_idx in assigned_charts:
-                continue
-            ref_set = set(c_refs)
-            if lead_chart_idx is None and (ref_set & set(lead_ob.claim_refs)):
-                lead_chart_idx = c_idx
-                assigned_charts.add(c_idx)
-                continue
-            matched = next(
-                (oid for oid in supporting_ids if oid not in ob_chart_map and (ref_set & set(ob_by_id[oid].claim_refs))),
-                None,
-            )
-            if matched is not None:
-                ob_chart_map[matched] = c_idx
-                assigned_charts.add(c_idx)
-
-        explicit_limit_claims = set(plan.lead_limitation_indices) if plan else set()
-        if plan:
-            for idxs in plan.obligation_limitation_indices.values():
-                explicit_limit_claims.update(idxs)
+        def finding_refs(ob: ObligationResponse) -> list[int]:
+            cited = {int(r) for r in REFERENCE.findall(ob.summary)}
+            return ob.claim_refs if not cited or cited == set(ob.claim_refs) else []
 
         auto_limits_by_slot: dict[str, list[int]] = {}
         for m_idx, lim_text in enumerate(report.material_limitations, 1):
-            if m_idx in explicit_limit_claims:
-                continue
             lim_refs = {int(r) for r in REFERENCE.findall(lim_text)}
             if not lim_refs:
                 continue
@@ -806,32 +744,16 @@ def _build_executive_sections(
                 if hyp_sents and hyp_sents[0].casefold() not in lead_text.casefold():
                     callout_bullets.extend(hyp_sents[:2])
 
-        lead_chart: ChartSpec | None = None
-        lead_chart_refs: list[int] = []
-        if lead_chart_idx is not None:
-            lead_chart, lead_chart_refs = chart_by_index[lead_chart_idx]
+        lead_refs = set(finding_refs(lead_ob))
+        hypothesis_refs = {int(r) for r in REFERENCE.findall(report.hypothesis_validation)}
+        lead_chart = matching_chart(lead_refs) if hypothesis_refs <= lead_refs else None
+        lead_caveats = _material_caveats_for(auto_limits_by_slot.get(lead_id, ()))
 
-        lead_table: TableSpec | None = None
-        if lead_chart is None and plan is not None and plan.lead_table_claim_refs:
-            lead_table = build_table_spec(plan.lead_table_claim_refs, report, strict=True)
+        if lead_chart is not None and not callout_bullets and lead_caveats:
+            callout_bullets = list(lead_caveats)
+            lead_caveats = []
 
-        lead_lim_indices = list(plan.lead_limitation_indices) if plan else []
-        for m_idx in auto_limits_by_slot.get(lead_id, ()):
-            if m_idx not in lead_lim_indices:
-                lead_lim_indices.append(m_idx)
-        lead_caveats = _material_caveats_for(lead_lim_indices)
-
-        if lead_chart is not None and not callout_bullets:
-            if lead_caveats:
-                callout_bullets = list(lead_caveats)
-                lead_caveats = []
-            elif supporting_ids:
-                first_sup = ob_by_id[supporting_ids[0]]
-                first_sent = _split_sentences(render_visible_text(first_sup.summary, report, value_map))
-                if first_sent:
-                    callout_bullets = [first_sent[0]]
-
-        if not any([subtitle, callout_bullets, lead_chart, lead_table, next_step, lead_caveats]):
+        if not any([subtitle, callout_bullets, lead_chart, next_step, lead_caveats]):
             fallback_lines = [
                 render_visible_text(_clean_markdown_line(line), report, value_map)
                 for i, line in enumerate(report.final_report_markdown.splitlines(), 1)
@@ -850,46 +772,32 @@ def _build_executive_sections(
             next_step=next_step,
             caveats=lead_caveats,
             chart=lead_chart,
-            table=lead_table,
         )
         sections["opening"] = [opening_slide]
-        slide_meta.append({"obligations": [lead_ob], "chart_claim_refs": lead_chart_refs})
+        slide_obligations.append([lead_ob])
 
-        sup_entries: list[tuple[ObligationResponse, ChartSpec | None, list[int], TableSpec | None, list[str]]] = []
+        sup_entries: list[tuple[ObligationResponse, ChartSpec | None, TableSpec | None, list[str]]] = []
         for oid in supporting_ids:
             ob = ob_by_id[oid]
-            ob_chart: ChartSpec | None = None
-            ob_chart_refs: list[int] = []
-            if oid in ob_chart_map:
-                ob_chart, ob_chart_refs = chart_by_index[ob_chart_map[oid]]
-
-            ob_table: TableSpec | None = None
-            if ob_chart is None:
-                if plan is not None and oid in plan.obligation_table_claim_refs:
-                    ob_table = build_table_spec(plan.obligation_table_claim_refs[oid], report, strict=True)
-                elif ob.claim_refs:
-                    ob_table = build_table_spec(ob.claim_refs, report, strict=False)
-
-            ob_lim_indices = list(plan.obligation_limitation_indices.get(oid, ())) if plan else []
-            for m_idx in auto_limits_by_slot.get(oid, ()):
-                if m_idx not in ob_lim_indices:
-                    ob_lim_indices.append(m_idx)
-            ob_caveats = _material_caveats_for(ob_lim_indices)
-            sup_entries.append((ob, ob_chart, ob_chart_refs, ob_table, ob_caveats))
+            refs = finding_refs(ob)
+            ob_chart = matching_chart(set(refs))
+            ob_table = build_table_spec(refs, report) if ob_chart is None and refs else None
+            ob_caveats = _material_caveats_for(auto_limits_by_slot.get(oid, ()))
+            sup_entries.append((ob, ob_chart, ob_table, ob_caveats))
 
         idx_cursor = 0
-        group_budget = len(sup_entries) > 5
+        group_budget = len(sup_entries) + len(checked_charts) - len(assigned_charts) > 5
         while idx_cursor < len(sup_entries):
-            ob, ob_chart, ob_chart_refs, ob_table, ob_caveats = sup_entries[idx_cursor]
+            ob, ob_chart, ob_table, ob_caveats = sup_entries[idx_cursor]
             if (
                 group_budget
                 and ob_chart is None
                 and ob_table is None
                 and idx_cursor + 1 < len(sup_entries)
                 and sup_entries[idx_cursor + 1][1] is None
-                and sup_entries[idx_cursor + 1][3] is None
+                and sup_entries[idx_cursor + 1][2] is None
             ):
-                ob2, _, _, _, ob2_caveats = sup_entries[idx_cursor + 1]
+                ob2, _, _, ob2_caveats = sup_entries[idx_cursor + 1]
                 t1 = render_visible_text(ob.summary, report, value_map)
                 t2 = render_visible_text(ob2.summary, report, value_map)
                 slide = SlideContent(
@@ -900,7 +808,7 @@ def _build_executive_sections(
                     caveats=list(dict.fromkeys([*ob_caveats, *ob2_caveats])),
                 )
                 sections[f"finding-{ob.obligation_id}-{ob2.obligation_id}"] = [slide]
-                slide_meta.append({"obligations": [ob, ob2], "chart_claim_refs": []})
+                slide_obligations.append([ob, ob2])
                 idx_cursor += 2
                 continue
 
@@ -938,24 +846,9 @@ def _build_executive_sections(
                     caveats=ob_caveats,
                 )
             sections[f"finding-{ob.obligation_id}"] = [slide]
-            slide_meta.append({"obligations": [ob], "chart_claim_refs": ob_chart_refs})
+            slide_obligations.append([ob])
             idx_cursor += 1
 
-        for c_idx, checked, c_refs in checked_charts:
-            if c_idx in assigned_charts:
-                continue
-            slide = SlideContent(
-                slide_type="evidence",
-                kicker="EVIDENCE",
-                title=checked.title,
-                callout_heading="Verified visual",
-                callout_bullets=[
-                    f"Backed by {', '.join(f'[C{r}]' for r in c_refs)}." if c_refs else "Backed by verified evidence."
-                ],
-                chart=checked,
-            )
-            sections[f"chart-{c_idx}"] = [slide]
-            slide_meta.append({"obligations": [], "chart_claim_refs": c_refs})
     else:
         hyp_text = render_visible_text(report.hypothesis_validation, report, value_map)
         headline, subtitle, hyp_rest = _headline_and_detail(hyp_text)
@@ -969,11 +862,7 @@ def _build_executive_sections(
             for i, text in raw_lines
             if i != next_step_line_idx and text
         ]
-        lead_chart: ChartSpec | None = None
-        lead_chart_refs: list[int] = []
-        if checked_charts:
-            c_idx, lead_chart, lead_chart_refs = checked_charts[0]
-            assigned_charts.add(c_idx)
+        lead_chart = matching_chart({int(r) for r in REFERENCE.findall(report.hypothesis_validation)})
 
         lead_bullets = [*hyp_rest, *narrative_bullets[:3]]
         overflow_bullets = narrative_bullets[3:]
@@ -989,7 +878,7 @@ def _build_executive_sections(
             chart=lead_chart,
         )
         sections["opening"] = [opening_slide]
-        slide_meta.append({"obligations": [], "chart_claim_refs": lead_chart_refs})
+        slide_obligations.append([])
 
         if overflow_bullets:
             sections["finding-summary"] = [
@@ -1000,24 +889,26 @@ def _build_executive_sections(
                     body_bullets=overflow_bullets[:6],
                 )
             ]
-            slide_meta.append({"obligations": [], "chart_claim_refs": []})
+            slide_obligations.append([])
 
-        for c_idx, checked, c_refs in checked_charts:
-            if c_idx in assigned_charts:
-                continue
-            sections[f"chart-{c_idx}"] = [
-                SlideContent(
-                    slide_type="evidence",
-                    kicker="EVIDENCE",
-                    title=checked.title,
-                    callout_heading="Verified visual",
-                    callout_bullets=[
-                        f"Backed by {', '.join(f'[C{r}]' for r in c_refs)}." if c_refs else "Backed by verified evidence."
-                    ],
-                    chart=checked,
-                )
-            ]
-            slide_meta.append({"obligations": [], "chart_claim_refs": c_refs})
+    # Unpaired verified series stand alone, without an inferred relationship to a finding.
+    for c_idx, checked in enumerate(checked_charts, 1):
+        c_refs = checked.claim_refs
+        if c_idx in assigned_charts:
+            continue
+        sections[f"chart-{c_idx}"] = [
+            SlideContent(
+                slide_type="evidence",
+                kicker="EVIDENCE",
+                title=checked.title,
+                callout_heading="Verified visual",
+                callout_bullets=[
+                    f"Backed by {', '.join(f'[C{r}]' for r in c_refs)}." if c_refs else "Backed by verified evidence."
+                ],
+                chart=checked,
+            )
+        ]
+        slide_obligations.append([])
 
     # Remaining decision-relevant constraints -> Scope slide only when substantive constraints remain.
     # Internal validation boilerplate (VALIDATION_SCOPE) lives in validated speaker notes, never on visible slides.
@@ -1073,58 +964,34 @@ def _build_executive_sections(
                     body_bullets=chunk,
                 )
             )
-            slide_meta.append({"obligations": [], "chart_claim_refs": []})
+            slide_obligations.append([])
         sections["scope"] = scope_slides
 
-    _attach_audit_notes(sections, report, critic, slide_meta=slide_meta)
-    return sections, slide_meta
+    _attach_audit_notes(sections, report, critic, slide_obligations=slide_obligations)
+    return sections
 
 
 def reviewed_sections(report: AnalystOutput, critic: CriticReport) -> dict[str, list[SlideContent]]:
     """Build deterministic, Critic-bound executive presentation sections with complete audit notes."""
-    sections, _ = _build_executive_sections(report, critic)
-    return sections
+    return _build_executive_sections(report, critic)
+
+
+def _visible_preview(sections: dict[str, list[SlideContent]]) -> dict[str, Any]:
+    slides = resolve_layout(default_layout(sections), sections)
+    projected = []
+    for idx, slide in enumerate(slides, 1):
+        entry = slide.model_dump(exclude={"speaker_notes"}, exclude_defaults=True)
+        entry["slide_index"] = idx
+        entry["evidence_refs"] = [f"C{r}" for r in _refs_on_slide(slide)]
+        if slide.caveats:
+            entry["scoped_caveats"] = entry.pop("caveats")
+        projected.append(entry)
+    return {"slide_count": len(projected), "slides": projected}
 
 
 def build_presentation_preview(report: AnalystOutput) -> dict[str, Any]:
-    """Build a compact, digest-bound summary of proposed visible slides for Critic review."""
-    sections, slide_meta = _build_executive_sections(report, critic=None)
-    layout = default_layout(sections)
-    slides = resolve_layout(layout, sections)
-    projected: list[dict[str, Any]] = []
-    for idx, (slide, meta) in enumerate(zip(slides, slide_meta, strict=True), 1):
-        entry: dict[str, Any] = {
-            "slide_index": idx,
-            "slide_type": slide.slide_type,
-            "kicker": slide.kicker,
-            "title": slide.title,
-            "evidence_refs": [f"C{r}" for r in _refs_on_slide(slide, meta.get("chart_claim_refs", ()))],
-        }
-        if slide.subtitle:
-            entry["subtitle"] = slide.subtitle
-        if slide.body_bullets:
-            entry["body_bullets"] = list(slide.body_bullets)
-        if slide.callout_bullets:
-            entry["callout_bullets"] = list(slide.callout_bullets)
-        if slide.next_step:
-            entry["next_step"] = slide.next_step
-        if slide.caveats:
-            entry["scoped_caveats"] = list(slide.caveats)
-        if slide.chart is not None:
-            entry["chart"] = {
-                "chart_type": slide.chart.chart_type,
-                "title": slide.chart.title,
-                "value_format": slide.chart.value_format,
-                "claim_refs": list(meta.get("chart_claim_refs", ())),
-                "data_points": [dp.model_dump() for dp in slide.chart.data_points],
-            }
-        if slide.table is not None:
-            entry["table"] = slide.table.model_dump()
-        projected.append(entry)
-    return {
-        "slide_count": len(projected),
-        "slides": projected,
-    }
+    """Project all visible fields for the Critic before adding any Critic cautions."""
+    return _visible_preview(_build_executive_sections(report, critic=None))
 
 
 def default_layout(sections: dict[str, list[SlideContent]]) -> FormatterLayout:
@@ -1154,8 +1021,17 @@ def verify_presentation_coverage(
     spec: PresentationSpec,
     report: AnalystOutput,
     critic: CriticReport,
+    *,
+    reviewed_preview: dict | None = None,
 ) -> None:
     """Fail closed if any reviewed claim, chart, table, obligation, narrative, limitation, or warning is missing or altered."""
+    if reviewed_preview is not None:
+        # Coverage alone cannot detect swapped visuals or an extra assertion. The only
+        # post-preview additions are deterministic notes and the Critic's own cautions.
+        expected = reviewed_sections(report, critic)
+        if (_visible_preview(_build_executive_sections(report, critic=None)) != reviewed_preview
+                or spec.slides != resolve_layout(default_layout(expected), expected)):
+            raise ValueError("Presentation differs from the reviewed layout or content.")
     if not spec.slides:
         raise ValueError("Presentation contains no slides.")
     first = spec.slides[0]
@@ -1213,21 +1089,10 @@ def verify_presentation_coverage(
     actual_charts = [slide.chart for slide in spec.slides if slide.chart is not None]
     if len(actual_charts) != len(expected_charts):
         raise ValueError("Rendered chart count differs from approved report charts.")
-    remaining_expected = list(expected_charts)
     for actual in actual_charts:
-        match_idx = next(
-            (
-                i for i, exp in enumerate(remaining_expected)
-                if exp.chart_type == actual.chart_type
-                and exp.title == actual.title
-                and exp.value_format == actual.value_format
-                and exp.data_points == actual.data_points
-            ),
-            None,
-        )
-        if match_idx is None:
+        if actual not in expected_charts:
             raise ValueError("Rendered chart does not match an approved publication chart.")
-        remaining_expected.pop(match_idx)
+        expected_charts.remove(actual)
 
     # Verify full reviewed narrative, hypothesis, obligations, validation scope, limitations, and Critic warnings.
     combined_notes = "\n".join(notes_all)

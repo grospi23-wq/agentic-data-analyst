@@ -3,7 +3,7 @@
 from collections import Counter
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from decimal import Context, Decimal, ROUND_HALF_EVEN, localcontext
+from decimal import Context, Decimal, DecimalException, ROUND_HALF_EVEN, localcontext
 from enum import StrEnum
 from fractions import Fraction
 import hashlib
@@ -25,7 +25,7 @@ from lib.measurements import (
 from lib.population import Population, ROW_SCOPE, frame_digest
 from generated_modules.data_profiler import ProfilerReport
 from schema import (
-    AggregateClaim, AnalyticalObligation, AnalystDraft, AnalystOutput, ChartSpec, CriticalFinding,
+    AggregateClaim, AnalyticalObligation, AnalyticalResult, AnalystDraft, AnalystOutput, ChartSpec, CriticalFinding,
     CriticReport, DraftChart, DraftObligation, StrategyExploration,
 )
 
@@ -810,8 +810,8 @@ def retry_review_context(previous: "Attempt", current: "Attempt") -> dict:
     return context
 
 
-_ALLOWED_CHART_TYPES = frozenset(get_args(DraftChart.model_fields["chart_type"].annotation))
-_ALLOWED_GROUP_SERIES = frozenset(get_args(DraftChart.model_fields["group_series"].annotation))
+_ALLOWED_CHART_TYPES = frozenset(get_args(ChartSpec.model_fields["chart_type"].annotation))
+_ALLOWED_GROUP_SERIES = frozenset(get_args(ChartSpec.model_fields["group_series"].annotation))
 _ALLOWED_STATIC_CITED_FIELDS = frozenset({
     "final_report_markdown",
     "hypothesis_validation",
@@ -1928,66 +1928,6 @@ def check_claims(report: AnalystOutput, ledger: EvidenceLedger, frames: dict[str
             publication_chart(chart, report.claims)
         except ValueError as exc:
             issues.append(str(exc))
-    if report.presentation_plan is not None:
-        issues.extend(_check_presentation_plan(report))
-    return issues
-
-
-def _check_presentation_plan(report: AnalystOutput) -> list[str]:
-    """Validate compiled presentation_plan selectors against the compiled report."""
-    plan = report.presentation_plan
-    if plan is None:
-        return []
-    issues: list[str] = []
-    valid_ids = {ob.obligation_id for ob in report.obligations}
-    claim_count = len(report.claims)
-    chart_count = len(report.charts)
-    limit_count = len(report.material_limitations)
-    if plan.lead_obligation_id is not None and plan.lead_obligation_id not in valid_ids:
-        issues.append("presentation_plan.lead_obligation_id references an unknown obligation.")
-    seen_sup: set[str] = set()
-    for ob_id in plan.supporting_obligation_ids:
-        if ob_id not in valid_ids or ob_id == plan.lead_obligation_id or ob_id in seen_sup:
-            issues.append(f"presentation_plan.supporting_obligation_ids entry {ob_id!r} is invalid.")
-        seen_sup.add(ob_id)
-    used_charts: set[int] = set()
-    if plan.lead_chart_index is not None:
-        if not (1 <= plan.lead_chart_index <= chart_count):
-            issues.append("presentation_plan.lead_chart_index is out of range for charts.")
-        used_charts.add(plan.lead_chart_index)
-    for ob_id, c_idx in plan.obligation_chart_indices.items():
-        if ob_id not in valid_ids or (ob_id == plan.lead_obligation_id and plan.lead_chart_index is not None):
-            issues.append(f"presentation_plan.obligation_chart_indices[{ob_id!r}] is invalid.")
-        elif not (1 <= c_idx <= chart_count) or c_idx in used_charts:
-            issues.append(f"presentation_plan.obligation_chart_indices[{ob_id!r}] assigns an invalid or duplicate chart.")
-        else:
-            used_charts.add(c_idx)
-    if len(set(plan.lead_table_claim_refs)) != len(plan.lead_table_claim_refs) or any(
-        not (1 <= ref <= claim_count) for ref in plan.lead_table_claim_refs
-    ):
-        issues.append("presentation_plan.lead_table_claim_refs contains invalid or duplicate claim references.")
-    for ob_id, refs in plan.obligation_table_claim_refs.items():
-        if ob_id not in valid_ids or not refs or len(set(refs)) != len(refs) or any(
-            not (1 <= ref <= claim_count) for ref in refs
-        ):
-            issues.append(f"presentation_plan.obligation_table_claim_refs[{ob_id!r}] is invalid.")
-    if plan.next_step_line_index is not None:
-        lines = report.final_report_markdown.splitlines()
-        if not (1 <= plan.next_step_line_index <= len(lines)):
-            issues.append("presentation_plan.next_step_line_index is out of range.")
-        else:
-            chosen = lines[plan.next_step_line_index - 1].strip()
-            if not chosen or chosen.startswith("#"):
-                issues.append("presentation_plan.next_step_line_index must point to a non-empty, non-heading line.")
-    if len(set(plan.lead_limitation_indices)) != len(plan.lead_limitation_indices) or any(
-        not (1 <= idx <= limit_count) for idx in plan.lead_limitation_indices
-    ):
-        issues.append("presentation_plan.lead_limitation_indices contains invalid or duplicate indices.")
-    for ob_id, indices in plan.obligation_limitation_indices.items():
-        if ob_id not in valid_ids or len(set(indices)) != len(indices) or any(
-            not (1 <= idx <= limit_count) for idx in indices
-        ):
-            issues.append(f"presentation_plan.obligation_limitation_indices[{ob_id!r}] is invalid.")
     return issues
 
 
@@ -2087,6 +2027,8 @@ class Attempt:
     evidence: EvidenceLedger = field(default_factory=EvidenceLedger)
     report: AnalystOutput | None = None
     review: Review | None = None
+    render_presentation: bool = True
+    _preview: tuple[str, str] | None = field(default=None, repr=False)
     issues: tuple[str, ...] | None = None
     error: str | None = None
     selected_evidence: tuple[str, ...] = ()
@@ -2178,6 +2120,22 @@ class Attempt:
             self.analysis_mode,
         )
 
+    def presentation_preview(self) -> dict | None:
+        """Bind one immutable preview (including failure) to this report across digest checks."""
+        if not self.render_presentation or self.report is None:
+            return None
+        from lib.presentation import build_presentation_preview
+
+        binding = _report_binding_digest(self.report, self.evidence)
+        assert binding is not None
+        if self._preview is None or self._preview[0] != binding:
+            try:
+                preview = build_presentation_preview(self.report)
+            except (ValueError, DecimalException, OverflowError, RuntimeError, OSError):
+                preview = None
+            self._preview = binding, json.dumps(preview)
+        return json.loads(self._preview[1])
+
     def review_payload(self) -> dict:
         charts = []
         if self.report:
@@ -2204,13 +2162,12 @@ class Attempt:
             "publication_charts": charts,
             "check_failures": self.issues,
         }
-        if self.report is not None:
-            from lib.presentation import build_presentation_preview
-
-            try:
-                payload["proposed_presentation"] = build_presentation_preview(self.report)
-            except ValueError as exc:
-                payload["presentation_preview_error"] = str(exc)
+        if self.report is not None and self.render_presentation:
+            preview = self.presentation_preview()
+            if preview is None:
+                payload["presentation_preview_error"] = "Preview unavailable. Review analysis only."
+            else:
+                payload["proposed_presentation"] = preview
         if self.exploration is not None:
             payload["exploration"] = self.exploration.model_dump()
         if self.replay_summary is not None:
@@ -2537,6 +2494,32 @@ class Attempt:
             self.active_evidence_checks(),
             critic.evidence_check_responses,
         )
+
+    def analytical_result(self) -> AnalyticalResult | None:
+        """Snapshot only the paired and releasable report, independent of PPTX generation."""
+        if self.publication_blocker() is not None:
+            return None
+        report, critic = self.report, self.paired_decision()
+        assert report is not None and critic is not None and self.review is not None
+        narrative = "Critic-reviewed interpretation\n\n" + render_claims(report.final_report_markdown, report)
+        skipped = list(report.skipped_charts)
+        charts = []
+        if report.charts and critic.presentation_approved is False:
+            skipped.append(f"{len(report.charts)} chart(s) withheld following Critic presentation rejection.")
+        else:
+            charts = [publication_chart(c, report.claims) for c in report.charts]
+        return AnalyticalResult(
+            review_digest=self.review.digest,
+            narrative="\n\n".join([narrative, *self.evidence.ratio_limitations()]),
+            hypothesis_validation=report.hypothesis_validation,
+            obligations=tuple(report.obligations), claims=tuple(report.claims),
+            source_fingerprints=self.evidence.source_fingerprints,
+            populations=self.evidence.populations, join_audits=self.evidence.join_audits,
+            material_limitations=tuple(report.material_limitations), numeric_limitations=tuple(report.numeric_limitations),
+            population_limitations=tuple(report.population_limitations), join_limitations=tuple(report.join_limitations),
+            critic_warnings=tuple(f for f in critic.findings if f.severity == "warn"),
+            charts=tuple(charts), skipped_charts=tuple(skipped),
+        ).model_copy(deep=True)
 
     def publication_blocker(self) -> str | None:
         blocker = self.structural_blocker()

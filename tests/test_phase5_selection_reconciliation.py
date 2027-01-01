@@ -76,7 +76,7 @@ def script(runtime, **options):
     runtime.analyst.side_effect = analyst
     if runtime.critic.side_effect is None and runtime.critic.return_value.output.approved:
         runtime.critic.side_effect = lambda prompt: SimpleNamespace(output=CriticReport(
-            approved=True, score=0.82, findings=[],
+            approved=True, presentation_approved=True, score=0.82, findings=[],
             evidence_check_responses=evidence_check_responses_for(json.loads(prompt)),
         ))
     return seen
@@ -366,7 +366,7 @@ async def test_retry_history_keeps_each_attempts_audit_and_original_draft(runtim
                 evidence_check_responses=ev,
             ))
         return SimpleNamespace(output=CriticReport(
-            approved=True, score=0.8, findings=[], evidence_check_responses=ev,
+            approved=True, presentation_approved=True, score=0.8, findings=[], evidence_check_responses=ev,
         ))
 
     runtime.critic.side_effect = critic
@@ -469,7 +469,7 @@ async def test_final_attempt_retains_historical_original_drafts_and_binds_digest
             return SimpleNamespace(output=CriticReport(approved=False, score=0.3, findings=[], revision_instructions="Retry 1.", evidence_check_responses=ev))
         if critic_calls == 2:
             return SimpleNamespace(output=CriticReport(approved=False, score=0.4, findings=[], revision_instructions="Retry 2.", evidence_check_responses=ev))
-        return SimpleNamespace(output=CriticReport(approved=True, score=0.85, findings=[], evidence_check_responses=ev))
+        return SimpleNamespace(output=CriticReport(approved=True, presentation_approved=True, score=0.85, findings=[], evidence_check_responses=ev))
 
     runtime.critic.side_effect = critic_three
 
@@ -581,7 +581,7 @@ async def test_final_attempt_without_reconciliation_still_retains_prior_reconcil
         ev = evidence_check_responses_for(json.loads(prompt))
         if critic_two_calls == 1:
             return SimpleNamespace(output=CriticReport(approved=False, score=0.3, findings=[], revision_instructions="Retry.", evidence_check_responses=ev))
-        return SimpleNamespace(output=CriticReport(approved=True, score=0.9, findings=[], evidence_check_responses=ev))
+        return SimpleNamespace(output=CriticReport(approved=True, presentation_approved=True, score=0.9, findings=[], evidence_check_responses=ev))
 
     runtime.critic.side_effect = critic_two
 
@@ -628,7 +628,6 @@ async def test_unit_every_citation_location_triggers_addition_in_first_appearanc
         (w.amount, ["final_report_markdown", "obligation Q1 evidence_refs"]),
         (w.cost, ["hypothesis_validation", "obligation Q1 evidence_refs"]),
         (w.units_optional, ["material_limitations"]),
-        (w.prof_rows, ["chart evidence_refs"]),
     ]
     assert audit["pruned"] == []
 
@@ -763,7 +762,7 @@ async def test_unit_non_publishable_evidence_is_never_added_or_concealed():
             compile_report(draft, w.ledger, OBLIGATIONS)
 
 
-async def test_unit_duplicates_abstain():
+async def test_unit_analytical_duplicates_abstain_but_duplicate_chart_refs_do_not():
     w = await build_world()
     dup_selection = make_draft(w, selected=[w.prof_rows, w.amount, w.amount])
     dup_obligation = make_draft(w, selected=[w.amount], obligation_refs=[w.amount, w.cost, w.cost])
@@ -773,7 +772,10 @@ async def test_unit_duplicates_abstain():
         assert reconcile(w, draft) == (draft, None)
         with pytest.raises(CompilationError, match=message):
             compile_report(draft, w.ledger, OBLIGATIONS)
-    assert reconcile(w, dup_chart) == (dup_chart, None)
+    reconciled, audit = reconcile(w, dup_chart)
+    assert audit and reconciled.selected_evidence == [w.amount, w.cost]
+    report = compile_report(reconciled, w.ledger, OBLIGATIONS)
+    assert not report.charts and report.skipped_charts
 
 
 async def test_unit_malformed_obligation_accounting_abstains():
@@ -846,7 +848,7 @@ async def test_unit_an_ineligible_existing_selection_blocks_reconciliation():
 
 @pytest.mark.parametrize("where", ["narrative", "hypothesis", "limitation", "obligation", "chart", "notes",
                                    "unsupported", "upper_note"])
-async def test_unit_any_mention_of_a_profiler_selection_prevents_pruning(where):
+async def test_unit_only_chart_mentions_allow_pruning_of_unused_profiler_selection(where):
     w = await build_world()
     mention = {"narrative": dict(md=f"Amount [[{w.amount}]]. Cost [[{w.cost}]]. Rows [[{w.prof_rows}]]."),
                "hypothesis": dict(hypothesis=f"Rows [[{w.prof_rows}]]."),
@@ -858,7 +860,11 @@ async def test_unit_any_mention_of_a_profiler_selection_prevents_pruning(where):
                "upper_note": dict(notes=[f"Considered {w.prof_rows.upper()}."])}[where]
     draft = make_draft(w, selected=[w.prof_rows, w.amount, w.cost], **mention)
     out, audit = reconcile(w, draft)
-    assert w.prof_rows in out.selected_evidence and (audit is None or audit["pruned"] == [])
+    if where == "chart":
+        assert audit and audit["pruned"][0]["ref"] == w.prof_rows
+        assert w.prof_rows not in out.selected_evidence
+    else:
+        assert w.prof_rows in out.selected_evidence and (audit is None or audit["pruned"] == [])
 
 
 async def test_unit_percent_citation_keeps_the_sibling_count_selection():
