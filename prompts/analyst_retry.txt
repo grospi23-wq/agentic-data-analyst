@@ -20,7 +20,7 @@ analytical recovery, or correct overstated scope wording explicitly without inve
 Resolve every reported check failure while preserving relevant analytical coverage, dimension-level findings, verified
 missingness citations, and material limitations. Preserve useful compatible charts when possible.
 Charts are optional. Never remove analytical evidence to fit a chart.
-Account for every original obligation_id in obligations, and reuse eligible current evidence already in Current evidence
+Account for every original obligation_id in obligations (or leave obligations empty when Required analytical obligations is empty), and reuse eligible current evidence already in Current evidence
 (profiler evidence where adequate and deterministically replayed required evidence, origin="replay", subject to
 obligation eligibility rules) instead of issuing new measure_table calls.
 Execute measure_table only for feasible missing, failed, or unrepaired required checks before submitting.

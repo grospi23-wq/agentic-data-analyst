@@ -616,7 +616,8 @@ def _attach_audit_notes(
     for idx, (slide, meta, refs) in enumerate(zip(slides, slide_obligations, slide_refs, strict=True), 1):
         lines: list[str] = []
         if idx == 1:
-            lines.append(f"Hypothesis assessment: {render_short_refs(report.hypothesis_validation, report)}")
+            assessment_label = "Hypothesis assessment" if report.obligations else "Analytical assessment"
+            lines.append(f"{assessment_label}: {render_short_refs(report.hypothesis_validation, report)}")
             lines.append(f"Validation scope: {VALIDATION_SCOPE}")
 
         for ob in meta:

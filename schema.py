@@ -651,7 +651,10 @@ class AnalystDraft(BaseModel):
     )
     obligations: list[DraftObligation] = Field(
         default_factory=list,
-        description="One entry per original CDO obligation_id, distinguishing answered, unresolved, and infeasible.",
+        description=(
+            "One entry per original CDO obligation_id when Required analytical obligations are supplied "
+            "(empty in autonomous open exploration), distinguishing answered, unresolved, and infeasible."
+        ),
     )
     unsupported_claims: list[str] = Field(
         default_factory=list,
@@ -713,7 +716,7 @@ class AnalystOutput(BaseModel):
     claims: list[AggregateClaim | ScalarClaim] = Field(default_factory=list)
     obligations: list[ObligationResponse] = Field(
         default_factory=list,
-        description="Application-compiled accounting for every original CDO obligation.",
+        description="Application-compiled accounting for every imposed analytical obligation (empty in open exploration).",
     )
     unsupported_claims: list[str] = Field(default_factory=list, description="Unresolved material claims or required checks.")
 
@@ -727,7 +730,11 @@ class AnalystOutput(BaseModel):
         ..., description="Analyst assertions about checks performed; these require independent support."
     )
     hypothesis_validation: str = Field(
-        ..., description="Confirmation or rejection of the CDO's hypothesis."
+        ...,
+        description=(
+            "Confirmation or rejection of the CDO's hypothesis, or the overall evidence-backed "
+            "analytical assessment in autonomous open exploration."
+        ),
     )
     final_report_markdown: str = Field(
         ..., description="The final business-centric report."
@@ -829,12 +836,14 @@ class PresentationSpec(BaseModel):
 
 
 MissionRoute = Literal["single-sheet", "multi-sheet", "sql", "undetermined"]
+PlanningMode = Literal["cdo", "autonomous"]
 
 
 class MissionResult(TypedDict):
     """Shared return value for direct missions, the router, the CLI and the GUI."""
 
     route: MissionRoute
+    planning_mode: PlanningMode
     backend: str | None
     memory_status: Literal["not_used", "available", "unavailable", "partial", "updated", "write_failed"]
     memory_notices: list[str]
@@ -857,10 +866,16 @@ class MissionResult(TypedDict):
     measurement_replay: list[dict]
 
 
-def mission_result(route: MissionRoute, source_error: str | None = None) -> MissionResult:
+def mission_result(
+    route: MissionRoute,
+    source_error: str | None = None,
+    *,
+    planning_mode: PlanningMode = "cdo",
+) -> MissionResult:
     return MissionResult(
         memory_status="not_used", memory_notices=[], analytical_result=None,
-        route=route, backend=None, preflight="failed" if source_error else "not_run", analysis_status="incomplete",
+        route=route, planning_mode=planning_mode, backend=None,
+        preflight="failed" if source_error else "not_run", analysis_status="incomplete",
         validation_status="not_checked", critic_decision="unavailable", critic_score=None, presentation_status="skipped",
         revision_history=[], measurement_replay=[], pptx_path=None, narrative="", reason=source_error, strategy=None, profile_results={}, populations={}, join_audits={}, join_failure=None,
     )

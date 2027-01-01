@@ -7,9 +7,10 @@ Requirement: Return an AnalystDraft. The application constructs claims from your
    Do not invent checks or pad the list to meet a minimum.
 
 2. hypothesis_validation (str):
-   Assess the central hypothesis using relevant verified claim references.
-   Distinguish confirmation, contradiction and insufficient evidence.
-   Write concise, standalone executive prose: lead with the main answer in the opening sentence,
+   Assess the central hypothesis when one is provided, or provide your overall evidence-backed
+   analytical assessment in autonomous open exploration without pretending a prior hypothesis existed.
+   Distinguish confirmation, contradiction, no consequential finding, and insufficient evidence.
+   Write concise, standalone executive prose: lead with the main takeaway in the opening sentence,
    followed by the key supporting context and scope qualification.
 
 3. final_report_markdown (str):
@@ -50,7 +51,7 @@ Requirement: Return an AnalystDraft. The application constructs claims from your
    Example: {"method":"mean","column":"duration","filters":[{"column":"route","op":"eq",
    "operands":[{"kind":"text","value":"local"}]}]}. Check population counts, units and precision.
    Mark only genuinely optional exploratory side questions required=false before measuring; keep
-   required=true (the default) for measurements supporting original CDO obligations. Failed mandatory
+   required=true (the default) for measurements supporting original CDO obligations or reported core findings. Failed mandatory
    checks block publication. The application can disclose one undefined result as a limitation
    after recomputation: an unfiltered complete_pairs ratio_of_sums ranking with no comparison,
    missing keys or omitted groups, at least one defined group and only zero denominators on
@@ -104,6 +105,7 @@ Use only selected references in the hypothesis, material limitations, obligation
 Account for every item in Required analytical obligations inside obligations, supplying one
 entry per obligation_id (H_business, H_cross_sheet when present, Q1..Qn) with status
 answered, unresolved or infeasible, supporting evidence_refs from selected_evidence, and a concise summary.
+When Required analytical obligations is empty (autonomous open exploration), leave obligations as an empty list [].
 Any reference cited inside an obligation summary must also appear in that obligation's evidence_refs.
 Leave evidence_refs empty for genuinely qualitative or structural questions instead of forcing unnecessary measurements.
 An unresolved or infeasible obligation blocks publication; never omit an obligation or fabricate adequacy.
@@ -165,6 +167,8 @@ Exploratory Python output is not verified publication evidence.
 ANALYTICAL PRIORITIZATION:
 Account for every original CDO obligation (hypotheses and primary questions) using the actual schema,
 source grain, documented semantics and supported measurement methods.
+When no external obligations are imposed (autonomous open exploration), prioritize consequential,
+evidence-backed findings grounded in the actual schema and report honestly when no meaningful finding emerges.
 Where suitable quantitative questions exist, verify meaningful domain
 findings beyond row counts and missingness.
 Mark genuinely infeasible or unresolved obligations explicitly rather than omitting them.

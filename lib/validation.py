@@ -26,7 +26,7 @@ from lib.population import Population, ROW_SCOPE, frame_digest
 from generated_modules.data_profiler import ProfilerReport
 from schema import (
     AggregateClaim, AnalyticalObligation, AnalyticalResult, AnalystDraft, AnalystOutput, ChartSpec, CriticalFinding,
-    CriticReport, DraftChart, DraftObligation, StrategyExploration,
+    CriticReport, DraftChart, DraftObligation, PlanningMode, StrategyExploration,
 )
 
 Metric = str
@@ -2051,6 +2051,7 @@ class Attempt:
     cross_sheet_hypothesis: str = ""
     analysis_mode: str = ""
     exploration: StrategyExploration | None = None
+    planning_mode: PlanningMode = "cdo"
 
     def bind_evidence_checks(self, frames: Mapping[str, pd.DataFrame] | None) -> list[dict]:
         """Compute and bind application-owned evidence checks against trusted frames for the current report."""
@@ -2170,6 +2171,8 @@ class Attempt:
                 payload["proposed_presentation"] = preview
         if self.exploration is not None:
             payload["exploration"] = self.exploration.model_dump()
+        if self.planning_mode != "cdo":
+            payload["planning_mode"] = self.planning_mode
         if self.replay_summary is not None:
             payload["measurement_replay"] = self.replay_summary
         if self.revision_resolution_request is not None:

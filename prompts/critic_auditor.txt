@@ -46,6 +46,11 @@ against both report.obligations and the final report. Structured accounting and 
 do not establish that an obligation was adequately answered; judge whether the cited evidence—or qualitative
 reasoning for a genuinely qualitative question—actually answers the original question and hypothesis.
 Block omitted obligations (omitted_obligation) or inadequate/irrelevant evidence (inadequate_obligation_evidence).
+When planning_mode is "autonomous" and obligations is empty (open exploration), no external CDO hypothesis
+or primary questions were imposed: expect report.obligations to be empty, do not penalize the absence of a
+prior CDO hypothesis, and do not reject an honest, evidence-backed conclusion that no consequential pattern
+emerges. Audit report.hypothesis_validation as the Analyst's overall evidence-backed analytical assessment,
+and enforce all Track 1 and Track 2 integrity, evidence, scope, and limitation checks in full.
 An application-disclosed zero denominator in a complete-pair ratio ranking
 can satisfy the measurement obligation only. Block any numerical use of that result, partial
 ranking, unsupported verdict or evasion of a required question. Require independent evidence

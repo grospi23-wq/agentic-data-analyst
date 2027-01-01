@@ -68,6 +68,39 @@ def build_analyst_mission_prompt(
         f"{suffix}"
     )
 
+
+def build_autonomous_analyst_prompt(
+    template: str,
+    table_name: str,
+    data_json: str,
+    schema_context: str,
+    discovery_hints: Mapping[str, Any] | None = None,
+    planning_summary: Mapping[str, Any] | None = None,
+) -> str:
+    """Construct the autonomous single-table Analyst prompt with verified schema and read-only diagnostic hints."""
+    formatted_body = template.format(
+        table_name=table_name,
+        data=data_json,
+    )
+    parts = [
+        f"CRITICAL — VERIFIED SCHEMA (use these EXACT names, do not guess):\n{schema_context}",
+        formatted_body,
+    ]
+    if discovery_hints is not None:
+        hints_json = json.dumps(discovery_hints, separators=(",", ":"), ensure_ascii=False)
+        parts.append(
+            "DISCOVERY DIAGNOSTIC HINTS (read-only, non-citable schema metadata; "
+            "roles and name hints are tentative; when inspected_rows < row_count, validate on full data):\n"
+            f"{hints_json}"
+        )
+    if planning_summary is not None:
+        summary_json = json.dumps(planning_summary, separators=(",", ":"), ensure_ascii=False)
+        parts.append(
+            "PRELIMINARY PLANNING SUMMARY (read-only, non-citable hints):\n"
+            f"{summary_json}"
+        )
+    return "\n\n".join(parts)
+
 def build_retry_prompt(
     template: str,
     revision_instructions: str,
