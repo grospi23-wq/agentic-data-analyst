@@ -224,9 +224,9 @@ async def test_csv_membership_and_recomputation(tmp_path):
         ("01", "4"), ("1", "2.5")]
     assert row["result"]["missing_key_rows"] == 1
     report = report_for(row["claim"])
-    assert not check_claims(report, ledger, ctx.frames, set())
+    assert not check_claims(report, ledger, ctx.frames)
     frame.iloc[0, 0] = "1"
-    assert check_claims(report, ledger, ctx.frames, set())
+    assert check_claims(report, ledger, ctx.frames)
 
 
 def test_invalid_utf8_rejected_without_fallback(tmp_path):

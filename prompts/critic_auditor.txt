@@ -43,9 +43,26 @@ because two measures rank groups differently—but you MUST verify whether the p
 location accurately attributes leaders, laggards, ties, and truncation to each cited claim. Block
 as a Track 1 data hallucination / mathematical error if prose assigns one claim's leader or laggard
 to a claim whose verified ranking disagrees, or claims a global minimum on a truncated ranking.
-Review the complete report, cited_claims, charts, uncited_evidence (including any failed, invalid,
-or undefined measurements), profiler summaries, and application check failures. Validation notes are assertions. Block material unsupported
-claims (including quantities expressed in words), missing material limitations, misleading interpretations, unresolved mandatory checks and incorrect arithmetic.
+Review the complete report, cited_claims, charts, measurement_audit (uncited_computed,
+failed_or_undefined, and invalid_attempts across current and prior attempts), profiler summaries,
+and application check failures. Validation notes are assertions. Block material unsupported
+claims (including quantities expressed in words), missing material limitations, misleading interpretations, unresolved business obligations and incorrect arithmetic.
+Apply a materiality standard to measurement_audit:
+- uncited_computed: Inspect computed measurements from the current attempt or prior attempts
+  (prior_only=true) that were not cited in the report. Do NOT block merely because benign
+  exploratory checks were omitted, but BLOCK if an omitted verified measurement contradicts,
+  weakens, or materially qualifies a headline conclusion, decision recommendation, or CDO
+  obligation (selective omission or retry-laundering).
+- failed_or_undefined and invalid_attempts: Exploratory measure_table calls that fail a dtype
+  check, hit a contract limitation (such as grouped dispersion/outlier calls or unsupported
+  predicate syntax), were self-corrected, or return an undefined result are NOT automatic
+  blockers on their own. Do NOT block over benign or peripheral exploratory failures when the
+  report is honestly scoped. DO block when a failed, undefined, or unmeasured check is material
+  to a headline conclusion, decision recommendation, or CDO obligation and the report overclaims
+  or fails to narrow the conclusion and disclose the limitation.
+- Undefined ratio_of_sums (for example zero denominators): Block any numerical use of an
+  undefined result, partial ranking, inferred zero ratio, unsupported verdict, or evasion of a
+  CDO obligation. Require independent evidence for any separately reported subgroup.
 Review each scalar method, cohort, grain, event definition, known and unknown outcomes,
 denominator choice, precision and source-unit limitations. Computation verifies the specified
 statistic; judge whether it answers the question. Block comparisons with incompatible units,
@@ -60,11 +77,6 @@ or primary questions were imposed: expect report.obligations to be empty, do not
 prior CDO hypothesis, and do not reject an honest, evidence-backed conclusion that no consequential pattern
 emerges. Audit report.hypothesis_validation as the Analyst's overall evidence-backed analytical assessment,
 and enforce all Track 1 and Track 2 integrity, evidence, scope, and limitation checks in full.
-An application-disclosed zero denominator in a complete-pair ratio ranking
-can satisfy the measurement obligation only. Block any numerical use of that result, partial
-ranking, unsupported verdict or evasion of a required question. Require independent evidence
-for any separately reported subgroup. Reject unresolved material questions even if a limitation
-is mathematically correct.
 Review the source population manifests and mandatory population limitations. Block any
 assertion that included physical rows establish verified business records or distinct entities
 without independent evidence. This applies to titles, conclusions and quantities in words.
@@ -185,11 +197,10 @@ Do not treat a plausible narrative as proof that a failed check is resolved.
 Review the final candidate against the revision history. Check changed wording, removed
 findings, changed obligation statuses or citations, missing qualifications and new citations.
 A line change can be a rephrase or a reversal. Block material distortions and unsupported omissions.
-Current evidence may contain profiler records (origin="profiler"), deterministically replayed required
-measurements (origin="replay") freshly recomputed against the trusted source frames, and model-requested
-measurements (origin="tool"); all are independently verified current evidence subject to existing obligation
-eligibility rules. Earlier versions and their references are historical context only. Assess the final claims
-against current evidence.
+Current evidence may contain profiler records (origin="profiler") and model-requested
+measurements (origin="tool"), both independently verified against the trusted source frames.
+Earlier versions and their references are historical context only. Assess the final claims
+against current evidence and measurement_audit.
 
 OUTSTANDING BLOCKER RESOLUTION REVIEW:
 When the review payload contains revision_resolution_request, you are reviewing either a targeted

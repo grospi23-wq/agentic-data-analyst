@@ -92,8 +92,8 @@ def reconcile_selection(
 
     Adds only exact, current, eligible references that the draft already cites but did not select.
     Removes only profiler selections that the draft never mentions anywhere and whose evidence an
-    independent recomputation from the trusted frames reproduces. Measurement evidence (required or
-    optional) is never removed, and profiler records never discharge a required measurement.
+    independent recomputation from the trusted frames reproduces. Measurement evidence is never
+    removed.
     """
     index = _index(ledger)
     selection = list(draft.selected_evidence)
@@ -116,11 +116,6 @@ def reconcile_selection(
         not eligible(ref) for chart in draft.charts for ref in chart.evidence_refs
     ):
         return draft, None
-    for item in draft.obligations:
-        for ref in item.evidence_refs:
-            record = ledger.records[index[ref]]
-            if record.source == "measurement" and not record.required:
-                return draft, None
 
     chosen = set(selection)
     missing = [ref for ref in cited if ref not in chosen]

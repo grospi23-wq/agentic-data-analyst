@@ -67,7 +67,7 @@ async def test_role_bound_grounded_identifiers_pass_validation_and_correction_eq
         charts=[],
     )
     compiled = compile_report(draft, ctx.deps.evidence, obs)
-    assert not check_claims(compiled, ctx.deps.evidence, ctx.frames, set(), obligations=obs)
+    assert not check_claims(compiled, ctx.deps.evidence, ctx.frames, obligations=obs)
     req = correction_request(draft, compiled, frames=ctx.frames, obligations=obs)
     assert req["targets"] == {}
 
@@ -194,7 +194,7 @@ async def test_adversarial_numeric_smuggling_role_mismatch_and_fences_are_reject
             compile_report(draft, ctx.deps.evidence, obs)
         return
     compiled = compile_report(draft, ctx.deps.evidence, obs)
-    issues = check_claims(compiled, ctx.deps.evidence, ctx.frames, set(), obligations=obs)
+    issues = check_claims(compiled, ctx.deps.evidence, ctx.frames, obligations=obs)
     assert TextIssue.LITERALS in issues, f"Expected TextIssue.LITERALS for: {snippet!r}"
     req = correction_request(draft, compiled, frames=ctx.frames, obligations=obs)
     assert req["targets"], f"correction_request missed defective line(s) for: {snippet!r}"
@@ -233,7 +233,7 @@ async def test_filter_and_event_operands_cannot_self_authorize_categories(attack
     compiled = compile_report(draft, ctx.deps.evidence)
     grounded = grounded_digit_identifiers(compiled, ctx.frames, ())
     assert token not in grounded.categories
-    issues = check_claims(compiled, ctx.deps.evidence, ctx.frames, set())
+    issues = check_claims(compiled, ctx.deps.evidence, ctx.frames)
     assert TextIssue.LITERALS in issues
     req = correction_request(draft, compiled, frames=ctx.frames)
     assert "report/0" in req["targets"]
@@ -378,7 +378,7 @@ async def test_check_claims_blocks_alpha_only_raw_token_as_non_text_issue(raw_to
     row = await measure(ctx, "sum", column="amount")
     report = report_for(row["claim"])
     report.final_report_markdown = f"Sales [[1]] and raw {raw_token}."
-    issues = check_claims(report, ctx.deps.evidence, ctx.frames, set())
+    issues = check_claims(report, ctx.deps.evidence, ctx.frames)
     assert "Unresolved raw evidence reference token in report text." in issues
     assert not all(isinstance(i, TextIssue) for i in issues)
 
@@ -398,7 +398,7 @@ async def test_reference_rejects_nested_and_adjacent_brackets_symmetrically(malf
     row = await measure(ctx, "sum", column="amount")
     report = report_for(row["claim"])
     report.final_report_markdown = malformed
-    issues = check_claims(report, ctx.deps.evidence, ctx.frames, set())
+    issues = check_claims(report, ctx.deps.evidence, ctx.frames)
     assert TextIssue.LITERALS in issues
     assert render_claims(malformed, report) == malformed
 
@@ -413,7 +413,7 @@ async def test_adjacent_double_bracket_citations_compile_and_render_cleanly():
         final_report_markdown=f"Results **[[{r1}]]**[[{r2}]].", charts=[],
     )
     compiled = compile_report(draft, ctx.deps.evidence)
-    assert not check_claims(compiled, ctx.deps.evidence, ctx.frames, set())
+    assert not check_claims(compiled, ctx.deps.evidence, ctx.frames)
     rendered = render_claims(compiled.final_report_markdown, compiled)
     assert "30 source column units" in rendered and "15 source column units" in rendered
 

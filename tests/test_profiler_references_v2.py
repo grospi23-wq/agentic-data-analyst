@@ -121,7 +121,7 @@ def test_empty_population_issues_row_and_missing_counts_without_missing_percent(
         final_report_markdown=f"Rows [[{refs[0]}]], missing a [[{refs[1]}]], missing b [[{refs[2]}]].",
     )
     compiled = compile_report(draft, ledger)
-    assert not check_claims(compiled, ledger, {"Empty": empty}, set())
+    assert not check_claims(compiled, ledger, {"Empty": empty})
     assert all(isinstance(c, ScalarClaim) and c.result.value == "0" for c in compiled.claims)
 
     # Compact catalog preserves meaningful zero metadata and omits missing_percent.
@@ -159,7 +159,7 @@ def test_joined_population_issues_joined_rows_typed_profiler_evidence():
         final_report_markdown=f"Joined rows [[{refs[0]}]], missing region [[{refs[1]}]] or [[{refs[2]}]].",
     )
     compiled = compile_report(draft, ledger)
-    assert not check_claims(compiled, ledger, frames, set())
+    assert not check_claims(compiled, ledger, frames)
     assert compiled.claims[2].result.value == "33.33333333333333333333333333333333"
     assert draft_catalog(ledger)["profiler"]["Joined"]["population"] == "joined_rows"
 
@@ -213,7 +213,7 @@ async def test_mixed_typed_profiler_typed_measurement_and_legacy_count_coexist()
         charts=[DraftChart(chart_type="bar", evidence_refs=[prof_mp])],
     )
     compiled = compile_report(draft, ledger)
-    assert not check_claims(compiled, ledger, ctx.frames, set(ledger.requested_measurements()))
+    assert not check_claims(compiled, ledger, ctx.frames)
     assert isinstance(compiled.claims[0], ScalarClaim) and compiled.claims[0].spec.method == "missing_count"
     assert isinstance(compiled.claims[1], ScalarClaim) and compiled.claims[1].spec.method == "missing_percent"
     assert isinstance(compiled.claims[2], ScalarClaim) and compiled.claims[2].spec.method == "sum"
@@ -319,10 +319,10 @@ async def test_typed_profiler_identity_versioning_prevents_legacy_alias_reinterp
         ledger.populations["Sales"] = Population.loaded("csv", len(frame))
 
     legacy_key = legacy_ledger.add(
-        Evidence("profiler", "computed", "Sales", column, count, rows, spec=spec, result=result, required=True)
+        Evidence("profiler", "computed", "Sales", column, count, rows, spec=spec, result=result)
     )
     typed_key = typed_ledger.add(
-        Evidence("profiler", "computed", "Sales", spec=spec, result=result, required=True)
+        Evidence("profiler", "computed", "Sales", spec=spec, result=result)
     )
 
     assert legacy_key.endswith("/1") and typed_key.endswith("/1")
@@ -340,7 +340,7 @@ async def test_typed_profiler_identity_versioning_prevents_legacy_alias_reinterp
 
     # The versioned typed profiler ref compiles and verifies cleanly.
     compiled = compile_report(draft_for(typed_ref), typed_ledger)
-    assert not check_claims(compiled, typed_ledger, {"Sales": frame}, set())
+    assert not check_claims(compiled, typed_ledger, {"Sales": frame})
 
     # Existing measurement and legacy measure_table tool identities remain unversioned and unchanged.
     ctx = context(frame, "Sales")
@@ -349,7 +349,7 @@ async def test_typed_profiler_identity_versioning_prevents_legacy_alias_reinterp
     for key in (typed_meas["evidence_id"], legacy_meas["evidence_id"]):
         rec = ctx.deps.evidence.records[key]
         expected_identity = json.dumps([
-            rec.attempt_id, rec.source, rec.spec.model_dump_json(), rec.fingerprint, rec.required,
+            rec.attempt_id, rec.source, rec.spec.model_dump_json(), rec.fingerprint,
         ])
         expected_prefix = f"{rec.attempt_id}/{hashlib.sha256(expected_identity.encode()).hexdigest()}/"
         assert rec.key_prefix() == expected_prefix
@@ -373,7 +373,7 @@ def test_tampered_profile_and_cross_presentation_claims_are_rejected():
     for method in ("missing_count", "missing_percent"):
         key = _profiler_key(ledger, "Sales", method, "cost")
         compiled = compile_report(draft_for(evidence_ref(key)), ledger)
-        issues = check_claims(compiled, ledger, {"Sales": frame}, set())
+        issues = check_claims(compiled, ledger, {"Sales": frame})
         assert any("differs from the current verified scalar measurement" in i for i in issues)
 
     # Clean ledger: forging an AggregateClaim against a typed profiler record must fail check_claims.
@@ -385,7 +385,7 @@ def test_tampered_profile_and_cross_presentation_claims_are_rejected():
         unit="count", numerator=1, denominator=3, value=1, evidence_id=mc_key,
     )
     forged_report = compiled.model_copy(update={"claims": [forged_agg]})
-    issues = check_claims(forged_report, clean, {"Sales": frame}, set())
+    issues = check_claims(forged_report, clean, {"Sales": frame})
     assert any("lacks matching current aggregate evidence" in i for i in issues)
 
 
@@ -417,7 +417,7 @@ async def test_unreferenced_typed_profiler_pruning_without_suffix_parsing():
     assert reconciled.selected_evidence == [mp_ref, sum_ref]
     assert [p["ref"] for p in audit["pruned"]] == [rc_ref, mc_ref]
     assert [a["ref"] for a in audit["added"]] == [sum_ref]
-    assert not check_claims(compile_report(reconciled, ledger), ledger, ctx.frames, set(ledger.requested_measurements()))
+    assert not check_claims(compile_report(reconciled, ledger), ledger, ctx.frames)
 
     # Tampered unreferenced missing_percent must NOT be pruned.
     mp_key = _profiler_key(ledger, "Sales", "missing_percent", "amount")
@@ -586,7 +586,7 @@ async def test_compact_analyst_catalog_preserves_zero_false_missingness_and_unit
     ledger = ctx.deps.evidence
     ledger.add_profiles({"Sales": get_full_profile(frame)}, ctx.frames)
     opt_meas = await measure(
-        ctx, "sum", table="Sales", column="amount", required=False,
+        ctx, "sum", table="Sales", column="amount",
         grouping={"columns": ["group"], "missing": "include"},
     )
     py_key = ledger.add(Evidence("python", "computed", scalar=0.0))
@@ -616,9 +616,9 @@ async def test_compact_analyst_catalog_preserves_zero_false_missingness_and_unit
     assert amt_col["missing_percent"]["numerator"] == 1 and amt_col["missing_percent"]["denominator"] == 3
     assert amt_col["missing_percent"]["value"] == "33.33333333333333333333333333333333"
 
-    # Measurement preserves required=False, zero counts, unit, and None inside GroupRow.key!
+    # Measurement preserves zero counts, unit, and None inside GroupRow.key!
     meas_entry, = analyst_cat["measurements"]
-    assert meas_entry["required"] is False
+    assert "required" not in meas_entry
     assert meas_entry["report_refs"] == opt_meas["report_refs"]
     assert meas_entry["result"]["filter_unknown"] == 0 and meas_entry["result"]["omitted_groups"] == 0
     assert any(row["key"] == [None] for row in meas_entry["result"]["groups"])
@@ -657,12 +657,11 @@ async def test_end_to_end_typed_profiler_critic_gating_and_retry_recovery(tmp_pa
                 final_report_markdown=f"Total [[{sum_ref}]]; cost missing [[{mc_ref}]] or [[{mp_ref}]].",
                 charts=[DraftChart(chart_type="bar", evidence_refs=[mp_ref])],
             ))
-        # Attempt 2: zero tool calls, map via retry_review_context.
-        rctx = json.loads(prompt.split("Previous attempt:\n")[1].split("\nMeasurements to repeat")[0])
+        # Attempt 2: map profiler refs via retry_review_context and re-measure sum(amount) fresh.
+        rctx = json.loads(prompt.split("Previous attempt:\n")[1].split("\nCurrent evidence:\n")[0])
         old_sel = rctx["selected_evidence"]
         pmap = rctx["historical_profiler_report_ref_to_current_ref"]
-        mmap = rctx["historical_measurement_report_ref_to_current_ref"]
-        new_sum = mmap[old_sel[0]]
+        new_sum = (await measure(ctx, "sum", table="Sales", column="amount"))["report_refs"][0]
         new_mp = pmap[old_sel[1]]
         new_mc = pmap[old_sel[2]]
         return SimpleNamespace(output=AnalystDraft(

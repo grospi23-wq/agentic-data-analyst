@@ -424,27 +424,14 @@ async def test_autonomous_blocks_exploratory_python_citation(sources, runtime):
     runtime.critic.assert_not_called()
 
 
-@pytest.mark.parametrize("failure_mode", ["unsupported_claims", "failed_mandatory_column", "unrepaired_invalid"])
-async def test_autonomous_rejects_unsupported_claims_and_failed_mandatory_checks(failure_mode, sources, runtime):
+async def test_autonomous_rejects_unsupported_claims_and_surfaces_failed_probes(sources, runtime):
     async def analyst(prompt, *, deps):
         ctx = SimpleNamespace(deps=deps)
         row_ref = _first_profiler_row_ref(prompt, "Sales")
-        if failure_mode == "failed_mandatory_column":
-            # Mandatory measurement (default required=True) on nonexistent column -> immutable blocker.
-            bad = await measure(ctx, "mean", table="Sales", column="nonexistent_col")
-            assert bad["status"] == "failed"
-        elif failure_mode == "unrepaired_invalid":
-            # Mandatory invalid request omitting required policies and never repaired.
-            raw = json.loads(await agents.measure_table(
-                ctx, table="Sales",
-                measurement={"method": "ratio_of_sums", "numerator_column": "amount", "denominator_column": "cost"},
-                required=True,
-            ))
-            assert raw["status"] == "invalid"
         return SimpleNamespace(output=AnalystDraft(
             selected_evidence=[row_ref],
             obligations=[],
-            unsupported_claims=["Unverified revenue lift."] if failure_mode == "unsupported_claims" else [],
+            unsupported_claims=["Unverified revenue lift."],
             validation_notes=["Attempted checks."],
             hypothesis_validation=f"Recorded rows [[{row_ref}]].",
             final_report_markdown=f"Observed rows [[{row_ref}]].",
@@ -460,23 +447,27 @@ async def test_autonomous_rejects_unsupported_claims_and_failed_mandatory_checks
     assert result["validation_status"] == "failed"
     runtime.single.assert_not_called()
     runtime.critic.assert_not_called()
-    if failure_mode == "failed_mandatory_column":
-        # Immutable absent-column failure terminates on attempt 1 without futile retries.
-        runtime.analyst.assert_awaited_once()
 
 
-async def test_autonomous_allows_optional_failed_side_check_with_valid_core_evidence(sources, runtime):
+@pytest.mark.parametrize("probe_kind", ["absent_column", "invalid_contract"])
+async def test_autonomous_allows_failed_or_invalid_exploratory_probe_with_critic_audit(probe_kind, sources, runtime):
     async def analyst(prompt, *, deps):
         ctx = SimpleNamespace(deps=deps)
-        # Optional exploratory side check fails, core required measurement succeeds.
-        opt = await measure(ctx, "mean", table="Sales", column="nonexistent_optional", required=False)
-        assert opt["status"] == "failed"
-        mean_out = await measure(ctx, "mean", table="Sales", column="amount", required=True)
+        if probe_kind == "absent_column":
+            bad = await measure(ctx, "mean", table="Sales", column="nonexistent_optional")
+            assert bad["status"] == "failed"
+        else:
+            bad = json.loads(await agents.measure_table(
+                ctx, table="Sales",
+                measurement={"method": "ratio_of_sums", "numerator_column": "amount", "denominator_column": "cost"},
+            ))
+            assert bad["status"] == "invalid"
+        mean_out = await measure(ctx, "mean", table="Sales", column="amount")
         mean_ref = mean_out["report_refs"][0]
         return SimpleNamespace(output=AnalystDraft(
             selected_evidence=[mean_ref],
             obligations=[],
-            validation_notes=["Discarded infeasible optional check; verified mean amount."],
+            validation_notes=["Discarded infeasible exploratory probe; verified mean amount."],
             hypothesis_validation=f"Observed mean amount is [[{mean_ref}]].",
             final_report_markdown=f"Measured mean amount across Sales rows is [[{mean_ref}]].",
         ))
@@ -489,6 +480,12 @@ async def test_autonomous_allows_optional_failed_side_check_with_valid_core_evid
 
     assert mission_exit_code(result) == 0, result["reason"]
     assert result["analysis_status"] == "completed"
+    critic_payload = json.loads(runtime.critic.await_args.args[0])
+    audit = critic_payload["measurement_audit"]
+    if probe_kind == "absent_column":
+        assert len(audit["failed_or_undefined"]) == 1
+    else:
+        assert len(audit["invalid_attempts"]) == 1
     runtime.single.assert_not_called()
 
 
@@ -585,7 +582,7 @@ async def test_autonomous_critic_rejection_targeted_revision_and_blocker_continu
     assert "without implying causation" in result["analytical_result"].narrative
 
 
-async def test_autonomous_critic_rejection_full_recovery_replay_and_evidence_continuity(sources, runtime):
+async def test_autonomous_critic_rejection_full_recovery_and_evidence_continuity(sources, runtime):
     analyst_prompts: list[str] = []
     attempt1_ref: list[str] = []
 
@@ -593,7 +590,7 @@ async def test_autonomous_critic_rejection_full_recovery_replay_and_evidence_con
         analyst_prompts.append(prompt)
         ctx = SimpleNamespace(deps=deps)
         if len(analyst_prompts) == 1:
-            mean_out = await measure(ctx, "mean", table="Sales", column="amount", required=True)
+            mean_out = await measure(ctx, "mean", table="Sales", column="amount")
             ref1 = mean_out["report_refs"][0]
             attempt1_ref.append(ref1)
             return SimpleNamespace(output=AnalystDraft(
@@ -603,20 +600,20 @@ async def test_autonomous_critic_rejection_full_recovery_replay_and_evidence_con
                 hypothesis_validation=f"Initial mean amount [[{ref1}]].",
                 final_report_markdown=f"Mean sales amount is [[{ref1}]].",
             ))
-        # Attempt 2: verify deterministic replay of attempt 1 required measurement and blocker continuity.
+        # Attempt 2: verify blocker continuity and measure fresh current-attempt mean amount and mean cost.
         assert "outstanding_blockers" in prompt and "BF1" in prompt
-        replayed_mean_ref = _first_replayed_ref(prompt, "mean")
-        assert replayed_mean_ref != attempt1_ref[0]  # Fresh current-attempt report_ref.
-        # Add newly requested cost mean without re-calling already-replayed amount mean.
-        cost_out = await measure(ctx, "mean", table="Sales", column="cost", required=True)
+        mean_out = await measure(ctx, "mean", table="Sales", column="amount")
+        mean_ref = mean_out["report_refs"][0]
+        assert mean_ref != attempt1_ref[0]  # Fresh current-attempt report_ref.
+        cost_out = await measure(ctx, "mean", table="Sales", column="cost")
         cost_ref = cost_out["report_refs"][0]
         return SimpleNamespace(output=AnalystDraft(
-            selected_evidence=[replayed_mean_ref, cost_ref],
+            selected_evidence=[mean_ref, cost_ref],
             obligations=[],
-            validation_notes=["Reused replayed mean amount and measured mean cost."],
-            hypothesis_validation=f"Mean amount [[{replayed_mean_ref}]] alongside mean cost [[{cost_ref}]].",
+            validation_notes=["Measured mean amount and mean cost."],
+            hypothesis_validation=f"Mean amount [[{mean_ref}]] alongside mean cost [[{cost_ref}]].",
             final_report_markdown=(
-                f"Mean sales amount is [[{replayed_mean_ref}]].\n"
+                f"Mean sales amount is [[{mean_ref}]].\n"
                 f"Mean cost across the same rows is [[{cost_ref}]]."
             ),
         ))
@@ -673,9 +670,7 @@ async def test_autonomous_critic_rejection_full_recovery_replay_and_evidence_con
     runtime.correction.assert_not_called()
     assert len(analyst_prompts) == 2
     assert len(critic_calls) == 2
-    assert len(result["measurement_replay"]) == 1
-    assert result["measurement_replay"][0]["replayed"] == 1
-    assert result["measurement_replay"][0]["computed"] == 1
+    assert result["measurement_replay"] == []
     assert len(result["analytical_result"].claims) == 2
 
 
@@ -685,7 +680,7 @@ async def test_autonomous_rejects_stale_historical_ref_on_retry(sources, runtime
     async def analyst(prompt, *, deps):
         ctx = SimpleNamespace(deps=deps)
         if not stale_ref:
-            mean_out = await measure(ctx, "mean", table="Sales", column="amount", required=True)
+            mean_out = await measure(ctx, "mean", table="Sales", column="amount")
             stale_ref.append(mean_out["report_refs"][0])
             return SimpleNamespace(output=AnalystDraft(
                 selected_evidence=[stale_ref[0]],
@@ -844,7 +839,7 @@ async def test_autonomous_preserves_excel_population_and_csv_precision_protectio
 
     async def excel_analyst(prompt, *, deps):
         ctx = SimpleNamespace(deps=deps)
-        sum_out = await measure(ctx, "sum", table="Ledger", column="amount", required=True)
+        sum_out = await measure(ctx, "sum", table="Ledger", column="amount")
         sum_ref = sum_out["report_refs"][0]
         return SimpleNamespace(output=AnalystDraft(
             selected_evidence=[sum_ref],
@@ -878,7 +873,7 @@ async def test_autonomous_preserves_excel_population_and_csv_precision_protectio
 
     async def csv_analyst(prompt, *, deps):
         ctx = SimpleNamespace(deps=deps)
-        sum_out = await measure(ctx, "sum", table="Precision", column="big_amount", required=True)
+        sum_out = await measure(ctx, "sum", table="Precision", column="big_amount")
         sum_ref = sum_out["report_refs"][0]
         return SimpleNamespace(output=AnalystDraft(
             selected_evidence=[sum_ref],

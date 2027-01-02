@@ -372,8 +372,6 @@ def _project_claim(
         entry["source"] = record.source
         if record.origin is not None:
             entry["origin"] = record.origin
-        if record.source == "measurement":
-            entry["required"] = record.required
     entry["label"] = claim.label
     if isinstance(claim, ScalarClaim):
         entry.update(_compact_spec_fields(claim.spec))
@@ -404,8 +402,6 @@ def _project_uncited_record(key: str, record: Evidence) -> dict[str, Any]:
     }
     if record.origin is not None:
         entry["origin"] = record.origin
-    if record.source == "measurement":
-        entry["required"] = record.required
     if record.spec is not None:
         entry["label"] = record.spec.label()
         entry.update(_compact_spec_fields(record.spec))
@@ -649,6 +645,276 @@ def build_ranking_comparison_cues(report: AnalystOutput | None) -> list[dict[str
     return cues
 
 
+_SAFE_INVALID_CONTEXT_FIELDS = (
+    "method",
+    "column",
+    "second_column",
+    "numerator_column",
+    "denominator_column",
+    "event_column",
+    "filter_columns",
+    "grouping_columns",
+)
+
+
+def _compact_invalid_context(rec: Evidence) -> tuple[dict[str, Any], tuple[tuple[str, Any], ...]]:
+    """Project only bounded safe structural context (recognized method, trusted column/grouping names)."""
+    raw_ctx = rec.invalid_context
+    if not raw_ctx:
+        return {}, ()
+    projected: dict[str, Any] = {}
+    key_parts: list[tuple[str, Any]] = []
+    for field_name in _SAFE_INVALID_CONTEXT_FIELDS:
+        val = raw_ctx.get(field_name)
+        if val is None:
+            continue
+        if isinstance(val, (tuple, list)):
+            cols = tuple(val)
+            if cols:
+                projected[field_name] = list(cols)
+                key_parts.append((field_name, cols))
+        else:
+            projected[field_name] = val
+            key_parts.append((field_name, val))
+    return projected, tuple(key_parts)
+
+
+def _sanitize_invalid_table_and_reason(
+    rec: Evidence,
+    trusted_tables: set[str],
+) -> tuple[str | None, str | None]:
+    """Never echo an unknown/untrusted table name in measurement_audit.invalid_attempts or its reason."""
+    raw_table = rec.table
+    reason = rec.reason
+    if raw_table is None:
+        return None, reason
+    if raw_table in trusted_tables:
+        return raw_table, reason
+    if reason is not None and raw_table:
+        reason = reason.replace(f"Table {raw_table!r}", "Requested table")
+        reason = reason.replace(repr(raw_table), "<unknown_table>")
+        reason = reason.replace(raw_table, "<unknown_table>")
+    return None, reason
+
+
+def _build_measurement_audit(
+    attempt: Attempt,
+    cited_ids: set[str],
+    cited_specs: set[tuple[str, str | None]],
+    profiles: Mapping[str, Any],
+) -> tuple[dict[str, Any], Counter[str]]:
+    """Build a compact, mission-wide non-blocking audit of uncited, failed/undefined, and invalid measurements."""
+    current_attempt_num = len(attempt.evidence_history) + 1
+    current_records = attempt.evidence.records
+    python_statuses: Counter[str] = Counter()
+    trusted_tables: set[str] = (
+        set(attempt.evidence.source_fingerprints)
+        | set(attempt.evidence.populations)
+        | set(profiles)
+    )
+    for snap in attempt.evidence_history:
+        trusted_tables.update(snap.source_fingerprints)
+
+    # Map each canonical evidence identity to its earliest attempt number so cloned ledgers
+    # (e.g., targeted prose revisions) never double-count measurements or misattribute attempts.
+    origin_attempt_by_ident: dict[tuple[str | None, str], int] = {}
+    for snap in attempt.evidence_history:
+        for key, rec in snap.records.items():
+            ident = (rec.attempt_id or snap.attempt_id, key)
+            origin_attempt_by_ident.setdefault(ident, snap.attempt_number)
+
+    seen_idents: set[tuple[str | None, str]] = set()
+    uncited_computed: list[dict[str, Any]] = []
+    uncited_computed_by_spec: dict[tuple[str, str | None], dict[str, Any]] = {}
+    failed_or_undefined_by_key: dict[tuple[Any, ...], dict[str, Any]] = {}
+    invalid_by_key: dict[tuple[str | None, tuple[tuple[str, Any], ...], str | None], dict[str, Any]] = {}
+
+    expected_current_uncited_meas = 0
+    accounted_current_meas = 0
+
+    def record_attempt_num(entry: dict[str, Any], num: int, *, field: str = "attempts") -> None:
+        attempts = entry.setdefault(field, [])
+        if num not in attempts:
+            attempts.append(num)
+
+    # 1. Scan current attempt records first so current evidence_ids take precedence.
+    for key, rec in current_records.items():
+        ident = (rec.attempt_id or attempt.evidence.attempt_id, key)
+        seen_idents.add(ident)
+        if key in cited_ids:
+            continue
+        if rec.source == "python":
+            python_statuses[rec.status] += 1
+            continue
+        if _is_redundant_profiler_record(rec, profiles):
+            continue
+        if rec.source == "measurement":
+            expected_current_uncited_meas += 1
+        rec_attempt = origin_attempt_by_ident.get(ident, current_attempt_num)
+        if rec.status == "computed":
+            spec_fp = (rec.spec.model_dump_json(), rec.fingerprint) if rec.spec is not None else None
+            if spec_fp is not None and spec_fp in uncited_computed_by_spec:
+                existing = uncited_computed_by_spec[spec_fp]
+                existing["_count"] += 1
+                record_attempt_num(existing, rec_attempt, field="_attempts")
+            else:
+                entry = _project_uncited_record(key, rec)
+                entry["_count"] = 1
+                entry["_attempts"] = [rec_attempt]
+                uncited_computed.append(entry)
+                if spec_fp is not None:
+                    uncited_computed_by_spec[spec_fp] = entry
+            if rec.source == "measurement":
+                accounted_current_meas += 1
+        elif rec.status in {"failed", "undefined"}:
+            spec_json = rec.spec.model_dump_json() if rec.spec is not None else None
+            dedup = (rec.source, rec.status, spec_json, rec.table, rec.reason, rec.fingerprint)
+            existing = failed_or_undefined_by_key.get(dedup)
+            if existing is None:
+                entry = _project_uncited_record(key, rec)
+                entry["attempts"] = [rec_attempt]
+                entry["_count"] = 1
+                entry["_in_current"] = True
+                if spec_json is not None and (spec_json, rec.fingerprint) in cited_specs:
+                    entry["also_computed_and_cited"] = True
+                failed_or_undefined_by_key[dedup] = entry
+            else:
+                existing["_count"] += 1
+                record_attempt_num(existing, rec_attempt)
+            if rec.source == "measurement":
+                accounted_current_meas += 1
+        elif rec.status == "invalid":
+            ctx_fields, ctx_key = _compact_invalid_context(rec)
+            audit_table, audit_reason = _sanitize_invalid_table_and_reason(rec, trusted_tables)
+            inv_key = (audit_table, ctx_key, audit_reason)
+            existing = invalid_by_key.get(inv_key)
+            if existing is None:
+                invalid_by_key[inv_key] = {
+                    "table": audit_table,
+                    **ctx_fields,
+                    "reason": audit_reason,
+                    "count": 1,
+                    "attempts": [rec_attempt],
+                    "_in_current": True,
+                }
+            else:
+                existing["count"] += 1
+                record_attempt_num(existing, rec_attempt)
+            if rec.source == "measurement":
+                accounted_current_meas += 1
+
+    if accounted_current_meas != expected_current_uncited_meas:
+        raise ValueError("Uncited measurement audit disagrees with the canonical evidence ledger.")
+
+    # 2. Fold in prior attempts from immutable evidence_history, skipping already-seen evidence
+    #    identities (from cloned ledgers in targeted revisions) while preserving genuinely repeated calls.
+    prior_uncited_by_spec: dict[tuple[str, str | None], dict[str, Any]] = {}
+    for snap in attempt.evidence_history:
+        for key, rec in snap.records.items():
+            ident = (rec.attempt_id or snap.attempt_id, key)
+            if ident in seen_idents:
+                continue
+            seen_idents.add(ident)
+            if rec.source != "measurement":
+                continue
+            rec_attempt = origin_attempt_by_ident.get(ident, snap.attempt_number)
+            if rec.status == "computed" and rec.spec is not None:
+                spec_fp = (rec.spec.model_dump_json(), rec.fingerprint)
+                if spec_fp in cited_specs:
+                    continue
+                if spec_fp in uncited_computed_by_spec:
+                    existing = uncited_computed_by_spec[spec_fp]
+                    existing["_count"] += 1
+                    record_attempt_num(existing, rec_attempt, field="_attempts")
+                    continue
+                existing = prior_uncited_by_spec.get(spec_fp)
+                if existing is None:
+                    entry = _project_uncited_record(key, rec)
+                    entry["prior_only"] = True
+                    entry["_count"] = 1
+                    entry["_attempts"] = [rec_attempt]
+                    prior_uncited_by_spec[spec_fp] = entry
+                else:
+                    existing["_count"] += 1
+                    record_attempt_num(existing, rec_attempt, field="_attempts")
+            elif rec.status in {"failed", "undefined"}:
+                spec_json = rec.spec.model_dump_json() if rec.spec is not None else None
+                dedup = (rec.source, rec.status, spec_json, rec.table, rec.reason, rec.fingerprint)
+                existing = failed_or_undefined_by_key.get(dedup)
+                if existing is None:
+                    entry = _project_uncited_record(key, rec)
+                    entry["attempts"] = [rec_attempt]
+                    entry["_count"] = 1
+                    entry["_in_current"] = False
+                    if spec_json is not None and (spec_json, rec.fingerprint) in cited_specs:
+                        entry["also_computed_and_cited"] = True
+                    failed_or_undefined_by_key[dedup] = entry
+                else:
+                    existing["_count"] += 1
+                    record_attempt_num(existing, rec_attempt)
+            elif rec.status == "invalid":
+                ctx_fields, ctx_key = _compact_invalid_context(rec)
+                audit_table, audit_reason = _sanitize_invalid_table_and_reason(rec, trusted_tables)
+                inv_key = (audit_table, ctx_key, audit_reason)
+                existing = invalid_by_key.get(inv_key)
+                if existing is None:
+                    invalid_by_key[inv_key] = {
+                        "table": audit_table,
+                        **ctx_fields,
+                        "reason": audit_reason,
+                        "count": 1,
+                        "attempts": [rec_attempt],
+                        "_in_current": False,
+                    }
+                else:
+                    existing["count"] += 1
+                    record_attempt_num(existing, rec_attempt)
+
+    for entry in uncited_computed:
+        count = entry.pop("_count")
+        attempts = sorted(entry.pop("_attempts"))
+        if count > 1:
+            entry["count"] = count
+        if count > 1 or len(attempts) > 1 or attempts != [current_attempt_num]:
+            entry["attempts"] = attempts
+    for entry in prior_uncited_by_spec.values():
+        entry.pop("evidence_id", None)
+        count = entry.pop("_count")
+        entry["attempts"] = sorted(entry.pop("_attempts"))
+        if count > 1:
+            entry["count"] = count
+        uncited_computed.append(entry)
+
+    failed_or_undefined: list[dict[str, Any]] = []
+    for entry in failed_or_undefined_by_key.values():
+        count = entry.pop("_count")
+        in_current = entry.pop("_in_current")
+        entry["attempts"] = sorted(entry["attempts"])
+        if count > 1:
+            entry["count"] = count
+        if not in_current:
+            entry.pop("evidence_id", None)
+            entry["prior_only"] = True
+        failed_or_undefined.append(entry)
+
+    invalid_attempts: list[dict[str, Any]] = []
+    for entry in invalid_by_key.values():
+        in_current = entry.pop("_in_current")
+        entry["attempts"] = sorted(entry["attempts"])
+        if not in_current:
+            entry["prior_only"] = True
+        invalid_attempts.append(entry)
+
+    audit: dict[str, Any] = {}
+    if uncited_computed:
+        audit["uncited_computed"] = uncited_computed
+    if failed_or_undefined:
+        audit["failed_or_undefined"] = failed_or_undefined
+    if invalid_attempts:
+        audit["invalid_attempts"] = invalid_attempts
+    return audit, python_statuses
+
+
 def critic_review_payload(
     attempt: Attempt,
     profiles: Mapping[str, Any],
@@ -666,6 +932,7 @@ def critic_review_payload(
 
     cited_claims: list[dict[str, Any]] = []
     cited_ids: set[str] = set()
+    cited_specs: set[tuple[str, str | None]] = set()
     compact_report: dict[str, Any] | None = None
     if report is not None:
         raw_report = canonical["report"]
@@ -677,27 +944,14 @@ def critic_review_payload(
                 raise ValueError(f"Cited claim {idx} does not correspond to computed current evidence.")
             cited_claims.append(_project_claim(idx, claim, rec))
             cited_ids.add(claim.evidence_id)
+            if rec is not None and rec.spec is not None:
+                cited_specs.add((rec.spec.model_dump_json(), rec.fingerprint))
         if len(cited_claims) != len(report.claims):
             raise ValueError("Projected cited_claims count disagrees with compiled report claims.")
 
-    uncited_evidence: list[dict[str, Any]] = []
-    python_statuses: Counter[str] = Counter()
-    expected_uncited_meas = 0
-    for key, rec in records.items():
-        if key in cited_ids:
-            continue
-        if rec.source == "python":
-            python_statuses[rec.status] += 1
-            continue
-        if _is_redundant_profiler_record(rec, profiles):
-            continue
-        if rec.source == "measurement":
-            expected_uncited_meas += 1
-        uncited_evidence.append(_project_uncited_record(key, rec))
-
-    actual_uncited_meas = sum(1 for item in uncited_evidence if item.get("source") == "measurement")
-    if actual_uncited_meas != expected_uncited_meas:
-        raise ValueError("Uncited measurement projection disagrees with the canonical evidence ledger.")
+    measurement_audit, python_statuses = _build_measurement_audit(
+        attempt, cited_ids, cited_specs, profiles,
+    )
 
     payload: dict[str, Any] = {
         "attempt": canonical["attempt"],
@@ -719,14 +973,13 @@ def critic_review_payload(
     if ranking_cues:
         payload["ranking_comparison_cues"] = ranking_cues
 
-    if uncited_evidence:
-        payload["uncited_evidence"] = uncited_evidence
+    if measurement_audit:
+        payload["measurement_audit"] = measurement_audit
     if python_statuses:
         payload["exploratory_python_calls"] = dict(sorted(python_statuses.items()))
 
     payload["selected_evidence"] = canonical["selected_evidence"]
     payload["revisions"] = canonical["revisions"]
-    payload["invalid_measurement_requests"] = canonical["invalid_measurement_requests"]
     payload["join_audits"] = canonical["join_audits"]
     payload["populations"] = canonical["populations"]
     payload["profiler"] = dict(profiles)
@@ -738,8 +991,6 @@ def critic_review_payload(
         payload["proposed_presentation"] = canonical["proposed_presentation"]
     if "presentation_preview_error" in canonical:
         payload["presentation_preview_error"] = canonical["presentation_preview_error"]
-    if "measurement_replay" in canonical:
-        payload["measurement_replay"] = canonical["measurement_replay"]
     if "revision_resolution_request" in canonical:
         payload["revision_resolution_request"] = canonical["revision_resolution_request"]
     if "evidence_checks" in canonical:

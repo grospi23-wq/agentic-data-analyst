@@ -659,18 +659,18 @@ class AnalystDraft(BaseModel):
     unsupported_claims: list[str] = Field(
         default_factory=list,
         description=(
-            "Only genuinely unresolved CDO business obligations, failed mandatory checks, or unsupported "
-            "material claims (any non-empty entry blocks publication). Do NOT place methodological caveats "
-            "or already application-disclosed mathematical limitations (such as a permitted narrow undefined "
-            "ratio_of_sums limitation) here when obligations are otherwise answered."
+            "Only genuinely unresolved CDO business obligations or unsupported material claims "
+            "(any non-empty entry blocks publication). Do NOT place methodological caveats or "
+            "unmeasured/undefined exploratory limitations (such as an undefined ratio_of_sums group "
+            "with zero denominator) here when obligations are otherwise answered."
         ),
     )
     material_limitations: list[str] = Field(
         default_factory=list,
         description=(
             "Methodological caveats, missingness/coverage scope, non-causal framing, and disclosures of "
-            "permitted mathematical limitations (such as an undefined ratio group with zero denominator) "
-            "that bound interpretation without leaving an obligation unresolved."
+            "material unmeasured or undefined exploratory limitations (such as an undefined ratio group "
+            "with zero denominator) that bound interpretation without leaving an obligation unresolved."
         ),
     )
     validation_notes: list[str]

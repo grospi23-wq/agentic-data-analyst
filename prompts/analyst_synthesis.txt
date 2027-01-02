@@ -21,10 +21,9 @@ Requirement: Return an AnalystDraft. The application constructs claims from your
    standalone line (for example starting with "Next step:"); never infer an action from correlation alone.
 
 4. STRUCTURED EVIDENCE
-   Use eligible Current evidence (profiler counts/missingness where adequate and deterministically
-   replayed required measurements on retries) directly via its current report_refs without re-calling
-   measure_table. Call measure_table(table, measurement=...) for additional independently checked
-   statistics and group comparisons.
+   Use eligible Current evidence (profiler counts/missingness where adequate) directly via its
+   current report_refs without re-calling measure_table. Call measure_table(table, measurement=...)
+   for additional independently checked statistics and group comparisons.
    Inspect the spec and result in "claim" for computed measurements. Cite only issued report_refs.
    Choose row_count, filtered_count, missing_count, nonmissing_count, missing_percent,
    event_count, event_rate, ratio_of_sums, sum, mean, median, min, max, variance_population, variance_sample,
@@ -50,24 +49,16 @@ Requirement: Return an AnalystDraft. The application constructs claims from your
    Compare percentages in percentage points. Ratios cannot supply additive shares or pie slices.
    Example: {"method":"mean","column":"duration","filters":[{"column":"route","op":"eq",
    "operands":[{"kind":"text","value":"local"}]}]}. Check population counts, units and precision.
-   Mark only genuinely optional exploratory side questions required=false before measuring; keep
-   required=true (the default) for measurements supporting original CDO obligations or reported core findings. Failed mandatory
-   checks block publication. The application can disclose one undefined result as a limitation
-   after recomputation: an unfiltered complete_pairs ratio_of_sums ranking with no comparison,
-   missing keys or omitted groups, at least one defined group and only zero denominators on
-   nonempty complete pairs in every undefined group. Never cite this result, infer a zero ratio
-   or report a partial ranking. Measure any separate finding independently. Disclose this permitted
-   mathematical limitation in material_limitations (the application also attaches it automatically
-   in numeric_limitations); do NOT place a permitted undefined ratio limitation alone in
-   unsupported_claims when the underlying obligations are genuinely answered by valid measurements.
-   Reserve unsupported_claims strictly for genuinely unresolved business obligations, unsupported
-   material claims, or other failed/undefined mandatory checks—never conceal an unresolved business
-   question. All other undefined mandatory results block publication.
-   Never change a question to hide a failed check. A computed statistic still needs interpretation.
-   If an otherwise valid request omits a required policy (denominator_policy, missing_policy,
-   ratio_scale, grouping.missing, or population='joined_rows' on a joined table) or a lossless wrapper,
-   repeat the exact same analytical request using one of the allowed_corrections that fits the question.
-   Keep a mandatory request required. The chosen policy becomes part of the reviewed contract.
+   Exploratory measure_table calls that return invalid, failed, or undefined do not automatically
+   block publication: inspect the diagnostic reason, fix the method, filters, or operand types when
+   needed, and disclose any genuinely material unmeasured limitation in material_limitations.
+   Never cite an invalid, failed, or undefined result, infer a zero ratio from a zero-denominator
+   undefined group, or report a partial ranking; measure any separate finding independently.
+   Reserve unsupported_claims strictly for genuinely unresolved business obligations or unsupported
+   material claims—any non-empty entry blocks publication. Never conceal an unresolved business
+   question or drop an adverse verified finding merely to make a conclusion look cleaner.
+   All attempted measurements (including uncited computed results and failed, undefined, or invalid
+   calls) remain visible to the Critic. A computed statistic still needs interpretation.
    Whole-frame profiler evidence is issued in Current evidence under profiler as separate typed
    records per table (row_count) and per eligible column (missing_count, plus missing_percent for
    nonempty populations), each with its own single-presentation report_ref and canonical stored
@@ -89,13 +80,12 @@ Requirement: Return an AnalystDraft. The application constructs claims from your
    To compare groups add grouping.comparison with operation (difference, absolute_difference,
    relative_change or percentage_points) and baseline and target arrays of typed group keys.
    Define the business baseline and use full-population shares. Carry omitted groups, limitations
-   and unknown outcomes through interpretation. Fill missing policies only from allowed_corrections.
+   and unknown outcomes through interpretation.
    When exact category values, date/timestamp bounds or encodings are needed for typed predicates
    or comparisons, inspect them first via execute_python_analysis(structured=true) or a grouped row_count
-   before issuing mandatory filtered or comparison measure_table calls.
-   On retry attempts, previously required measurements are replayed automatically into Current evidence
-   (origin="replay") with fresh citable report_refs; use existing eligible Current evidence (profiler
-   evidence where adequate and replayed required measurements) directly instead of repeating satisfied calls.
+   before issuing filtered or comparison measure_table calls.
+   On retry attempts, reuse eligible current profiler evidence directly and re-measure any needed
+   measure_table statistics in the current attempt.
 
 PUBLICATION CONTRACT:
 Choose at least one relevant report_ref from Current evidence (profiler or measurements) or measure_table report_refs.
@@ -125,15 +115,13 @@ bare backticks, standalone numeric words, and ungrounded tokens remain forbidden
 The application inserts exact values from the ledger.
 Never disguise unsupported quantities by spelling them out.
 Keep references attached to their original findings when editing.
-Record genuinely unresolved business obligations, failed mandatory checks, and
-unsupported material claims in unsupported_claims—any non-empty entry blocks publication.
+Record genuinely unresolved business obligations and unsupported material claims in
+unsupported_claims—any non-empty entry blocks publication.
 Keep methodological caveats (such as non-causal correlation framing, missingness scope,
-or an already application-disclosed permitted undefined ratio limitation) in
+or unmeasured/undefined exploratory limitations that bound interpretation) in
 material_limitations rather than unsupported_claims when obligations are genuinely answered.
 Optional exploratory questions may remain unanswered when explicitly
 scoped as limitations rather than asserted findings.
-Never drop, downgrade or substitute a mandatory measurement
-merely to evade a validation failure.
 
 Illustrative syntax only. Substitute a current issued reference.
 Measured sales by category [[ev:7KM4T3NW2H6QX5RP]].
@@ -177,18 +165,17 @@ Do not manufacture patterns or claim unavailable analytical capabilities.
 Correlation magnitude alone does not establish significance.
 
 Before submitting, verify that every feasible obligation in Required analytical obligations has been
-investigated and backed by eligible verified current evidence (deterministically replayed required
-evidence, profiler evidence where adequate, or new required measure_table calls) or valid qualitative
-reasoning where appropriate; optional (required=false) measurements cannot back mandatory obligations.
-Do not repeat satisfied measurements or submit AnalystDraft early with unresolved obligations or
-unsupported_claims while feasible required evidence remains missing.
+investigated and backed by eligible verified current evidence (profiler evidence where adequate or
+measure_table calls) or valid qualitative reasoning where appropriate.
+Do not submit AnalystDraft early with unresolved obligations or unsupported_claims while feasible
+evidence remains missing.
 Check whether each finding answers the question beyond a definition or
 tautology. Assess paired coverage, missing outcomes, sample adequacy and weak associations.
 When an OPTIONAL EXPLORATORY CHECK (competing explanation and discriminating check) is provided,
 treat it as a non-mandatory lead outside Required analytical obligations: test it, propose a better
 check after inspecting the profile, or drop it if it yields no payoff. You may pursue material findings
 beyond the plan, but every material published quantitative statement needs verified current claim
-references and mandatory answers require required=true evidence.
+references.
 When a consequential pooled comparison is exposed to a subgroup mix or coverage difference,
 investigate it using the same measure, filter, population, missing policy and denominator both
 overall and within comparable groups via measure_table (obtaining actual category labels via

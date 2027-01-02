@@ -735,7 +735,6 @@ def test_retired_selectors_do_not_affect_compilation_or_selection():
         spec=spec_m,
         result=result_m,
         fingerprint=ledger.source_fingerprints["Sales"],
-        required=True,
         attempt_id=ledger.attempt_id,
     )
     key = f"{ev.key_prefix()}1"

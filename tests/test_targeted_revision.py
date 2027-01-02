@@ -37,10 +37,10 @@ def answer(request):
     }
 
 
-async def group_ratio(deps, *, required=True, scale="percent"):
+async def group_ratio(deps, *, scale="percent"):
     return await measure(SimpleNamespace(deps=deps), "ratio_of_sums", table="Sales",
                          numerator_column="cost", denominator_column="amount", ratio_scale=scale,
-                         missing_policy="complete_pairs", required=required,
+                         missing_policy="complete_pairs",
                          grouping={"columns": ["team"], "missing": "exclude"})
 
 
@@ -51,10 +51,7 @@ def zero_group(sources):
     return sources
 
 
-async def test_revalidated_limitation_survives_correction_review_and_publication(runtime, zero_group, monkeypatch):
-    calculate = Mock(wraps=validation.calculate)
-    monkeypatch.setattr(validation, "calculate", calculate)
-
+async def test_undefined_ratio_is_surfaced_to_critic_and_digest_binds_obligations(runtime, zero_group):
     async def analyst(prompt, *, deps):
         await group_ratio(deps)
         return literal_draft(prompt, deps=deps)
@@ -67,17 +64,14 @@ async def test_revalidated_limitation_survives_correction_review_and_publication
     result = await run_route("csv", zero_group)
     assert result["presentation_status"] == "generated", result["reason"]
     assert runtime.correction.await_count == runtime.critic.await_count == 1
-    assert [c.args[0].method for c in calculate.call_args_list].count("ratio_of_sums") == 2
     payload = json.loads(runtime.critic.await_args.args[0])
     strategy = runtime.single.return_value.output
     assert payload["primary_questions"] == strategy.primary_questions
     assert payload["business_hypothesis"] == strategy.business_hypothesis
+    undef_entries = payload["measurement_audit"]["failed_or_undefined"]
+    assert len(undef_entries) == 1 and undef_entries[0]["status"] == "undefined"
+    assert "ranking the full population is unavailable" in undef_entries[0]["limitation"]
     attempt = runtime.validate.call_args.args[0]
-    note, = attempt.evidence.ratio_limitations()
-    assert payload["report"]["numeric_limitations"].count(note) == result["narrative"].count(note) == 1
-    text = " ".join(shape.text for slide in Presentation(result["pptx_path"]).slides
-                    for shape in slide.shapes if shape.has_text_frame)
-    assert text.count("full group ranking is unavailable") == 1
     for field, changed in (("primary_questions", ("Changed?",)), ("business_hypothesis", "Changed."),
                            ("cross_sheet_hypothesis", "Changed.")):
         original = getattr(attempt, field)
@@ -85,23 +79,24 @@ async def test_revalidated_limitation_survives_correction_review_and_publication
         assert attempt.paired_decision() is None and attempt.publication_blocker()
         setattr(attempt, field, original)
     assert attempt.publication_blocker() is None
-    attempt.report.numeric_limitations.remove(note)
+    attempt.report.numeric_limitations.append("Tampered limitation.")
     assert attempt.structural_blocker() and attempt.paired_decision() is None
 
 
-@pytest.mark.parametrize("retry", ["repeat", "omit", "optional", "other_scale", "unsupported", "rejected"])
-async def test_disclosure_never_waives_a_question_or_subsequent_measurement(retry, runtime, zero_group):
+@pytest.mark.parametrize("retry", ["omit", "unsupported", "rejected"])
+async def test_undefined_ratio_never_waives_unsupported_claims_or_critic_rejection(retry, runtime, zero_group):
     async def analyst(prompt, *, deps):
-        first = runtime.analyst.await_count == 1
-        if first or retry != "omit":
-            await group_ratio(deps, required=first or retry != "optional",
-                              scale="ratio" if not first and retry == "other_scale" else "percent")
+        if runtime.analyst.await_count == 1:
+            await group_ratio(deps)
         draft = draft_for(evidence_ref(row_key(deps)))
         if retry == "unsupported":
             draft.unsupported_claims = ["The primary question remains unresolved."]
         return SimpleNamespace(output=draft)
 
+    critic_payloads = []
+
     def critic(prompt):
+        critic_payloads.append(json.loads(prompt))
         approved = runtime.critic.await_count > 1 and retry != "rejected"
         decision = runtime.critic.return_value.output.model_copy(update={"approved": approved})
         return SimpleNamespace(output=decision)
@@ -110,35 +105,12 @@ async def test_disclosure_never_waives_a_question_or_subsequent_measurement(retr
     runtime.critic.side_effect = critic
     result = await run_route("csv", zero_group)
     runtime.correction.assert_not_called()
-    # Deterministic replay recomputes Attempt 1's mandatory zero-denominator ratio and preserves its
-    # mandatory disclosure on Attempt 2; unresolved questions (unsupported) and Critic rejections still block.
-    replayed_disclosed = retry in {"repeat", "omit", "optional", "other_scale"}
-    assert bool(result["pptx_path"]) == replayed_disclosed, result["reason"]
-    assert runtime.critic.await_count == {"unsupported": 0, "rejected": 4}.get(retry, 2)
-    if replayed_disclosed:
-        assert "full group ranking is unavailable" in result["narrative"]
-        assert result["measurement_replay"][0]["undefined"] == 1
-        # Without the replayed mandatory percent ratio in the ledger, check_claims still rejects omission/downgrade/swap.
-        if retry != "repeat":
-            ctx_direct = context(pd.read_csv(zero_group["csv"]), "Sales")
-            if retry == "optional":
-                await group_ratio(ctx_direct.deps, required=False, scale="percent")
-            elif retry == "other_scale":
-                await group_ratio(ctx_direct.deps, required=True, scale="ratio")
-            ok = await measure(ctx_direct, "row_count", table="Sales")
-            attempt_final = runtime.validate.call_args.args[0]
-            percent_metric = next(
-                r.metric() for r in attempt_final.evidence.records.values()
-                if r.source == "measurement" and r.spec and r.spec.method == "ratio_of_sums" and r.spec.ratio_scale == "percent"
-            )
-            direct_issues = validation.check_claims(
-                compile_report(draft_for(ok["report_refs"][0]), ctx_direct.deps.evidence),
-                ctx_direct.deps.evidence, ctx_direct.frames, {percent_metric},
-            )
-            assert any(
-                issue.startswith("Missing required measurement") and "ratio of sums" in issue and "percent" in issue
-                for issue in direct_issues
-            )
+    assert bool(result["pptx_path"]) == (retry == "omit"), result["reason"]
+    assert runtime.critic.await_count == {"unsupported": 0, "rejected": 4, "omit": 2}[retry]
+    if retry == "omit":
+        # Even when Attempt 2 omits the undefined ratio call, Critic still sees it in measurement_audit.
+        prior_undef = critic_payloads[1]["measurement_audit"]["failed_or_undefined"]
+        assert len(prior_undef) == 1 and prior_undef[0]["prior_only"] is True and prior_undef[0]["attempts"] == [1]
 
 
 @pytest.mark.parametrize("outcome", ["success", "invalid_output", "tool", "rate_limit", "server", "timeout"])
@@ -267,33 +239,12 @@ async def test_only_authorized_correction_is_accepted(bad):
     assert draft.model_dump_json() == baseline
 
 
-@pytest.mark.parametrize(
-    "failure",
-    ["unfixed", "unsupported", "missing_profile", "invalid", "undefined", "absent_column", "failed"],
-)
-async def test_no_review_or_repair_loop_for_unpublishable_candidates(failure, sources, runtime, monkeypatch):
-    if failure == "failed":
-        real_calculate = agents.calculate
-        monkeypatch.setattr(
-            agents, "calculate",
-            lambda spec, frm, audit=None: (_ for _ in ()).throw(ValueError("Transient compute failure."))
-            if spec.method == "sum" and spec.column == "amount" else real_calculate(spec, frm, audit),
-        )
-
+@pytest.mark.parametrize("failure", ["unfixed", "unsupported", "missing_profile"])
+async def test_no_review_or_repair_loop_for_unpublishable_candidates(failure, sources, runtime):
     async def analyst(prompt, *, deps):
         draft = literal_draft(prompt, deps=deps).output
-        ctx = SimpleNamespace(deps=deps)
         if failure == "unsupported":
             draft.unsupported_claims = ["Open required question."]
-        elif failure == "invalid":
-            await measure(ctx, "event_rate", table="Sales")
-        elif failure == "undefined":
-            await measure(ctx, "mean", table="Sales", column="amount",
-                          filters=[{"column": "amount", "op": "is_missing"}])
-        elif failure == "absent_column":
-            await measure(ctx, "sum", table="Sales", column="absent")
-        elif failure == "failed":
-            await measure(ctx, "sum", table="Sales", column="amount")
         return SimpleNamespace(output=draft)
 
     if failure == "missing_profile":
@@ -308,7 +259,7 @@ async def test_no_review_or_repair_loop_for_unpublishable_candidates(failure, so
     runtime.analyst.side_effect = analyst
     runtime.correction.side_effect = ineffective
     result = await run_route("multi", sources)
-    expected_attempts = {"missing_profile": 0, "invalid": 1, "undefined": 1, "absent_column": 1}.get(failure, 4)
+    expected_attempts = 0 if failure == "missing_profile" else 4
     assert runtime.analyst.await_count == expected_attempts
     assert runtime.correction.await_count == (4 if failure == "unfixed" else 0)
     assert runtime.validate.call_count == (8 if failure == "unfixed" else expected_attempts)

@@ -15,7 +15,7 @@ from decimal import Decimal
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
-from typing import Callable, Dict, Literal, Optional, Any, Mapping, Sequence
+from typing import Callable, Dict, Literal, Optional, Any, Mapping, get_args
 
 import numpy as np
 import pandas as pd
@@ -35,9 +35,9 @@ from schema import (
     MultiSheetStrategy,
 )
 from memory_schema import AnalystMemoryStore
-from lib.validation import Evidence, EvidenceLedger, ReplayFailureKind, ReplayTarget, _safe_spec_label
+from lib.validation import Evidence, EvidenceLedger
 from lib.report_compiler import report_refs
-from lib.measurements import MeasurementError, MeasurementOptions, MeasurementSpec, calculate, count_and_population
+from lib.measurements import MeasurementError, MeasurementOptions, MeasurementSpec, Method, calculate, count_and_population
 from lib.frame_integrity import frame_digest
 from lib.joins import JoinAudit
 from pydantic import JsonValue, ValidationError
@@ -380,134 +380,51 @@ def _validation_summary(exc: ValidationError) -> str:
     return "; ".join(parts) or "Invalid measurement contract."
 
 
-def _normalize_operand(item: Any) -> Any:
-    """Losslessly normalize native JSON scalar values when Operand.kind is already explicitly declared."""
-    if not isinstance(item, dict) or "kind" not in item or "value" not in item:
-        return item
-    kind, value = item["kind"], item["value"]
-    if not isinstance(kind, str):
-        return item
-    if kind in {"integer", "decimal"} and isinstance(value, int) and not isinstance(value, bool):
-        return {**item, "value": str(value)}
-    if kind == "boolean":
-        if isinstance(value, bool):
-            return {**item, "value": "true" if value else "false"}
-        if isinstance(value, str) and value in {"True", "False", "TRUE", "FALSE"}:
-            return {**item, "value": value.lower()}
-    if kind == "float" and not isinstance(value, bool):
-        if isinstance(value, int):
-            try:
-                number = float(value)
-            except OverflowError:
-                return item
-            if math.isfinite(number) and int(number) == value:
-                return {**item, "value": repr(number) if number else "0.0"}
-        elif isinstance(value, float) and math.isfinite(value):
-            return {**item, "value": repr(value) if value else "0.0"}
-    return item
+_RECOGNIZED_METHODS = frozenset(get_args(Method))
 
 
-_PREDICATE_OP_ALIASES: Mapping[str, str] = MappingProxyType({
-    "equals": "eq",
-    "==": "eq",
-    "=": "eq",
-    "!=": "ne",
-    "<>": "ne",
-    "<": "lt",
-    "<=": "le",
-    ">": "gt",
-    ">=": "ge",
-})
+def _safe_invalid_context(raw: Any, source: MeasurementSource | None) -> Mapping[str, Any] | None:
+    """Extract only allowlisted structural context (recognized method and trusted schema column names)."""
+    if not isinstance(raw, dict):
+        return None
+    ctx: dict[str, Any] = {}
+    method = raw.get("method")
+    if isinstance(method, str) and method in _RECOGNIZED_METHODS:
+        ctx["method"] = method
+    trusted_cols = {str(col) for col in source.frame.columns} if source is not None else set()
 
+    def trusted_col(val: Any) -> str | None:
+        return val if isinstance(val, str) and val in trusted_cols else None
 
-def _normalize_predicate(item: Any) -> Any:
-    if not isinstance(item, dict):
-        return item
-    updated = item
-    op = item.get("op")
-    if isinstance(op, str) and op in _PREDICATE_OP_ALIASES:
-        updated = {**updated, "op": _PREDICATE_OP_ALIASES[op]}
-    operands = item.get("operands")
-    if isinstance(operands, dict):
-        updated = {**updated, "operands": [_normalize_operand(operands)]}
-    elif isinstance(operands, list):
-        normalized = [_normalize_operand(operand) for operand in operands]
-        if normalized != operands:
-            updated = {**updated, "operands": normalized}
-    return updated
-
-
-def _normalize_comparison(item: Any) -> Any:
-    if not isinstance(item, dict):
-        return item
-    updated = dict(item)
-    for side in ("baseline", "target"):
-        key = updated.get(side)
-        if isinstance(key, dict):
-            updated[side] = [_normalize_operand(key)]
-        elif isinstance(key, list):
-            updated[side] = [_normalize_operand(part) for part in key]
-    return updated
-
-
-def _request_completions(raw, table, missing_column, *, expected_population: str | None = None):
-    """Enumerate omitted policies and lossless structural wrappers with fixed analytical operands."""
-    if missing_column is not None or not isinstance(raw, dict) or raw.get("table", table) != table:
-        return ()
-    if expected_population is not None and raw.get("population") is not None and raw.get("population") != expected_population:
-        return ()
-    contract = dict(raw, table=table)
-    if expected_population is not None and raw.get("population") is None:
-        contract["population"] = expected_population
-    filters = raw.get("filters")
-    if isinstance(filters, dict):
-        contract["filters"] = [_normalize_predicate(filters)]
-    elif isinstance(filters, list):
-        normalized_filters = [_normalize_predicate(p) for p in filters]
-        if normalized_filters != filters:
-            contract["filters"] = normalized_filters
+    for field_name in ("column", "second_column", "numerator_column", "denominator_column"):
+        col = trusted_col(raw.get(field_name))
+        if col is not None:
+            ctx[field_name] = col
     event = raw.get("event")
     if isinstance(event, dict):
-        normalized_event = _normalize_predicate(event)
-        if normalized_event != event:
-            contract["event"] = normalized_event
+        ev_col = trusted_col(event.get("column"))
+        if ev_col is not None:
+            ctx["event_column"] = ev_col
+    filters = raw.get("filters")
+    if isinstance(filters, (list, tuple)):
+        fcols = tuple(dict.fromkeys(
+            col for item in filters
+            if isinstance(item, dict) and (col := trusted_col(item.get("column"))) is not None
+        ))
+        if fcols:
+            ctx["filter_columns"] = fcols
     grouping = raw.get("grouping")
-    if isinstance(grouping, dict):
-        updated_grouping = dict(grouping)
-        if isinstance(updated_grouping.get("columns"), str):
-            updated_grouping["columns"] = [updated_grouping["columns"]]
-        if isinstance(updated_grouping.get("comparison"), dict):
-            updated_grouping["comparison"] = _normalize_comparison(updated_grouping["comparison"])
-        if updated_grouping != grouping:
-            grouping = updated_grouping
-            contract["grouping"] = grouping
-    candidates = [contract]
-    if contract.get("method") == "event_rate" and contract.get("denominator_policy") is None:
-        candidates = [dict(c, denominator_policy=p) for c in candidates for p in ("known", "all_eligible")]
-    if contract.get("method") == "ratio_of_sums" and contract.get("missing_policy") is None:
-        candidates = [dict(c, missing_policy=p) for c in candidates for p in ("complete_pairs", "all_eligible")]
-    if contract.get("method") == "ratio_of_sums" and contract.get("ratio_scale") is None:
-        candidates = [dict(c, ratio_scale=s) for c in candidates for s in ("ratio", "percent")]
-    if isinstance(grouping, dict) and grouping.get("missing") is None:
-        candidates = [dict(c, grouping=dict(grouping, missing=p)) for c in candidates for p in ("include", "exclude")]
-    if len(candidates) == 1 and contract == dict(raw, table=table):
-        return ()
-    valid: list[MeasurementSpec] = []
-    seen: set[MeasurementSpec] = set()
-    for candidate in candidates:
-        try:
-            spec = MeasurementSpec.model_validate(candidate)
-        except ValidationError:
-            continue
-        if expected_population is not None and spec.population != expected_population:
-            continue
-        if spec not in seen:
-            seen.add(spec)
-            valid.append(spec)
-    return tuple(valid)
+    if isinstance(grouping, dict) and isinstance(grouping.get("columns"), (list, tuple)):
+        gcols = tuple(dict.fromkeys(
+            col for item in grouping["columns"]
+            if (col := trusted_col(item)) is not None
+        ))
+        if gcols:
+            ctx["grouping_columns"] = gcols
+    return MappingProxyType(ctx) if ctx else None
 
 
-def _measure_scalar(deps, table, missing_column, measurement, required):
+def _measure_scalar(deps, table, missing_column, measurement):
     raw = (
         measurement.model_dump(mode="json", exclude_unset=True)
         if isinstance(measurement, MeasurementOptions)
@@ -525,16 +442,9 @@ def _measure_scalar(deps, table, missing_column, measurement, required):
         spec = MeasurementSpec.model_validate({**raw, "table": table})
     except (ValidationError, MeasurementError) as exc:
         token = hashlib.sha256(json.dumps([table, missing_column, raw], sort_keys=True).encode()).hexdigest()
-        options = (
-            _request_completions(raw, table, missing_column, expected_population=expected_population)
-            if source is not None
-            else ()
-        )
         detail = _validation_summary(exc) if isinstance(exc, ValidationError) else str(exc)
-        if options:
-            reason = f"{detail} Repeat the same analytical request using one of the allowed corrections."
-        elif source is None:
-            reason = f"Table {table!r} is unavailable in reconciled measurement frames. {detail}"
+        if source is None:
+            reason = f"Requested table is unavailable in reconciled measurement frames. {detail}"
         elif (
             isinstance(raw, dict)
             and raw.get("population") is not None
@@ -544,8 +454,15 @@ def _measure_scalar(deps, table, missing_column, measurement, required):
             reason = f"Measurement grain differs from table {table!r}; expected population={expected_population}. {detail}"
         else:
             reason = f"Invalid measurement contract: {detail}"
-        return Evidence("measurement", "invalid", table, required=required, invalid_key="invalid/" + token,
-                        repair_options=options, reason=reason, origin="tool")
+        return Evidence(
+            "measurement",
+            "invalid",
+            table if source is not None else None,
+            invalid_key="invalid/" + token,
+            invalid_context=_safe_invalid_context(raw, source),
+            reason=reason,
+            origin="tool",
+        )
     try:
         if (source is None or len(source.frame) != source.expected_rows
                 or frame_digest(source.frame) != source.fingerprint):
@@ -553,232 +470,15 @@ def _measure_scalar(deps, table, missing_column, measurement, required):
         result = calculate(spec, source.frame, source.audit)
     except (MeasurementError, ArithmeticError, TypeError, ValueError) as exc:
         reason = str(exc) if isinstance(exc, MeasurementError) else "The measurement could not be computed safely."
-        return Evidence("measurement", "failed", table, spec=spec, required=required, reason=reason, origin="tool")
+        return Evidence("measurement", "failed", table, spec=spec, reason=reason, origin="tool")
     return Evidence("measurement", "computed" if result.defined else "undefined",
                     table, spec=spec, result=result, fingerprint=source.fingerprint,
-                    required=required, reason=result.limitation, origin="tool")
-
-
-def _replay_one_measurement(
-    deps: AnalystDeps,
-    target: ReplayTarget,
-) -> tuple[Evidence, ReplayFailureKind | None, MeasurementSpec | None]:
-    """Deterministically recompute one required measurement against trusted source frames
-    bound to the target's historical source fingerprint."""
-    try:
-        spec = MeasurementSpec.model_validate_json(target.spec_json)
-    except (ValidationError, ValueError):
-        return (
-            Evidence(
-                "measurement", "failed", required=True,
-                reason="Invalid measurement specification for replay.",
-                origin="replay", legacy_count=target.legacy,
-                replay_failure_kind="malformed_spec",
-            ),
-            "malformed_spec",
-            None,
-        )
-    if target.legacy and (spec.grouping is not None or spec.filters or spec.method not in {"row_count", "missing_count"}):
-        return (
-            Evidence(
-                "measurement", "failed", spec.table, spec=spec, required=True,
-                reason="Invalid legacy count specification for replay.",
-                origin="replay", legacy_count=True,
-                replay_failure_kind="malformed_spec",
-            ),
-            "malformed_spec",
-            spec,
-        )
-    if not target.source_fingerprint:
-        return (
-            Evidence(
-                "measurement", "failed", spec.table, spec=spec, fingerprint=None, required=True,
-                reason="Historical source provenance is missing for replay.",
-                origin="replay", legacy_count=target.legacy,
-                replay_failure_kind="source_incompatible",
-            ),
-            "source_incompatible",
-            spec,
-        )
-    source = deps.measurement_sources.get(spec.table)
-    if (source is None or len(source.frame) != source.expected_rows
-            or frame_digest(source.frame) != source.fingerprint):
-        return (
-            Evidence(
-                "measurement", "failed", spec.table, spec=spec, fingerprint=target.source_fingerprint, required=True,
-                reason="A reconciled measurement frame is unavailable or changed.",
-                origin="replay", legacy_count=target.legacy,
-                replay_failure_kind="source_incompatible",
-            ),
-            "source_incompatible",
-            spec,
-        )
-    if source.fingerprint != target.source_fingerprint:
-        return (
-            Evidence(
-                "measurement", "failed", spec.table, spec=spec, fingerprint=target.source_fingerprint, required=True,
-                reason="Source fingerprint differs from the historical measurement provenance.",
-                origin="replay", legacy_count=target.legacy,
-                replay_failure_kind="source_incompatible",
-            ),
-            "source_incompatible",
-            spec,
-        )
-    try:
-        result = calculate(spec, source.frame, source.audit)
-    except (MeasurementError, ArithmeticError, TypeError, ValueError) as exc:
-        reason = str(exc) if isinstance(exc, MeasurementError) else "The measurement could not be computed safely."
-        return (
-            Evidence(
-                "measurement", "failed", spec.table, spec=spec, fingerprint=source.fingerprint, required=True,
-                reason=reason, origin="replay", legacy_count=target.legacy,
-                replay_failure_kind="calculation_failed",
-            ),
-            "calculation_failed",
-            spec,
-        )
-    record = Evidence(
-        "measurement", "computed" if result.defined else "undefined",
-        spec.table, spec=spec, result=result, fingerprint=source.fingerprint,
-        required=True, reason=result.limitation, origin="replay", legacy_count=target.legacy,
-    )
-    if target.legacy and record.status == "computed":
-        counts = count_and_population(record.result)
-        if counts is None:
-            record = replace(
-                record, status="failed", result=None,
-                reason="Expected a defined scalar row count.",
-                replay_failure_kind="calculation_failed",
-            )
-            return record, "calculation_failed", spec
-        numerator, denominator = counts
-        record = replace(record, missing_column=spec.column, numerator=numerator, denominator=denominator)
-    return record, None, spec
-
-
-def replay_required_measurements(
-    deps: AnalystDeps,
-    ledger: EvidenceLedger,
-    targets: Sequence[ReplayTarget],
-    *,
-    attempt_number: int,
-    duplicates_deduplicated: int = 0,
-) -> dict[str, Any]:
-    """Recompute previously required measurements locally into the current attempt ledger."""
-    merged: dict[tuple[str, bool, str | None], ReplayTarget] = {}
-    extra_duplicates = 0
-    for target in targets:
-        identity = target.identity_key()
-        if identity in merged:
-            extra_duplicates += 1
-            prior = merged[identity]
-            combined_ids = tuple(dict.fromkeys((*prior.historical_evidence_ids, *target.historical_evidence_ids)))
-            merged[identity] = replace(prior, historical_evidence_ids=combined_ids)
-        else:
-            merged[identity] = target
-    unique_targets = sorted(
-        merged.values(),
-        key=lambda item: (item.spec_json, item.legacy, item.source_fingerprint or ""),
-    )
-
-    computed = undefined = failed = 0
-    source_incompatible = malformed_specs = calculation_failed = 0
-    entries: list[dict[str, Any]] = []
-    replay_linkage: dict[str, str] = {}
-    entry_by_typed_spec: dict[str, dict[str, Any]] = {}
-
-    for target in unique_targets:
-        record, _, spec = _replay_one_measurement(deps, target)
-        key = ledger.add(record)
-        issued = ledger.records[key]
-        failure_kind = issued.replay_failure_kind
-        if issued.status == "computed":
-            computed += 1
-        elif issued.status == "undefined":
-            undefined += 1
-        else:
-            failed += 1
-        if failure_kind == "source_incompatible":
-            source_incompatible += 1
-        elif failure_kind == "malformed_spec":
-            malformed_specs += 1
-        elif failure_kind == "calculation_failed":
-            calculation_failed += 1
-        for hist_id in target.historical_evidence_ids:
-            replay_linkage[hist_id] = key
-        entry = {
-            "evidence_id": key,
-            "report_refs": report_refs(key, issued),
-            "status": issued.status,
-            "origin": issued.origin,
-            "presentation": "legacy" if target.legacy else "typed",
-            "table": issued.table,
-            "method": spec.method if spec is not None else None,
-            "label": _safe_spec_label(spec) if spec is not None else "required measurement",
-            "source_compatible": failure_kind != "source_incompatible",
-            "failure_kind": failure_kind,
-            "historical_evidence_ids": list(target.historical_evidence_ids),
-            "reason": issued.reason,
-        }
-        entries.append(entry)
-        if not target.legacy and spec is not None and target.spec_json not in entry_by_typed_spec:
-            entry_by_typed_spec[target.spec_json] = entry
-
-    correction_provenance: dict[str, dict[str, Any]] = {}
-    for orig_key, req in ledger.invalid_requests.items():
-        if (req.original.required and req.corrected_by is not None
-                and req.corrected_spec is not None
-                and req.corrected_spec in req.original.repair_options):
-            spec_json = req.corrected_spec.model_dump_json()
-            matched = entry_by_typed_spec.get(spec_json)
-            if matched is not None:
-                correction_provenance[orig_key] = {
-                    "original_corrected_by": req.corrected_by,
-                    "historical_evidence_ids": list(matched["historical_evidence_ids"]),
-                    "current_evidence_id": matched["evidence_id"],
-                    "current_report_refs": list(matched["report_refs"]),
-                    "status": matched["status"],
-                    "label": matched["label"],
-                }
-
-    unrepaired_invalid = sum(
-        1 for req in ledger.invalid_requests.values()
-        if req.original.required and req.corrected_by is None
-    )
-    summary = {
-        "attempt": attempt_number,
-        "replayed": len(unique_targets),
-        "computed": computed,
-        "undefined": undefined,
-        "failed": failed,
-        "duplicates_deduplicated": duplicates_deduplicated + extra_duplicates,
-        "unrepaired_invalid_skipped": unrepaired_invalid,
-        "source_incompatible": source_incompatible,
-        "malformed_specs": malformed_specs,
-        "calculation_failed": calculation_failed,
-        "replay_linkage": replay_linkage,
-        "correction_provenance": correction_provenance,
-        "entries": entries,
-    }
-    logfire.info(
-        "measurement_replay",
-        attempt=attempt_number,
-        replayed=summary["replayed"],
-        computed=computed,
-        undefined=undefined,
-        failed=failed,
-        duplicates_deduplicated=summary["duplicates_deduplicated"],
-        unrepaired_invalid_skipped=unrepaired_invalid,
-        source_incompatible=source_incompatible,
-        malformed_specs=malformed_specs,
-        calculation_failed=calculation_failed,
-    )
-    return summary
+                    reason=result.limitation, origin="tool")
 
 
 @analyst_agent.tool
 async def measure_table(ctx: RunContext[AnalystDeps], table: str, missing_column: str | None = None,
-                        measurement: MeasurementOptions | JsonValue = None, required: bool = True) -> str:
+                        measurement: MeasurementOptions | JsonValue = None) -> str:
     """Measure trusted rows. Supply measurement for typed scalar statistics, correlations, ranked groups and comparisons.
     Set population='joined_rows' for joined tables and 'analytical_rows' for source tables.
     Supply string operand values matching each column type (use ISO YYYY-MM-DD for date columns and ISO timestamps
@@ -789,21 +489,19 @@ async def measure_table(ctx: RunContext[AnalystDeps], table: str, missing_column
     For ratio_of_sums specify numerator_column, denominator_column, missing_policy (complete_pairs or all_eligible)
     and ratio_scale (ratio or percent). Use rank for grouping. Both sums use identical complete pairs.
     Without it, return the legacy row or missing count with explicit :count and :percent report_refs.
-    Use existing eligible Current evidence (typed profiler row_count, missing_count, and missing_percent where
-    adequate, and deterministically replayed required measurements on retries) directly via their exact current
-    report_refs; call measure_table only for new, failed, or unrepaired measurements.
-    Use required=false only for optional exploratory questions. Cite exact strings from report_refs.
-    Inspect the spec and result in claim. The application constructs the claims for publication.
-    Failed, invalid and undefined responses return spec, result and allowed_corrections at the top level.
+    Reuse existing eligible Current evidence (typed profiler row_count, missing_count, and missing_percent where
+    adequate) directly via exact current report_refs; call measure_table for additional verified statistics.
+    Cite exact strings from report_refs. Inspect the spec and result in claim. The application constructs the
+    claims for publication. Failed, invalid and undefined responses are non-blocking and return spec, result and
+    reason at the top level.
     """
     if measurement is not None:
-        record = await asyncio.to_thread(_measure_scalar, ctx.deps, table, missing_column, measurement, required)
+        record = await asyncio.to_thread(_measure_scalar, ctx.deps, table, missing_column, measurement)
         key = ctx.deps.record(record)
         spec = record.spec.model_dump(mode="json") if record.spec else None
         result = record.result.model_dump(mode="json") if record.result else None
         response = {"evidence_id": key, "report_refs": report_refs(key, record),
                     "status": record.status, "reason": record.reason,
-                    "allowed_corrections": [s.model_dump(mode="json") for s in record.repair_options],
                     "label": record.spec.label() if record.spec else None}
         if record.status == "computed":
             # Keep the existing tool response for inspection. Compilation reads the ledger.
@@ -816,7 +514,7 @@ async def measure_table(ctx: RunContext[AnalystDeps], table: str, missing_column
     population = "joined_rows" if source and source.audit else "analytical_rows"
     options = {"method": "row_count" if missing_column is None else "missing_count",
                "population": population, "column": missing_column}
-    record = await asyncio.to_thread(_measure_scalar, ctx.deps, table, None, options, required)
+    record = await asyncio.to_thread(_measure_scalar, ctx.deps, table, None, options)
     record = replace(record, legacy_count=True)
     if record.status == "computed":
         counts = count_and_population(record.result)

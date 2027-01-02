@@ -20,7 +20,7 @@ from lib.evidence_charts import publication_chart
 from lib.joins import JoinAudit
 from lib.measurements import (
     GroupedResult, GroupRow, MeasurementError, MeasurementResult, MeasurementSpec, ScalarClaim,
-    absent_or_ambiguous_columns, calculate, count_and_population, numeric_text, plain,
+    calculate, count_and_population, numeric_text, plain,
 )
 from lib.population import Population, ROW_SCOPE, frame_digest
 from generated_modules.data_profiler import ProfilerReport
@@ -29,7 +29,6 @@ from schema import (
     CriticReport, DraftChart, DraftObligation, PlanningMode, StrategyExploration,
 )
 
-Metric = str
 REFERENCE = re.compile(r"(?<!\[)\[\[([1-9][0-9]{0,5})\]\](?!\])")
 RAW_EVIDENCE_TOKEN = re.compile(r"(?<![A-Za-z0-9_])ev:[A-Za-z0-9]{8,}(?::[A-Za-z]+)?", re.IGNORECASE)
 _ROLE_BOUND_ID = re.compile(r"\b(table|column|obligation|category)[ \t]+`([^`\r\n]+)`(?!`)", re.IGNORECASE)
@@ -253,30 +252,13 @@ def _group_key(columns: tuple[str, ...], row: GroupRow) -> str:
                      for column, key in zip(columns, row.key, strict=True))
 
 
-ReplayFailureKind = Literal["malformed_spec", "source_incompatible", "calculation_failed"]
-
-
-@dataclass(frozen=True)
-class ReplayTarget:
-    """Canonical specification, presentation mode, historical source fingerprint, and source evidence IDs."""
-    spec_json: Metric
-    legacy: bool = False
-    source_fingerprint: str | None = None
-    historical_evidence_ids: tuple[str, ...] = ()
-
-    def identity_key(self) -> tuple[Metric, bool, str | None]:
-        return (self.spec_json, self.legacy, self.source_fingerprint)
-
-
 @dataclass(frozen=True)
 class HistoricalAttemptEvidence:
     """Immutable application-owned snapshot of one prior attempt's complete evidence and review audit state."""
     attempt_number: int
     attempt_id: str
     records: Mapping[str, "Evidence"]
-    invalid_requests: Mapping[str, "InvalidRequest"]
     source_fingerprints: Mapping[str, str]
-    replay_linkage: Mapping[str, str] = field(default_factory=dict)
     original_draft_json: str | None = None
     review_digest: str | None = None
     review_decision_json: str | None = None
@@ -289,9 +271,7 @@ class HistoricalAttemptEvidence:
             "attempt_number": self.attempt_number,
             "attempt_id": self.attempt_id,
             "records": {key: rec.digest_payload() for key, rec in sorted(self.records.items())},
-            "invalid_requests": {key: req.digest_payload() for key, req in sorted(self.invalid_requests.items())},
             "source_fingerprints": dict(sorted(self.source_fingerprints.items())),
-            "replay_linkage": dict(sorted(self.replay_linkage.items())),
             "original_draft_json": self.original_draft_json,
             "review_digest": self.review_digest,
             "review_decision_json": self.review_decision_json,
@@ -304,15 +284,11 @@ class HistoricalAttemptEvidence:
         }
 
 
-def _same_measurement_outcome(left: "Evidence", right: "Evidence") -> bool:
-    return (
-        left.status == right.status
-        and left.table == right.table
-        and left.spec == right.spec
-        and left.result == right.result
-        and left.fingerprint == right.fingerprint
-        and left.reason == right.reason
-    )
+def _json_invalid_context(ctx: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        key: list(value) if isinstance(value, tuple) else value
+        for key, value in sorted(ctx.items())
+    }
 
 
 @dataclass(frozen=True)
@@ -327,14 +303,12 @@ class Evidence:
     spec: MeasurementSpec | None = None
     result: MeasurementResult | GroupedResult | None = None
     fingerprint: str | None = None
-    required: bool = True
     invalid_key: str | None = None
+    invalid_context: Mapping[str, Any] | None = None
     reason: str | None = None
     attempt_id: str | None = None
-    repair_options: tuple[MeasurementSpec, ...] = ()
-    origin: Literal["profiler", "tool", "replay"] | None = None
+    origin: Literal["profiler", "tool"] | None = None
     legacy_count: bool = False
-    replay_failure_kind: ReplayFailureKind | None = None
 
     def is_legacy_count(self) -> bool:
         return self.legacy_count or (self.source == "measurement" and self.numerator is not None)
@@ -361,17 +335,19 @@ class Evidence:
             "spec": self.spec.model_dump(mode="json") if self.spec is not None else None,
             "result": self.result.model_dump(mode="json") if self.result is not None else None,
             "fingerprint": self.fingerprint,
-            "required": self.required,
             "invalid_key": self.invalid_key,
+            "invalid_context": (
+                _json_invalid_context(self.invalid_context)
+                if self.invalid_context is not None
+                else None
+            ),
             "reason": self.reason,
             "attempt_id": self.attempt_id,
-            "repair_options": [opt.model_dump(mode="json") for opt in self.repair_options],
             "origin": self.origin,
             "legacy_count": self.legacy_count,
-            "replay_failure_kind": self.replay_failure_kind,
         }
 
-    def metric(self) -> Metric:
+    def metric(self) -> str:
         if self.spec is not None:
             return self.spec.model_dump_json()
         if self.invalid_key is not None:
@@ -381,65 +357,12 @@ class Evidence:
     def key_prefix(self) -> str:
         # Bind the cited ID to its issued request, independently of the scalar recomputation.
         request = self.spec.model_dump_json() if self.spec else self.invalid_key
-        parts: list[object] = [self.attempt_id, self.source, request, self.fingerprint, self.required]
+        parts: list[object] = [self.attempt_id, self.source, request, self.fingerprint]
         if self.is_typed_profiler():
             parts.append("profiler_v2")
         identity = json.dumps(parts)
         digest = hashlib.sha256(identity.encode()).hexdigest()
         return f"{self.attempt_id}/{digest}/"
-
-    def ratio_limitation(self) -> str | None:
-        """Candidate disclosure only. The full result still requires independent recomputation."""
-        spec, result = self.spec, self.result
-        if (self.source != "measurement" or not self.required or self.status != "undefined"
-                or spec is None or spec.method != "ratio_of_sums" or spec.filters
-                or spec.missing_policy != "complete_pairs" or spec.grouping is None
-                or spec.grouping.view != "rank" or spec.grouping.comparison is not None
-                or not isinstance(result, GroupedResult) or result.defined
-                or result.omitted_groups or result.missing_key_rows
-                or len(result.groups) != result.group_count):
-            return None
-        affected = []
-        for row in result.groups:
-            measure = row.measure
-            if measure.defined:
-                continue
-            support = measure.ratio
-            # Exact observation counts distinguish zero from rounding, cancellation and no pairs.
-            if (support is None or support.denominator_sum is None or support.numerator_sum is None
-                    or not measure.valid or support.negative_denominators
-                    or support.zero_denominators != measure.valid):
-                return None
-            affected.append(_group_key(spec.grouping.columns, row))
-        if not affected or len(affected) == result.group_count:
-            return None
-        return (f"{spec.label()}. The ratio is undefined for {' and '.join(affected)} because "
-                "every denominator on complete pairs is zero. Incomplete pairs are excluded. "
-                "The full group ranking is unavailable.")
-
-
-@dataclass(frozen=True)
-class InvalidRequest:
-    original: Evidence
-    corrected_by: str | None = None
-    corrected_spec: MeasurementSpec | None = None
-
-    def review_payload(self) -> dict:
-        return {
-            "request_key": self.original.invalid_key, "table": self.original.table,
-            "required": self.original.required, "reason": self.original.reason,
-            "allowed_corrections": [s.model_dump(mode="json") for s in self.original.repair_options],
-            "corrected_by": self.corrected_by,
-            "corrected_spec": self.corrected_spec.model_dump(mode="json") if self.corrected_spec else None,
-        }
-
-    def digest_payload(self) -> dict:
-        """Complete deterministic JSON-serializable representation for internal integrity hashing."""
-        return {
-            "original": self.original.digest_payload(),
-            "corrected_by": self.corrected_by,
-            "corrected_spec": self.corrected_spec.model_dump(mode="json") if self.corrected_spec is not None else None,
-        }
 
 
 @dataclass
@@ -450,7 +373,6 @@ class EvidenceLedger:
     populations: dict[str, Population] = field(default_factory=dict)
     records: Mapping[str, Evidence] = field(default_factory=dict)
     numeric_limitations: list[str] = field(default_factory=list)
-    invalid_requests: dict[str, InvalidRequest] = field(default_factory=dict)
 
     def join_limitations(self) -> list[str]:
         return [line for audit in self.join_audits.values() for line in audit.limitations()]
@@ -478,108 +400,25 @@ class EvidenceLedger:
         if not isinstance(self.records, dict):
             raise RuntimeError("Only the attempt's evidence writer can issue records.")
         origin = record.origin or ("profiler" if record.source == "profiler" else "tool")
-        # Never backfill a failed replay record with the current source fingerprint; preserve provenance mismatch/absence.
-        fingerprint = (
-            record.fingerprint
-            if origin == "replay" and record.status == "failed"
-            else (record.fingerprint or self.source_fingerprints.get(record.table))
-        )
+        fingerprint = record.fingerprint or self.source_fingerprints.get(record.table)
         record = replace(record, attempt_id=self.attempt_id, origin=origin, fingerprint=fingerprint)
         key = f"{record.key_prefix()}{len(self.records) + 1}"
         self.records[key] = record
-        if record.source == "measurement":
-            if record.status == "invalid":
-                self.invalid_requests[key] = InvalidRequest(record)
-            elif record.spec is not None and record.origin != "replay":
-                for original_id, request in self.invalid_requests.items():
-                    if (request.corrected_by is None and (record.required or not request.original.required)
-                            and record.spec in request.original.repair_options):
-                        self.invalid_requests[original_id] = replace(request, corrected_by=key, corrected_spec=record.spec)
         return key
-
-    def requested_measurements(self) -> set[Metric]:
-        contracts = {r.metric() for r in self.records.values()
-                     if r.source == "measurement" and r.required and r.spec is not None}
-        contracts.update(request.corrected_spec.model_dump_json() for request in self.invalid_requests.values()
-                         if request.original.required and request.corrected_spec is not None)
-        return contracts
-
-    def required_replay_targets(self) -> tuple[tuple[ReplayTarget, ...], int]:
-        """Collect deduplicated required measurement replay targets bound to historical source fingerprints."""
-        grouped: dict[tuple[Metric, bool, str | None], list[str]] = {}
-        duplicates = 0
-        for key, record in self.records.items():
-            if record.source != "measurement" or not record.required or record.spec is None:
-                continue
-            fp = record.fingerprint or self.source_fingerprints.get(record.table)
-            identity = (record.metric(), record.is_legacy_count(), fp)
-            if identity in grouped:
-                duplicates += 1
-                if key not in grouped[identity]:
-                    grouped[identity].append(key)
-            else:
-                grouped[identity] = [key]
-        for request in self.invalid_requests.values():
-            if (request.original.required and request.corrected_by is not None
-                    and request.corrected_spec is not None
-                    and request.corrected_spec in request.original.repair_options):
-                corr_rec = self.records.get(request.corrected_by)
-                fp = (
-                    corr_rec.fingerprint
-                    if corr_rec is not None and corr_rec.fingerprint is not None
-                    else request.original.fingerprint or self.source_fingerprints.get(request.corrected_spec.table)
-                )
-                identity = (request.corrected_spec.model_dump_json(), False, fp)
-                ids = grouped.setdefault(identity, [])
-                if request.corrected_by not in ids:
-                    ids.append(request.corrected_by)
-        targets = tuple(
-            ReplayTarget(
-                spec_json=spec_json,
-                legacy=legacy,
-                source_fingerprint=fp,
-                historical_evidence_ids=tuple(ids),
-            )
-            for (spec_json, legacy, fp), ids in sorted(
-                grouped.items(),
-                key=lambda item: (item[0][0], item[0][1], item[0][2] or ""),
-            )
-        )
-        return targets, duplicates
-
-    def required_records(self) -> dict[Metric, Evidence]:
-        measured: dict[Metric, Evidence] = {}
-        conflicting = set()
-        for key, record in self.records.items():
-            if (record.source != "measurement" or not record.required or record.spec is None
-                    or record.attempt_id != self.attempt_id or not key.startswith(record.key_prefix())):
-                continue
-            metric = record.metric()
-            if metric in measured and not _same_measurement_outcome(measured[metric], record):
-                conflicting.add(metric)
-            measured[metric] = record
-        # A limitation cannot discharge contradictory results for the same obligation.
-        return {m: r for m, r in measured.items() if r.status != "undefined" or m not in conflicting}
-
-    def ratio_limitations(self) -> list[str]:
-        """Derive disclosures afresh in canonical specification order on every pass."""
-        return list(dict.fromkeys(note for _, record in sorted(self.required_records().items())
-                                  if (note := record.ratio_limitation())))
-
-    def mandatory_numeric_limitations(self) -> list[str]:
-        return [*self.numeric_limitations, *self.ratio_limitations()]
 
     def catalog(self) -> dict:
         catalog = {}
         for key, item in self.records.items():
             public = vars(item).copy()
             del public["fingerprint"]
-            del public["repair_options"]  # Reviewed separately with the original request and its correction.
             del public["legacy_count"]
-            del public["replay_failure_kind"]
             for name in ("spec", "result"):
                 model = getattr(item, name)
                 public[name] = model.model_dump(mode="json") if model else None
+            if item.invalid_context is None:
+                del public["invalid_context"]
+            else:
+                public["invalid_context"] = _json_invalid_context(item.invalid_context)
             catalog[key] = public
         return catalog
 
@@ -777,21 +616,6 @@ def retry_review_context(previous: "Attempt", current: "Attempt") -> dict:
         context["report"] = {**report, "claims": compacted_claims}
 
     del context["evidence"]
-    if isinstance(context.get("measurement_replay"), dict):
-        prev_replay = context["measurement_replay"]
-        compact_prev = {
-            k: prev_replay[k]
-            for k in (
-                "attempt", "replayed", "computed", "undefined", "failed",
-                "duplicates_deduplicated", "unrepaired_invalid_skipped",
-                "source_incompatible", "malformed_specs", "calculation_failed",
-            )
-            if k in prev_replay
-        }
-        non_computed = [e for e in prev_replay.get("entries", []) if e.get("status") != "computed"]
-        if non_computed:
-            compact_prev["non_computed_entries"] = non_computed
-        context["measurement_replay"] = compact_prev
     context["historical_evidence"] = kept
     context["historical_profiler_evidence_to_current_id"] = profiler_mapping
     if profiler_ref_mapping:
@@ -805,8 +629,8 @@ def retry_review_context(previous: "Attempt", current: "Attempt") -> dict:
     context["omitted_identical_to_current"] = omitted
     context["historical_context_notice"] = (
         "Historical IDs, historical_report_refs, historical_draft_obligations refs and mapping keys are not valid for citation. "
-        "Mapping values give current profiler or replayed measurement IDs and report_refs already in Current evidence. "
-        "Cite current report_refs directly; do not repeat satisfied measurements.")
+        "Mapping values give current profiler IDs and report_refs already in Current evidence. "
+        "Cite current report_refs directly and measure any needed statistics in the current attempt.")
     return context
 
 
@@ -868,7 +692,7 @@ def _canon_evidence_record(record: Evidence) -> str:
     public = {
         k: v
         for k, v in vars(record).items()
-        if k not in {"fingerprint", "repair_options", "legacy_count", "replay_failure_kind", "attempt_id", "origin"}
+        if k not in {"fingerprint", "legacy_count", "attempt_id", "origin"}
     }
     for name in ("spec", "result"):
         model = getattr(record, name)
@@ -1647,114 +1471,22 @@ def _safe_spec_label(spec: MeasurementSpec) -> str:
     return label
 
 
-def _metric_label(metric: Metric) -> str:
-    try:
-        return _safe_spec_label(MeasurementSpec.model_validate_json(metric))
-    except ValueError:
-        return "required measurement"
-
-
-def _obligation_issue(metric: Metric, item: Evidence | None) -> str:
-    if item is None:
-        return f"Missing required measurement ({_metric_label(metric)}): repeat it in the current attempt."
-    label = _safe_spec_label(item.spec) if item.spec is not None else _metric_label(metric)
-    detail = f": {item.reason}" if item.reason else "."
-    if item.status == "failed":
-        return f"Required measurement failed ({label}){detail}"
-    if item.status == "undefined":
-        return f"Required measurement is undefined ({label}){detail}"
-    return f"Required measurement did not complete ({label}){detail}"
-
-
-UNREPAIRABLE_INVALID_ISSUE = (
-    "A required measurement request is invalid and has no matching correction; "
-    "no automatic recovery contract is available under current rules "
-    "(this does not establish analytical infeasibility)."
-)
-
-
-def _unrepairable_invalid_request(ledger: EvidenceLedger) -> bool:
-    return any(
-        request.original.required and not request.original.repair_options
-        for request in ledger.invalid_requests.values()
-    )
-
-
-def _is_immutable_absent_column_failure(
-    record: Evidence,
-    ledger: EvidenceLedger,
-    frames: dict[str, pd.DataFrame],
-) -> bool:
-    """True only when a failed mandatory measurement references absent/ambiguous columns on an intact verified frame."""
-    spec = record.spec
-    if (
-        record.status != "failed"
-        or spec is None
-        or record.table != spec.table
-        or spec.table not in frames
-        or record.fingerprint is None
-        or record.fingerprint != ledger.source_fingerprints.get(spec.table)
-    ):
-        return False
-    expected_population = "joined_rows" if spec.table in ledger.join_audits else "analytical_rows"
-    if spec.population != expected_population:
-        return False
-    try:
-        checked = MeasurementSpec.model_validate(spec.model_dump())
-    except ValueError:
-        return False
-    return bool(absent_or_ambiguous_columns(checked, frames[spec.table]))
-
-
 def immutable_blocker(
     ledger: EvidenceLedger,
     frames: dict[str, pd.DataFrame],
-    required_measurements: set[Metric],
     missing_profile: bool = False,
 ) -> str | None:
-    """Return a terminal reason when no subsequent attempt under current contracts can succeed.
-
-    Transient failed measurements remain retryable; failed mandatory measurements referencing
-    absent or ambiguous columns on an intact reconciled frame are classified as immutable.
-    Required invalid requests without repair options terminate due to a recovery-contract limitation,
-    without implying substantive infeasibility of the business question.
-    """
+    """Return a terminal reason when mission-level source or profile invariants fail."""
     if missing_profile:
         return "A requested table profile is unavailable."
     frame_issues = _reconciled_frame_issues(ledger, frames)
     if frame_issues:
         return frame_issues[0]
-    for record in ledger.records.values():
-        if (record.source == "measurement" and record.origin == "replay"
-                and record.required and record.status == "failed"):
-            if record.replay_failure_kind == "malformed_spec":
-                return record.reason or "Invalid measurement specification for replay."
-            if record.replay_failure_kind == "source_incompatible":
-                return record.reason or "Source fingerprint differs from the historical measurement provenance."
-            if (record.replay_failure_kind != "calculation_failed"
-                    or record.spec is None
-                    or record.fingerprint is None
-                    or record.fingerprint != ledger.source_fingerprints.get(record.spec.table)):
-                return record.reason or "Source fingerprint differs from the historical measurement provenance."
-    measured = ledger.required_records()
-    recomputed: dict[MeasurementSpec, MeasurementResult | GroupedResult | None] = {}
-    metrics = sorted(required_measurements | ledger.requested_measurements())
-    for metric in metrics:
-        item = measured.get(metric)
-        if (item is not None and item.status == "undefined" and item.ratio_limitation() is None
-                and _matches_recomputation(item, ledger, frames, recomputed)):
-            return _obligation_issue(metric, item)
-    if _unrepairable_invalid_request(ledger):
-        return UNREPAIRABLE_INVALID_ISSUE
-    for metric in metrics:
-        item = measured.get(metric)
-        if item is not None and _is_immutable_absent_column_failure(item, ledger, frames):
-            return _obligation_issue(metric, item)
     return None
 
 
 def check_claims(report: AnalystOutput, ledger: EvidenceLedger, frames: dict[str, pd.DataFrame],
-                 required_measurements: set[Metric], *, compiled: bool = True,
+                 *, compiled: bool = True,
                  obligations: tuple[AnalyticalObligation, ...] = ()) -> list[str]:
     """Recompute against the source frames, never against the analyst's mutable namespace."""
     issues = _reconciled_frame_issues(ledger, frames)
@@ -1826,16 +1558,6 @@ def check_claims(report: AnalystOutput, ledger: EvidenceLedger, frames: dict[str
                     issues.append(
                         f"Analytical obligation {label_id} summary cites claims absent from its claim_refs."
                     )
-                if any(
-                    (rec := ledger.records.get(report.claims[ref - 1].evidence_id)) is not None
-                    and rec.source == "measurement"
-                    and not rec.required
-                    for ref in item.claim_refs
-                ):
-                    issues.append(
-                        f"Analytical obligation {label_id} cites an optional measurement (required=false); "
-                        "measure obligation evidence with required=true."
-                    )
             if item.status == "unresolved":
                 issues.append(f"Analytical obligation {label_id} is unresolved.")
             elif item.status == "infeasible":
@@ -1844,41 +1566,10 @@ def check_claims(report: AnalystOutput, ledger: EvidenceLedger, frames: dict[str
                     "all original CDO obligations must be resolved for publication."
                 )
 
-    measured = ledger.required_records()
     recomputed: dict[MeasurementSpec, MeasurementResult | GroupedResult | None] = {}
 
-    for metric in sorted(required_measurements | ledger.requested_measurements()):
-        item = measured.get(metric)
-        if item is None:
-            issues.append(_obligation_issue(metric, None))
-            continue
-        if item.status == "failed":
-            issues.append(_obligation_issue(metric, item))
-            continue
-        if item.status != "computed" and item.ratio_limitation() is None:
-            issues.append(_obligation_issue(metric, item))
-            if item.status == "undefined" and not _matches_recomputation(item, ledger, frames, recomputed):
-                issues.append("A required scalar measurement differs from its specification or source.")
-            continue
-        if not _matches_recomputation(item, ledger, frames, recomputed):
-            issues.append("A required scalar measurement differs from its specification or source.")
-
-    if compiled and report.numeric_limitations != ledger.mandatory_numeric_limitations():
-        issues.append("Mandatory numeric limitations differ from the profile or required measurements.")
-
-    if _unrepairable_invalid_request(ledger):
-        issues.append(UNREPAIRABLE_INVALID_ISSUE)
-    if any(
-        request.original.required
-        and request.original.repair_options
-        and (
-            request.corrected_by is None
-            or request.corrected_spec is None
-            or request.corrected_spec not in request.original.repair_options
-        )
-        for request in ledger.invalid_requests.values()
-    ):
-        issues.append("A required measurement request is invalid and has no matching correction.")
+    if compiled and report.numeric_limitations != list(ledger.numeric_limitations):
+        issues.append("Mandatory numeric limitations differ from the profile.")
 
     if not compiled:
         return issues
@@ -2044,8 +1735,6 @@ class Attempt:
     revision_resolution_request: dict | None = None
     evidence_checks: list[dict] = field(default_factory=list)
     _evidence_checks_report_digest: str | None = field(default=None, repr=False, compare=False)
-    replay_summary: dict | None = None
-    replay_history: list[dict] = field(default_factory=list)
     evidence_history: tuple[HistoricalAttemptEvidence, ...] = ()
     primary_questions: tuple[str, ...] = ()
     business_hypothesis: str = ""
@@ -2082,11 +1771,6 @@ class Attempt:
 
     def snapshot_evidence(self, attempt_number: int) -> HistoricalAttemptEvidence:
         """Capture an immutable snapshot of this attempt's complete evidence and review audit state."""
-        linkage = (
-            dict(self.replay_summary.get("replay_linkage", {}))
-            if self.replay_summary is not None
-            else {}
-        )
         original_draft_json = (
             self.original_draft.model_dump_json()
             if self.original_draft is not None
@@ -2103,9 +1787,7 @@ class Attempt:
             attempt_number=attempt_number,
             attempt_id=self.evidence.attempt_id,
             records=MappingProxyType(dict(self.evidence.records)),
-            invalid_requests=MappingProxyType(dict(self.evidence.invalid_requests)),
             source_fingerprints=MappingProxyType(dict(self.evidence.source_fingerprints)),
-            replay_linkage=MappingProxyType(linkage),
             original_draft_json=original_draft_json,
             review_digest=self.review.digest if self.review is not None else None,
             review_decision_json=self.review.decision_json if self.review is not None else None,
@@ -2156,8 +1838,6 @@ class Attempt:
             "revisions": self.revisions,
             "report": self.report.model_dump(mode="json") if self.report else None,
             "evidence": self.evidence.catalog(),
-            "invalid_measurement_requests": {key: request.review_payload()
-                                             for key, request in self.evidence.invalid_requests.items()},
             "join_audits": {name: a.model_dump() for name, a in self.evidence.join_audits.items()},
             "populations": {name: pop.model_dump() for name, pop in self.evidence.populations.items()},
             "validation_scope": VALIDATION_SCOPE,
@@ -2174,8 +1854,6 @@ class Attempt:
             payload["exploration"] = self.exploration.model_dump()
         if self.planning_mode != "cdo":
             payload["planning_mode"] = self.planning_mode
-        if self.replay_summary is not None:
-            payload["measurement_replay"] = self.replay_summary
         if self.revision_resolution_request is not None:
             payload["revision_resolution_request"] = self.revision_resolution_request
         active_checks = self.active_evidence_checks()
@@ -2216,8 +1894,8 @@ class Attempt:
             return "Required aggregate checks were not performed."
         if self.report.join_limitations != self.evidence.join_limitations():
             return "Mandatory join limitations differ from the reviewed audits."
-        if self.report.numeric_limitations != self.evidence.mandatory_numeric_limitations():
-            return "Mandatory numeric limitations differ from the profile or required measurements."
+        if self.report.numeric_limitations != list(self.evidence.numeric_limitations):
+            return "Mandatory numeric limitations differ from the profile."
         if self.report.population_limitations != self.evidence.population_limitations():
             return "Mandatory population limitations differ from the current source population."
         expected_obligations = [(ob.obligation_id, ob.kind, ob.prompt) for ob in self.obligations]
@@ -2513,7 +2191,7 @@ class Attempt:
             charts = [publication_chart(c, report.claims) for c in report.charts]
         return AnalyticalResult(
             review_digest=self.review.digest,
-            narrative="\n\n".join([narrative, *self.evidence.ratio_limitations()]),
+            narrative=narrative,
             hypothesis_validation=report.hypothesis_validation,
             obligations=tuple(report.obligations), claims=tuple(report.claims),
             source_fingerprints=self.evidence.source_fingerprints,

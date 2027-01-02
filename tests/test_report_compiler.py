@@ -38,7 +38,7 @@ async def test_legacy_views_follow_the_evidence_across_reordering_and_removal():
         if other in refs:
             draft.final_report_markdown += f" Sum [[{other}]]."
         result = compile_report(draft, ledger)
-        assert not check_claims(result, ledger, ctx.frames, set())
+        assert not check_claims(result, ledger, ctx.frames)
         assert render_claims(result.final_report_markdown, result).count("33.33% (1/3)") == 2
         assert "33.33% (1/3)" in render_claims(result.hypothesis_validation, result)
         assert "(count): 1 (1/3)" in render_claims(result.material_limitations[0], result)
@@ -52,7 +52,7 @@ async def test_empty_population_allows_only_the_count_view():
     row = json.loads(await agents.measure_table(ctx, "Records"))
     ref, = row["report_refs"]
     assert ref.endswith(":count")
-    assert not check_claims(compile_report(draft_for(ref), ctx.deps.evidence), ctx.deps.evidence, ctx.frames, set())
+    assert not check_claims(compile_report(draft_for(ref), ctx.deps.evidence), ctx.deps.evidence, ctx.frames)
     with pytest.raises(CompilationError):
         compile_report(draft_for(ref.replace(":count", ":percent")), ctx.deps.evidence)
 
@@ -98,8 +98,8 @@ async def test_reference_resolution_is_exact_and_attempt_local(bad, monkeypatch)
 
 async def test_non_publishable_tools_issue_no_citable_references():
     ctx = context(pd.DataFrame({"v": [1]}))
-    failed = await measure(ctx, "sum", column="absent", required=False)
-    invalid = await measure(ctx, "event_rate", required=False)
+    failed = await measure(ctx, "sum", column="absent")
+    invalid = await measure(ctx, "event_rate")
     assert failed["status"] == "failed" and invalid["status"] == "invalid"
     ledger = ctx.deps.evidence
     for response in (failed, invalid):
@@ -165,18 +165,17 @@ async def test_retail_ratio_is_compiled_but_undefined_status_requires_a_limitati
     channel["claim"]["result"] = None
     report = compile_report(draft, ledger)
     assert report.claims[0].model_dump(mode="json")["result"] == expected
-    assert not check_claims(report, ledger, ctx.frames, set())
+    assert not check_claims(report, ledger, ctx.frames)
     assert [p.value for p in publication_chart(report.charts[0], report.claims).data_points] == [30, 20]
     status = await margin("status")
     assert status["status"] == "undefined" and status["report_refs"] == []
     with pytest.raises(CompilationError):
         compile_report(draft_for(evidence_ref(status["evidence_id"])), ledger)
-    assert check_claims(report, ledger, ctx.frames, set())  # Earlier report lacks the disclosure.
+    # Undefined exploratory measurements do not block publication or mutate mandatory numeric_limitations.
+    assert not check_claims(report, ledger, ctx.frames)
     updated = compile_report(draft, ledger)
-    assert not check_claims(updated, ledger, ctx.frames, set())
+    assert not check_claims(updated, ledger, ctx.frames)
     assert updated.claims == report.claims and updated.charts == report.charts
-    note, = updated.numeric_limitations
-    assert 'status = text "Cancelled"' in note and "ranking is unavailable" in note
     draft.charts[0].evidence_refs = [evidence_ref(status["evidence_id"])]
     with pytest.raises(CompilationError):
         compile_report(draft, ledger)
@@ -200,7 +199,7 @@ async def test_model_schema_and_coverage_are_independent():
     assert result.output == draft
     report = compile_report(result.output, ctx.deps.evidence)
     assert "Narrative references must cover exactly the reported claims." in check_claims(
-        report, ctx.deps.evidence, ctx.frames, set())
+        report, ctx.deps.evidence, ctx.frames)
 
 
 async def test_valid_draft_is_compiled_once_and_bound_to_critic(sources, runtime, monkeypatch):

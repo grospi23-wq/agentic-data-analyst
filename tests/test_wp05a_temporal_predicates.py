@@ -476,22 +476,25 @@ async def test_wp04a_lossless_recovery_and_wp04b_classification_with_temporal_pr
     deps.bind_measurements(frames, deps.evidence)
     ctx = SimpleNamespace(deps=deps, frames=frames)
 
-    # WP04A: Omitted population on joined table + singleton filters dict + singleton operands dict + omitted denominator_policy.
+    # Invalid temporal contract on joined table returns clear diagnostic without blocking subsequent valid measurement.
     bad = json.loads(await agents.measure_table(ctx, "OrderItems", measurement={
         "method": "event_rate",
         "filters": {"column": "order_ts", "op": "ge", "operands": {"kind": "datetime", "value": "2024-01-01T00:00:00"}},
         "event": {"column": "delivered", "op": "le", "operands": {"kind": "datetime", "value": "2024-02-01T00:00:00"}},
     }))
-    assert bad["status"] == "invalid" and len(bad["allowed_corrections"]) == 2
-    assert all(opt["population"] == "joined_rows" for opt in bad["allowed_corrections"])
-    chosen = next(opt for opt in bad["allowed_corrections"] if opt["denominator_policy"] == "known")
-    fixed = json.loads(await agents.measure_table(ctx, "OrderItems", measurement=chosen))
+    assert bad["status"] == "invalid" and bad["reason"]
+    fixed = json.loads(await agents.measure_table(ctx, "OrderItems", measurement={
+        "method": "event_rate",
+        "population": "joined_rows",
+        "denominator_policy": "known",
+        "filters": [pred("order_ts", "ge", "datetime", "2024-01-01T00:00:00")],
+        "event": pred("delivered", "le", "datetime", "2024-02-01T00:00:00"),
+    }))
     assert fixed["status"] == "computed" and fixed["claim"]["result"]["value"] == "50"
-    assert ctx.deps.evidence.invalid_requests[bad["evidence_id"]].corrected_by == fixed["evidence_id"]
-    assert not check_claims(report_for(fixed["claim"]), ctx.deps.evidence, ctx.frames, set())
+    assert not check_claims(report_for(fixed["claim"]), ctx.deps.evidence, ctx.frames)
 
-    # WP04B: Runtime mismatch on a REQUIRED temporal measurement (date operand on datetime64 column)
-    # -> status="failed", retryable (NOT an immutable blocker), blocks publication, value-free diagnostic.
+    # Runtime mismatch on a temporal measurement (date operand on datetime64 column)
+    # -> status="failed", non-blocking, value-free diagnostic.
     req_ctx = context(orders, "Orders")
     mismatch = json.loads(await agents.measure_table(req_ctx, "Orders", measurement={
         "method": "filtered_count",
@@ -500,34 +503,29 @@ async def test_wp04a_lossless_recovery_and_wp04b_classification_with_temporal_pr
     assert mismatch["status"] == "failed"
     assert "order_ts" in mismatch["reason"] and "datetime" in mismatch["reason"] and "date" in mismatch["reason"]
     assert secret_ts not in mismatch["reason"]
-    assert immutable_blocker(req_ctx.deps.evidence, req_ctx.frames, set()) is None
-    issues = check_claims(
-        missions.unpublished_draft(draft_for("ev:x"), req_ctx.deps.evidence),
-        req_ctx.deps.evidence, req_ctx.frames, set(), compiled=False,
-    )
-    assert any(i.startswith("Required measurement failed") for i in issues)
+    assert immutable_blocker(req_ctx.deps.evidence, req_ctx.frames) is None
 
-    # WP04B: Invalid operand kind tag must NOT leak the supplied tag string through _validation_summary.
+    # Invalid operand kind tag must NOT leak the supplied tag string through _validation_summary.
     secret_tag = "SECRET_KIND_TAG_42"
     bad_kind = json.loads(await agents.measure_table(req_ctx, "Orders", measurement={
         "method": "filtered_count",
         "filters": [{"column": "order_ts", "op": "eq", "operands": [{"kind": secret_tag, "value": "x"}]}],
-    }, required=False))
+    }))
     assert bad_kind["status"] == "invalid"
     assert secret_tag not in bad_kind["reason"]
     assert "'date'" in bad_kind["reason"] and "'datetime'" in bad_kind["reason"]
 
-    # WP04B: Unrepairable invalid temporal request (bad ISO date) -> empty repair_options -> immutable_blocker.
+    # Invalid ISO date returns non-blocking diagnostic without triggering immutable_blocker.
     unrepairable = json.loads(await agents.measure_table(ctx, "Orders", measurement={
         "method": "filtered_count",
         "filters": [{"column": "order_ts", "op": "ge", "operands": [{"kind": "date", "value": "2024-02-30"}]}],
     }))
-    assert unrepairable["status"] == "invalid" and unrepairable["allowed_corrections"] == []
-    assert immutable_blocker(ctx.deps.evidence, ctx.frames, set()) is not None
+    assert unrepairable["status"] == "invalid" and unrepairable["reason"]
+    assert immutable_blocker(ctx.deps.evidence, ctx.frames) is None
 
 
-async def test_required_failed_temporal_measurement_retries_and_recovers(tmp_path, runtime, monkeypatch):
-    """A required temporal measurement that fails transiently is retryable under WP04B (not terminated on Attempt 1)."""
+async def test_transient_failed_temporal_measurement_does_not_block_and_critic_can_request_retry(tmp_path, runtime, monkeypatch):
+    """A transient failed temporal measurement does not hard-block; Critic can still request a retry to answer Q1."""
     wb = tmp_path / "retry_temporal.xlsx"
     pd.DataFrame({
         "order_ts": pd.to_datetime(["2024-01-15", "2024-07-05"]),
@@ -560,7 +558,20 @@ async def test_required_failed_temporal_measurement_retries_and_recovers(tmp_pat
             ref = evidence_ref(key)
         return SimpleNamespace(output=draft_for(ref, "Second-half sales"))
 
+    approved = runtime.critic.return_value.output
+    critic_calls = 0
+
+    def critic(prompt):
+        nonlocal critic_calls
+        critic_calls += 1
+        payload = json.loads(prompt)
+        if critic_calls == 1:
+            assert len(payload["measurement_audit"]["failed_or_undefined"]) == 1
+            return SimpleNamespace(output=approved.model_copy(update={"approved": False, "score": 0.25}))
+        return SimpleNamespace(output=approved)
+
     runtime.analyst.side_effect = analyst
+    runtime.critic.side_effect = critic
     result = await missions.execute_analysis_mission(str(wb), target_sheet="Sales")
     assert runtime.analyst.await_count == 2
     assert result["validation_status"] == "scoped_checks_passed", result["reason"]
@@ -642,7 +653,7 @@ async def test_function_model_tool_schema_and_recomputation_detects_temporal_fil
         run = await agents.analyst_agent.run("Measure second-half margin.", deps=ctx.deps)
 
     compiled = compile_report(run.output, ctx.deps.evidence)
-    assert not check_claims(compiled, ctx.deps.evidence, ctx.frames, set())
+    assert not check_claims(compiled, ctx.deps.evidence, ctx.frames)
     # (30 + 50) / (100 + 200) * 100 = 8000 / 300 = 26.6666...
     assert compiled.claims[0].result.value.startswith("26.66666666666666")
 
@@ -650,6 +661,6 @@ async def test_function_model_tool_schema_and_recomputation_detects_temporal_fil
     tampered_data = compiled.claims[0].model_dump(mode="json")
     tampered_data["spec"]["filters"][0]["operands"][0]["value"] = "2024-01-01"
     compiled.claims[0] = type(compiled.claims[0]).model_validate(tampered_data)
-    issues = check_claims(compiled, ctx.deps.evidence, ctx.frames, set())
+    issues = check_claims(compiled, ctx.deps.evidence, ctx.frames)
     assert any("differs from the current verified scalar measurement" in i for i in issues)
 

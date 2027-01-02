@@ -382,11 +382,11 @@ def test_critic_projection_verifies_digest_and_preserves_uncited_and_failed_evid
     ledger.records[c2.evidence_id] = Evidence("measurement", "computed", "T", spec=c2.spec, result=c2.result, origin="tool", attempt_id="att")
     ledger.records["att/u/3"] = Evidence("measurement", "computed", "T", spec=uncited_spec, result=uncited_res, origin="tool", attempt_id="att")
     ledger.records["att/f/4"] = Evidence(
-        "measurement", "failed", "T", spec=failed_spec, required=False,
+        "measurement", "failed", "T", spec=failed_spec,
         reason="Column 'channel' requires numeric observations.", origin="tool", attempt_id="att",
     )
     ledger.records["att/i/5"] = Evidence(
-        "measurement", "invalid", "T", required=False, invalid_key="invalid/abc",
+        "measurement", "invalid", "T", invalid_key="invalid/abc",
         reason="Invalid measurement contract.", origin="tool", attempt_id="att",
     )
     ledger.records["att/p/6"] = Evidence("python", "computed", origin="tool", attempt_id="att")
@@ -408,14 +408,16 @@ def test_critic_projection_verifies_digest_and_preserves_uncited_and_failed_evid
     assert len(projected["cited_claims"]) == 2
     assert projected["exploratory_python_calls"] == {"computed": 1}
 
-    # Uncited measurement, failed measurement, and invalid measurement are all preserved;
+    # Uncited computed, failed, and invalid measurements are partitioned cleanly in measurement_audit;
     # redundant standard profiler records (already in profiler) are omitted.
-    uncited_ids = {item["evidence_id"] for item in projected["uncited_evidence"]}
-    assert uncited_ids == {"att/u/3", "att/f/4", "att/i/5"}
-    by_id = {item["evidence_id"]: item for item in projected["uncited_evidence"]}
-    assert by_id["att/f/4"]["status"] == "failed" and "numeric" in by_id["att/f/4"]["reason"]
-    assert by_id["att/i/5"]["status"] == "invalid" and by_id["att/i/5"]["invalid_key"] == "invalid/abc"
-    assert by_id["att/u/3"]["ranking_summary"]["group_count"] == 3
+    audit = projected["measurement_audit"]
+    assert [item["evidence_id"] for item in audit["uncited_computed"]] == ["att/u/3"]
+    assert audit["uncited_computed"][0]["ranking_summary"]["group_count"] == 3
+    assert [item["evidence_id"] for item in audit["failed_or_undefined"]] == ["att/f/4"]
+    assert audit["failed_or_undefined"][0]["status"] == "failed" and "numeric" in audit["failed_or_undefined"][0]["reason"]
+    assert audit["invalid_attempts"] == [
+        {"table": "T", "reason": "Invalid measurement contract.", "count": 1, "attempts": [1]}
+    ]
 
     compact_after = json.dumps(projected, separators=(",", ":"), ensure_ascii=False)
     assert len(compact_after) < len(canonical_before) * 0.55
@@ -508,7 +510,7 @@ async def test_k6_regression_end_to_end_both_planning_modes(
         assert len(payload["cited_claims"]) == 2
         assert payload["cited_claims"][0]["ranking_summary"]["leaders"]["groups"] == ['channel="mkt", region="Central"']
         assert payload["cited_claims"][1]["ranking_summary"]["leaders"]["groups"] == ['channel="partner", region="Central"']
-        assert any(u["method"] == "row_count" for u in payload["uncited_evidence"])
+        assert any(u["method"] == "row_count" for u in payload["measurement_audit"]["uncited_computed"])
 
         # Deterministic ranking comparison cue surfaces exact K6 extrema conflict in both planning modes.
         cues = payload["ranking_comparison_cues"]
@@ -734,7 +736,10 @@ async def test_unavailable_ratio_ranking_preserves_diagnostics_without_implying_
     assert "rows" in cited and cited["rows"][0].startswith("Rank 1 | ")
 
     # Uncited undefined status ranking preserves diagnostics without implying leaders, laggards, ties, or ranks.
-    uncited = next(item for item in projected["uncited_evidence"] if item["evidence_id"] == status["evidence_id"])
+    uncited = next(
+        item for item in projected["measurement_audit"]["failed_or_undefined"]
+        if item["evidence_id"] == status["evidence_id"]
+    )
     assert uncited["status"] == "undefined"
     assert "ranking the full population is unavailable" in uncited["limitation"]
     summary = uncited["ranking_summary"]
@@ -887,7 +892,7 @@ def test_undefined_and_failed_comparisons_preserve_request_typed_keys_operands_a
 
     attempt = Attempt(evidence=ledger, report=None, render_presentation=False, issues=())
     projected = critic_review_payload(attempt, {}, review_digest=attempt.digest())
-    by_id = {item["evidence_id"]: item for item in projected["uncited_evidence"]}
+    by_id = {item["evidence_id"]: item for item in projected["measurement_audit"]["failed_or_undefined"]}
 
     # Verify relative change from zero (off-screen operands preserved, no fabricated result, no ranks).
     z = by_id["att/zero/1"]

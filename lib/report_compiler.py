@@ -93,8 +93,6 @@ def _compact_record(key: str, record: Evidence) -> dict[str, Any]:
         "status": record.status,
         "origin": record.origin,
     }
-    if record.source == "measurement" or not record.required:
-        entry["required"] = record.required
     if record.table is not None and (record.spec is None or record.spec.table != record.table):
         entry["table"] = record.table
     if record.missing_column is not None:
@@ -297,23 +295,15 @@ def compile_report(
         claims.append(_claim(ref, key, ledger))
         positions[ref] = len(claims)
 
-    def position(ref: str, field: str, *, mandatory_obligation: bool = False) -> int:
+    def position(ref: str, field: str) -> int:
         if ref not in positions:
-            if mandatory_obligation and ref in index:
-                rec = ledger.records[index[ref]]
-                if rec.source == "measurement" and not rec.required:
-                    raise CompilationError(
-                        f"An evidence reference in {field} is absent from selected_evidence "
-                        "(optional measurements also cannot back mandatory obligations; replace with a required measurement "
-                        "and include it in selected_evidence)."
-                    )
             raise CompilationError(_diagnose_missing_ref(
                 ref, field, index=index, aliases=aliases,
                 case_index=case_index, ledger=ledger, in_selection=False,
             ))
         return positions[ref]
 
-    def resolve(text: str, field: str, *, mandatory_obligation: bool = False) -> str:
+    def resolve(text: str, field: str) -> str:
         remainder = DRAFT_MARKER.sub("", text)
         if "[[" in remainder or "]]" in remainder:
             raise CompilationError(
@@ -324,7 +314,7 @@ def compile_report(
                 f"Unbracketed evidence reference token in {field}; enclose exact current report_refs in double brackets [[...]]."
             )
         return DRAFT_MARKER.sub(
-            lambda match: f"[[{position(match[1], field, mandatory_obligation=mandatory_obligation)}]]",
+            lambda match: f"[[{position(match[1], field)}]]",
             text,
         )
 
@@ -339,10 +329,10 @@ def compile_report(
         if len(set(item.evidence_refs)) != len(item.evidence_refs):
             raise CompilationError(f"Evidence references for obligation {ob.obligation_id} must be distinct.")
         claim_refs = [
-            position(ref, f"obligation {ob.obligation_id} evidence_refs", mandatory_obligation=True)
+            position(ref, f"obligation {ob.obligation_id} evidence_refs")
             for ref in item.evidence_refs
         ]
-        summary = resolve(item.summary, f"obligation {ob.obligation_id} summary", mandatory_obligation=True)
+        summary = resolve(item.summary, f"obligation {ob.obligation_id} summary")
         declared_refs = set(item.evidence_refs)
         if any(cited not in declared_refs for cited in DRAFT_MARKER.findall(item.summary)):
             raise CompilationError(
@@ -404,7 +394,7 @@ def compile_report(
         material_limitations=[resolve(text, "material_limitations") for text in draft.material_limitations],
         unsupported_claims=draft.unsupported_claims, validation_notes=draft.validation_notes,
         join_limitations=ledger.join_limitations(), population_limitations=ledger.population_limitations(),
-        numeric_limitations=ledger.mandatory_numeric_limitations(),
+        numeric_limitations=list(ledger.numeric_limitations),
     )
 
 
@@ -583,7 +573,7 @@ def diagnose_draft(
         *[("material_limitations", text) for text in draft.material_limitations],
     ]
 
-    def scan_text(text: str, field: str, *, mandatory_obligation: bool = False) -> list[str]:
+    def scan_text(text: str, field: str) -> list[str]:
         nonlocal has_unresolved_citations
         remainder = DRAFT_MARKER.sub("", text)
         if "[[" in remainder or "]]" in remainder:
@@ -601,19 +591,7 @@ def diagnose_draft(
             err = ref_error(ref, field, in_selection=False)
             if err is not None:
                 if ref in index and ref not in valid_selected:
-                    rec = ledger.records[index[ref]]
-                    if mandatory_obligation and rec.source == "measurement" and not rec.required:
-                        add(
-                            "obligations",
-                            f"Optional measurement evidence cannot back mandatory {field}; use required measurements.",
-                        )
-                        add(
-                            "references",
-                            f"An evidence reference in {field} is absent from selected_evidence "
-                            "(optional measurements also cannot back mandatory obligations; replace with a required measurement "
-                            "and include it in selected_evidence).",
-                        )
-                    elif field not in missing_from_sel_fields:
+                    if field not in missing_from_sel_fields:
                         missing_from_sel_fields.append(field)
                 else:
                     has_unresolved_citations = True
@@ -647,29 +625,15 @@ def diagnose_draft(
             add("obligations", f"Evidence references for {safe_refs_field} must be distinct.")
         declared_refs = set(item.evidence_refs)
         for ref in item.evidence_refs:
-            rec = ledger.records[index[ref]] if ref in index else None
-            is_optional_meas = rec is not None and rec.source == "measurement" and not rec.required
-            if is_optional_meas:
-                add(
-                    "obligations",
-                    f"Optional measurement evidence cannot back mandatory {safe_refs_field}; use required measurements.",
-                )
             err = ref_error(ref, safe_refs_field, in_selection=False)
             if err is not None:
                 if ref in index and ref not in valid_selected:
-                    if is_optional_meas:
-                        add(
-                            "references",
-                            f"An evidence reference in {safe_refs_field} is absent from selected_evidence "
-                            "(optional measurements also cannot back mandatory obligations; replace with a required measurement "
-                            "and include it in selected_evidence).",
-                        )
-                    elif safe_refs_field not in missing_from_sel_fields:
+                    if safe_refs_field not in missing_from_sel_fields:
                         missing_from_sel_fields.append(safe_refs_field)
                 else:
                     has_unresolved_citations = True
                     add("references", err)
-        summary_refs = scan_text(item.summary, safe_summary_field, mandatory_obligation=True)
+        summary_refs = scan_text(item.summary, safe_summary_field)
         if any(cited not in declared_refs for cited in summary_refs):
             add("obligations", f"Summary for {safe_summary_field.removesuffix(' summary')} cites evidence absent from its evidence_refs.")
 
@@ -813,5 +777,5 @@ def unpublished_draft(draft: AnalystDraft, ledger: EvidenceLedger) -> AnalystOut
         material_limitations=draft.material_limitations, unsupported_claims=draft.unsupported_claims,
         validation_notes=draft.validation_notes, join_limitations=ledger.join_limitations(),
         population_limitations=ledger.population_limitations(),
-        numeric_limitations=ledger.mandatory_numeric_limitations(),
+        numeric_limitations=list(ledger.numeric_limitations),
     )

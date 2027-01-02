@@ -15,14 +15,14 @@ from test_validation_integrity import report_for, row_key
 
 def fake(populations, audits, evidence):
     return SimpleNamespace(review_payload=lambda: {
-        "attempt": "x", "report": {"claims": []}, "evidence": evidence, "invalid_measurement_requests": {"k": 1},
+        "attempt": "x", "report": {"claims": []}, "evidence": evidence,
         "join_audits": audits, "populations": populations, "validation_scope": "s",
         "publication_charts": [], "check_failures": ["bad"]})
 
 
 def prof(attempt, n=2):
     return {"source": "profiler", "status": "computed", "table": "T", "missing_column": None, "numerator": 0,
-            "denominator": n, "scalar": None, "spec": {"m": 1}, "result": {"v": n}, "required": True,
+            "denominator": n, "scalar": None, "spec": {"m": 1}, "result": {"v": n},
             "invalid_key": None, "reason": None, "attempt_id": attempt}
 
 
@@ -38,7 +38,7 @@ def test_identical_history_is_compacted_and_measurements_kept():
     assert ctx["omitted_identical_to_current"] == ["populations", "join_audits"]
     assert ctx["historical_profiler_evidence_to_current_id"] == {"a/1": "b/1"}
     assert list(ctx["historical_evidence"]) == ["a/2"]  # measurement history is never compacted
-    assert ctx["check_failures"] == ["bad"] and ctx["invalid_measurement_requests"] == {"k": 1}
+    assert ctx["check_failures"] == ["bad"]
     assert "not valid for citation" in ctx["historical_context_notice"]
 
 
@@ -93,8 +93,8 @@ async def test_retry_prompt_compacts_and_recovers(kind, sources, runtime):
     assert result["validation_status"] == "scoped_checks_passed" and result["critic_decision"] == "approved"
     first, retry = prompts[0], prompts[1]
     assert "historical_profiler_evidence_to_current_id" not in first and "Previous attempt" not in first
-    assert "Measurements to repeat in this attempt: []" in first
-    context = json.loads(retry.split("Previous attempt:\n")[1].split("\nMeasurements to repeat")[0])
+    assert "Measurements to repeat in this attempt" not in first
+    context = json.loads(retry.split("Previous attempt:\n")[1].split("\nCurrent evidence:\n")[0])
     current_evidence = json.loads(retry.split("Current evidence:\n")[1])
     assert "historical_profiler_evidence_to_current_id" not in context
     assert "historical_measurement_evidence_to_current_id" not in context
@@ -103,21 +103,18 @@ async def test_retry_prompt_compacts_and_recovers(kind, sources, runtime):
     assert evidence_ref(old_row) in ref_mapping
     assert current_evidence["profiler"]["Sales"]["row_count"]["report_ref"] in ref_mapping.values()
     assert old_row not in context["historical_evidence"]
-    # Previously required legacy measurement was deterministically replayed, mapped, and compacted.
-    meas_ref_mapping = context["historical_measurement_report_ref_to_current_ref"]
-    assert len(meas_ref_mapping) == 2
-    replayed_items = [r for r in current_evidence["measurements"] if r["origin"] == "replay"]
-    assert len(replayed_items) == 1
-    assert replayed_items[0]["spec"]["method"] == "missing_count"
-    assert not any(r["source"] == "measurement" for r in context["historical_evidence"].values())
+    # Without mandatory replay, prior measurements remain in historical_evidence and are not auto-replayed.
+    assert "measurements" not in current_evidence
+    assert any(r["source"] == "measurement" and r["spec"]["method"] == "missing_count"
+               for r in context["historical_evidence"].values())
     assert "populations" not in context and "Recheck the scope." in retry  # full decision still present
-    assert '"missing_count"' in retry and "Measurements to repeat in this attempt: []" in retry
+    assert '"missing_count"' in retry and "Measurements to repeat in this attempt" not in retry
 
 
 async def test_historical_ids_cannot_be_cited(sources, runtime):
     result, prompts, keys = await run_retry("csv", sources, runtime, cite_stale=True)
     assert len(run_retry.critic_payloads) == 2
-    stale_review = json.loads(prompts[2].split("Previous attempt:\n")[1].split("\nMeasurements to repeat")[0])
+    stale_review = json.loads(prompts[2].split("Previous attempt:\n")[1].split("\nCurrent evidence:\n")[0])
     assert any("lacks matching current aggregate evidence" in issue for issue in stale_review["check_failures"])
     # The stale attempt cannot publish; only a later attempt citing current IDs can recover.
     from lib.report_compiler import evidence_ref

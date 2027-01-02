@@ -952,7 +952,7 @@ async def test_review_continuity_preserves_critic_feedback_and_validated_context
     # Inspect Attempt 3's retry prompt (index 2):
     p3 = analyst_prompts[2]
     diag3 = json.loads(p3.split("Previous decision and diagnostics:\n")[1].split("\n\nPrevious attempt:")[0])
-    ctx3 = json.loads(p3.split("Previous attempt:\n")[1].split("\nMeasurements to repeat")[0])
+    ctx3 = json.loads(p3.split("Previous attempt:\n")[1].split("\nCurrent evidence:\n")[0])
 
     # Latest execution error is kept strictly distinct from unresolved Attempt 1 Critic feedback.
     assert diag3["failure"] == "Analyst failed on attempt 2."
@@ -964,13 +964,17 @@ async def test_review_continuity_preserves_critic_feedback_and_validated_context
     # Obligations are NOT falsely wiped to all-outstanding; only Critic-flagged Q1 is outstanding.
     assert diag3["outstanding_obligations"] == ["Q1"]
 
-    # Validated Attempt 1 draft context survives with historical->current ref maps & distinct stage error metadata.
+    # Validated Attempt 1 draft context survives with historical context & distinct stage error metadata.
     assert ctx3["validated_context_attempt"] == 1
     assert ctx3["latest_execution_error"] == {"attempt": 2, "error": "Analyst failed on attempt 2.", "check_failures": None}
     assert ctx3["report"] is not None and len(ctx3["report"]["claims"]) == 4
     assert "not valid for citation" in ctx3["historical_context_notice"]
-    ref_map = ctx3["historical_measurement_report_ref_to_current_ref"]
-    assert set(attempt1_refs).issubset(set(ref_map))
+    hist_refs = {
+        r
+        for rec in ctx3["historical_evidence"].values()
+        for r in rec.get("historical_report_refs", ())
+    }
+    assert set(attempt1_refs).issubset(hist_refs)
 
 
 async def test_historical_validated_context_cannot_authorize_citations_after_stage_error(
@@ -1775,7 +1779,7 @@ async def test_v2_meaningless_rewrite_or_missing_resolution_blocks_and_preserves
     # Subsequent Analyst retry prompt (Attempt 3) carries compact outstanding_blockers without raw payload duplication.
     p3 = analyst_prompts[1]
     diag3 = json.loads(p3.split("Previous decision and diagnostics:\n")[1].split("\n\nPrevious attempt:")[0])
-    ctx3 = json.loads(p3.split("Previous attempt:\n")[1].split("\nMeasurements to repeat")[0])
+    ctx3 = json.loads(p3.split("Previous attempt:\n")[1].split("\nCurrent evidence:\n")[0])
     assert "resolution_failure" in diag3
     assert [b["finding_id"] for b in diag3["outstanding_blockers"]] == ["BF1"]
     assert "revision_resolution_request" not in ctx3

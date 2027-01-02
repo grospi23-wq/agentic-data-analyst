@@ -66,7 +66,7 @@ async def test_missing_required_claims_blocks_review(route, sources, runtime):
 
 
 @pytest.mark.parametrize("fault", [
-    "invented", "stale", "failed_tool", "empty_tool", "unrelated_scalar", "required_failure",
+    "invented", "stale", "failed_tool", "empty_tool", "unrelated_scalar",
     "wrong_population", "wrong_count", "wrong_percent", "bad_denominator", "chart_value",
     "chart_label", "unsupported", "unreferenced_number", "invalid_marker",
 ])
@@ -91,8 +91,6 @@ async def test_bad_evidence_never_publishes(fault, sources, runtime, monkeypatch
                                           "unrelated_scalar": "computed"}[fault]
             assert "sensitive-fixture" not in output
             current = evidence["evidence_id"]
-        elif fault == "required_failure":
-            await agents.measure_table(ctx, "Sales", "absent")
         report = report_for(current)
         if fault == "unsupported":
             report.unsupported_claims = ["The proposed causal conclusion lacks evidence."]
@@ -263,18 +261,35 @@ async def test_measured_percentage_and_native_chart(layout_change, sources, runt
         assert result["presentation_status"] == "failed" and result["pptx_path"] is None
 
 
-async def test_failed_measurement_cannot_be_dropped_on_retry(sources, runtime):
+async def test_failed_exploratory_measurement_remains_visible_to_critic_across_retry(sources, runtime):
     first = None
+    critic_payloads = []
+
     async def analyst(prompt, *, deps):
         nonlocal first
         if first is None:
             first = deps.evidence.attempt_id
-            await agents.measure_table(SimpleNamespace(deps=deps), "Sales", "unknown")
+            bad = json.loads(await agents.measure_table(SimpleNamespace(deps=deps), "Sales", "unknown"))
+            assert bad["status"] == "failed" and bad["report_refs"] == []
         return SimpleNamespace(output=report_for(row_key(deps)))
+
+    async def critic(prompt):
+        payload = json.loads(prompt)
+        critic_payloads.append(payload)
+        ok = len(critic_payloads) > 1
+        return SimpleNamespace(output=CriticReport(
+            approved=ok, presentation_approved=ok, score=0.85 if ok else 0.2,
+            findings=[], revision_instructions=None if ok else "Reconfirm coverage.",
+        ))
+
     runtime.analyst.side_effect = analyst
+    runtime.critic.side_effect = critic
     result = await run_route("multi", sources)
-    assert result["validation_status"] == "failed" and "measurement" in result["reason"]
-    runtime.presentation.assert_not_called()
+    assert result["validation_status"] == "scoped_checks_passed" and result["critic_decision"] == "approved"
+    assert len(critic_payloads) == 2
+    assert len(critic_payloads[0]["measurement_audit"]["failed_or_undefined"]) == 1
+    prior_failed = critic_payloads[1]["measurement_audit"]["failed_or_undefined"]
+    assert len(prior_failed) == 1 and prior_failed[0]["prior_only"] is True and prior_failed[0]["attempts"] == [1]
 
 
 async def test_unsupported_output_withholds_raw_values():

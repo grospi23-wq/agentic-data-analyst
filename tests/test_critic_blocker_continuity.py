@@ -159,9 +159,11 @@ async def test_substantive_stratified_analytical_rejection_blocks_without_resolu
         nonlocal analyst_calls
         analyst_calls += 1
         ctx = SimpleNamespace(deps=deps)
-        if analyst_calls == 1:
-            m = await measure(ctx, "sum", table="RegionalRevenue", column="revenue")
-            refs = [m["report_refs"][0]]
+        m = await measure(ctx, "sum", table="RegionalRevenue", column="revenue")
+        total_ref = m["report_refs"][0]
+        if analyst_calls in {1, 2}:
+            # Attempt 1 & Attempt 2: unstratified total only (Attempt 2 repeats without stratification).
+            refs = [total_ref]
             return SimpleNamespace(output=AnalystDraft(
                 selected_evidence=refs,
                 obligations=obligations_for_prompt(prompt, refs),
@@ -172,26 +174,13 @@ async def test_substantive_stratified_analytical_rejection_blocks_without_resolu
                 final_report_markdown=f"Total recorded revenue across all rows is reported ([[{refs[0]}]]).",
                 charts=[],
             ))
-        replayed = _current_replayed_refs(deps)
-        if analyst_calls == 2:
-            # Semantically identical unstratified analysis with fresh replayed refs (no new stratification).
-            return SimpleNamespace(output=AnalystDraft(
-                selected_evidence=replayed,
-                obligations=obligations_for_prompt(prompt, replayed),
-                unsupported_claims=[],
-                material_limitations=["Unstratified total only."],
-                validation_notes=["Reused total revenue."],
-                hypothesis_validation=f"Total revenue is summarized across all rows ([[{replayed[0]}]]).",
-                final_report_markdown=f"Total recorded revenue across all rows is reported ([[{replayed[0]}]]).",
-                charts=[],
-            ))
         # Attempt 3: genuinely measure stratified revenue by region!
         by_region = await measure(
             ctx, "sum", table="RegionalRevenue", column="revenue",
             grouping={"columns": ["region"], "missing": "exclude"},
         )
         r_reg = by_region["report_refs"][0]
-        refs = [*replayed, r_reg]
+        refs = [total_ref, r_reg]
         return SimpleNamespace(output=AnalystDraft(
             selected_evidence=refs,
             obligations=obligations_for_prompt(prompt, refs),
@@ -200,7 +189,7 @@ async def test_substantive_stratified_analytical_rejection_blocks_without_resolu
             validation_notes=["Measured regional stratified revenue."],
             hypothesis_validation=f"Regional revenue totals show S exceeds N ([[{r_reg}]]).",
             final_report_markdown=(
-                f"Overall revenue is recorded across all rows ([[{replayed[0]}]]), and regional stratification "
+                f"Overall revenue is recorded across all rows ([[{total_ref}]]), and regional stratification "
                 f"directly compares revenue between regions N and S ([[{r_reg}]])."
             ),
             charts=[],
@@ -287,19 +276,13 @@ async def test_justified_reassessment_of_erroneous_prior_finding_publishes_witho
     critic_payloads: list[dict] = []
 
     async def analyst(prompt, *, deps):
-        replayed = _current_replayed_refs(deps)
-        if not replayed:
-            ctx = SimpleNamespace(deps=deps)
-            by_region = await measure(
-                ctx, "sum", table="RegionalRevenue", column="revenue",
-                grouping={"columns": ["region"], "missing": "exclude"},
-            )
-            refs = [by_region["report_refs"][0]]
-            tool_calls_by_attempt.append(1)
-        else:
-            # Reuse verified replayed grouped measurement with ZERO unnecessary new measure_table calls.
-            refs = replayed
-            tool_calls_by_attempt.append(0)
+        ctx = SimpleNamespace(deps=deps)
+        by_region = await measure(
+            ctx, "sum", table="RegionalRevenue", column="revenue",
+            grouping={"columns": ["region"], "missing": "exclude"},
+        )
+        refs = [by_region["report_refs"][0]]
+        tool_calls_by_attempt.append(1)
         return SimpleNamespace(output=AnalystDraft(
             selected_evidence=refs,
             obligations=obligations_for_prompt(prompt, refs),
@@ -362,7 +345,7 @@ async def test_justified_reassessment_of_erroneous_prior_finding_publishes_witho
 
     assert result["presentation_status"] == "generated", result["reason"]
     assert result["critic_decision"] == "approved"
-    assert tool_calls_by_attempt == [1, 0]
+    assert tool_calls_by_attempt == [1, 1]
     assert runtime.analyst.await_count == 2
     assert runtime.critic.await_count == 2
     runtime.correction.assert_not_called()
@@ -699,19 +682,23 @@ async def test_cleared_analytical_blocker_allows_targeted_revision_for_new_local
     runtime.single.return_value.output = _region_strategy()
     critic_payloads: list[dict] = []
 
+    analyst_calls = 0
+
     async def analyst(prompt, *, deps):
+        nonlocal analyst_calls
+        analyst_calls += 1
         ctx = SimpleNamespace(deps=deps)
-        replayed = _current_replayed_refs(deps)
-        if not replayed:
-            m = await measure(ctx, "sum", table="RegionalRevenue", column="revenue")
-            refs = [m["report_refs"][0]]
+        m = await measure(ctx, "sum", table="RegionalRevenue", column="revenue")
+        total_ref = m["report_refs"][0]
+        if analyst_calls == 1:
+            refs = [total_ref]
             md = f"Total recorded revenue across rows is reported ([[{refs[0]}]])."
         else:
             by_reg = await measure(
                 ctx, "sum", table="RegionalRevenue", column="revenue",
                 grouping={"columns": ["region"], "missing": "exclude"},
             )
-            refs = [*replayed, by_reg["report_refs"][0]]
+            refs = [total_ref, by_reg["report_refs"][0]]
             md = (
                 f"Total revenue is recorded ([[{refs[0]}]]).\n"
                 f"Regional revenue proves permanent market dominance across all territories ([[{refs[1]}]])."

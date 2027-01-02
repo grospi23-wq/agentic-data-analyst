@@ -59,7 +59,7 @@ def test_decimal_chart_can_publish_without_changing_exact_text():
     report = report_for(row["claim"])
     report.charts = [ChartSpec(chart_type="bar", title="Price",
                                claim_refs=[1])]
-    assert not check_claims(report, ctx.deps.evidence, ctx.frames, set())
+    assert not check_claims(report, ctx.deps.evidence, ctx.frames)
 
 
 @pytest.mark.parametrize("method,expected", [
@@ -367,22 +367,18 @@ async def test_grouped_claim_cannot_bypass_recomputation(attack):
         claim["evidence_id"] = json.loads(await agents.execute_python_analysis(run_context(ctx.deps), "{'value': 6}", structured=True))["evidence_id"]
     else:
         frame.loc[0, "band"] = "B"
-    assert check_claims(report_for(claim), ctx.deps.evidence, ctx.frames, set())
+    assert check_claims(report_for(claim), ctx.deps.evidence, ctx.frames)
 
 
-async def test_missing_group_policy_is_repairable_but_optional_cannot_resolve_it():
+async def test_invalid_missing_group_policy_does_not_block_subsequent_valid_measurement():
     from lib.validation import check_claims
     ctx = context(pd.DataFrame({"g": ["A", None], "v": [2, 4]}))
     raw = {"columns": ["g"]}
     bad = await measure(ctx, "sum", column="v", grouping=raw)
-    assert bad["status"] == "invalid" and len(bad["allowed_corrections"]) == 2
+    assert bad["status"] == "invalid" and bad["reason"]
     corrected = {**raw, "missing": "include"}
-    optional = await measure(ctx, "sum", column="v", grouping=corrected, required=False)
-    assert check_claims(report_for(optional["claim"]), ctx.deps.evidence, ctx.frames, set())
     row = await measure(ctx, "sum", column="v", grouping=corrected)
-    assert not check_claims(report_for(row["claim"]), ctx.deps.evidence, ctx.frames, set())
-    repair = ctx.deps.evidence.invalid_requests[bad["evidence_id"]]
-    assert repair.corrected_by == row["evidence_id"] and repair.corrected_spec.grouping.missing == "include"
+    assert not check_claims(report_for(row["claim"]), ctx.deps.evidence, ctx.frames)
 
 
 def test_calendar_lines_use_chronological_order_and_preserve_typed_groups():
@@ -460,23 +456,21 @@ def test_native_chart_cannot_redirect_values_to_the_wrong_workbook_cells(tmp_pat
         validate_rendered_pptx(path, spec)
 
 
-async def test_policy_and_singleton_repair_on_a_fresh_isolated_attempt(sources, runtime):
+async def test_exploratory_invalid_call_and_namespace_isolation_on_fresh_attempt(sources, runtime):
     import json
     import agents
     from test_mission_reliability import run_route
-    first = invalid = None
+    first = None
     async def analyst(prompt, *, deps):
-        nonlocal first, invalid
+        nonlocal first
         ctx = SimpleNamespace(deps=deps)
         if first is None:
             first = deps.evidence.attempt_id
             bad = await measure(ctx, "event_rate", table="Sales", event=pred("amount", "not_missing"),
                                 filters=pred("id", "not_missing"), grouping={"columns": "cost"})
-            assert len(bad["allowed_corrections"]) == 4
-            invalid = bad["evidence_id"]
+            assert bad["status"] == "invalid" and bad["reason"]
             await agents.execute_python_analysis(run_context(ctx.deps), "dfs['Sales']['amount'] = 999\n{'note':'temporary'}", structured=True)
-        if deps.evidence.attempt_id == first:
-            row = await measure(ctx, "row_count", table="Sales", required=False)
+            row = await measure(ctx, "row_count", table="Sales")
         else:
             out = json.loads(await agents.execute_python_analysis(run_context(ctx.deps), "list(dfs['Sales']['amount'])", structured=True))
             assert out["exploration"]["value"] == [{"integer": "2"}, {"integer": "5"}]
@@ -484,14 +478,22 @@ async def test_policy_and_singleton_repair_on_a_fresh_isolated_attempt(sources, 
                                 filters=[pred("id", "not_missing")], denominator_policy="known",
                                 grouping={"columns": ["cost"], "missing": "exclude"})
         return SimpleNamespace(output=draft_for(row["report_refs"][0]))
+
+    critic_calls = 0
+    approved = runtime.critic.return_value.output
+    def critic(prompt):
+        nonlocal critic_calls
+        critic_calls += 1
+        return SimpleNamespace(output=approved.model_copy(update={"approved": critic_calls > 1}))
+
     runtime.analyst.side_effect = analyst
+    runtime.critic.side_effect = critic
     result = await run_route("one", sources)
-    assert result["presentation_status"] == "generated" and runtime.critic.await_count == 1
+    assert result["presentation_status"] == "generated" and runtime.critic.await_count == 2
     reviewed = json.loads(runtime.critic.await_args.args[0])
-    resolution = reviewed["invalid_measurement_requests"][invalid]
-    assert resolution["corrected_by"].startswith(reviewed["attempt"])
-    assert resolution["corrected_by"] == reviewed["cited_claims"][0]["evidence_id"]
-    assert resolution["corrected_spec"] == runtime.validate.call_args.args[0].review_payload()["report"]["claims"][0]["spec"]
+    assert reviewed["cited_claims"][0]["evidence_id"].startswith(reviewed["attempt"])
+    assert reviewed["measurement_audit"]["invalid_attempts"][0]["prior_only"] is True
+    assert reviewed["measurement_audit"]["invalid_attempts"][0]["attempts"] == [1]
 
 
 def test_seeded_rounded_statistics_against_standard_library_references():
@@ -578,7 +580,7 @@ async def test_legacy_count_rejects_inconsistent_computed_evidence(malformed, mo
     issued = ctx.deps.evidence.records[response["evidence_id"]]
     assert response["status"] == issued.status == "failed"
     assert response["numerator"] is None and response["denominator"] is None
-    assert spec.model_dump_json() in ctx.deps.evidence.requested_measurements()
+    assert issued.spec == spec
 
 
 def test_grouped_comparison_requires_a_contract_and_two_operands():

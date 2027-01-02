@@ -60,7 +60,7 @@ async def test_computed_claim_is_equivalent_and_sizes_shrink(name, capsys):
     claim = ScalarClaim.model_validate(row["claim"])
     report = AnalystOutput(final_report_markdown="Result [[1]]", hypothesis_validation="Descriptive only.",
                            validation_notes=["Review."], claims=[claim])
-    assert check_claims(report, ctx.deps.evidence, ctx.frames, set()) == []
+    assert check_claims(report, ctx.deps.evidence, ctx.frames) == []
 
 
 async def test_failed_undefined_and_invalid_keep_full_diagnostics():
@@ -73,7 +73,7 @@ async def test_failed_undefined_and_invalid_keep_full_diagnostics():
     assert undefined["spec"]["method"] == "mean" and undefined["result"]["value"] is None and undefined["reason"]
     invalid = json.loads(await raw_response(ctx, {"method": "event_rate", "event": pred("won", "eq", "boolean", "true")}))
     assert invalid["status"] == "invalid" and invalid["claim"] is None and invalid["spec"] is None
-    assert invalid["allowed_corrections"] and invalid["reason"]
+    assert "allowed_corrections" not in invalid and invalid["reason"]
 
 
 @pytest.mark.parametrize("tamper", ["value", "group", "spec", "id"])
@@ -91,4 +91,4 @@ async def test_tampered_or_stale_claims_remain_rejected(tamper):
         claim["evidence_id"] = "stale/" + claim["evidence_id"]
     report = AnalystOutput(final_report_markdown="Result [[1]]", hypothesis_validation="Descriptive only.",
                            validation_notes=["Review."], claims=[ScalarClaim.model_validate(claim)])
-    assert any("Claim 1" in issue for issue in check_claims(report, ctx.deps.evidence, ctx.frames, set()))
+    assert any("Claim 1" in issue for issue in check_claims(report, ctx.deps.evidence, ctx.frames))

@@ -567,7 +567,7 @@ async def test_worked_paid_separate_sums_block_bare_approval_and_contradictory_a
         charts=[],
     )
     compiled = compile_report(draft, ctx.deps.evidence, obs)
-    assert not check_claims(compiled, ctx.deps.evidence, ctx.frames, set(), obligations=obs)
+    assert not check_claims(compiled, ctx.deps.evidence, ctx.frames, obligations=obs)
     assert immutable_blocker(ctx.deps.evidence, ctx.frames, set()) is None
 
     attempt = Attempt(
@@ -965,22 +965,18 @@ async def test_missing_pearson_pair_forces_full_analytical_recovery_never_wordin
                 final_report_markdown=f"x and z are positively correlated ([[{r1}]], [[{r2}]]).",
                 charts=[],
             ))
-        # Attempt 2 (full analytical recovery) measures x-z directly!
+        # Attempt 2 (full analytical recovery) measures x-z directly alongside fresh x-y and y-z.
+        xy = await measure(ctx, "pearson", table="Signals", column="x", second_column="y")
+        yz = await measure(ctx, "pearson", table="Signals", column="y", second_column="z")
         xz = await measure(ctx, "pearson", table="Signals", column="x", second_column="z")
-        r_xz = xz["report_refs"][0]
-        # Reuse deterministically replayed x-y and y-z refs too, plus the newly measured x-z.
-        replayed = [
-            evidence_ref(k)
-            for k, r in deps.evidence.records.items()
-            if r.source == "measurement" and r.origin == "replay" and r.status == "computed"
-        ]
-        all_refs = [*replayed, r_xz]
+        r_xy, r_yz, r_xz = xy["report_refs"][0], yz["report_refs"][0], xz["report_refs"][0]
+        all_refs = [r_xy, r_yz, r_xz]
         return SimpleNamespace(output=AnalystDraft(
             selected_evidence=all_refs,
             obligations=obligations_for_prompt(prompt, all_refs),
             unsupported_claims=[], material_limitations=[], validation_notes=["Measured x-z directly."],
             hypothesis_validation=f"x and z are negatively correlated ([[{r_xz}]]).",
-            final_report_markdown=f"Adjacent pairs [[{replayed[0]}]] and [[{replayed[1]}]] are zero; x and z are negatively correlated ([[{r_xz}]]).",
+            final_report_markdown=f"Adjacent pairs [[{r_xy}]] and [[{r_yz}]] are zero; x and z are negatively correlated ([[{r_xz}]]).",
             charts=[],
         ))
 
@@ -1245,7 +1241,7 @@ async def test_grouped_comparable_sums_ratio_margin_and_joint_interaction_contro
         charts=[],
     )
     compiled = compile_report(draft, ctx.deps.evidence)
-    assert check_claims(compiled, ctx.deps.evidence, ctx.frames, set()) == []
+    assert check_claims(compiled, ctx.deps.evidence, ctx.frames) == []
     assert immutable_blocker(ctx.deps.evidence, ctx.frames, set()) is None
     attempt = Attempt(evidence=ctx.deps.evidence, report=compiled, issues=())
     checks = attempt.bind_evidence_checks(ctx.frames)
@@ -1363,7 +1359,7 @@ async def test_grouped_comparable_sums_ratio_margin_and_joint_interaction_contro
         charts=[],
     )
     compiled2 = compile_report(draft2, ctx.deps.evidence)
-    assert check_claims(compiled2, ctx.deps.evidence, ctx.frames, set()) == []
+    assert check_claims(compiled2, ctx.deps.evidence, ctx.frames) == []
     attempt2 = Attempt(evidence=ctx.deps.evidence, report=compiled2, issues=())
     checks2 = attempt2.bind_evidence_checks(ctx.frames)
     assert [c["kind"] for c in checks2] == ["comparable_sums", "association", "association"]
@@ -1488,7 +1484,7 @@ async def test_v2_defect_1_grouped_pearson_binds_direction_to_typed_group_keys_a
     ref = res["report_refs"][0]
     draft = draft_for(ref, "x and y are positively correlated in both East and West")
     compiled = compile_report(draft, ctx.deps.evidence)
-    assert check_claims(compiled, ctx.deps.evidence, ctx.frames, set()) == []
+    assert check_claims(compiled, ctx.deps.evidence, ctx.frames) == []
     assert immutable_blocker(ctx.deps.evidence, ctx.frames, set()) is None
 
     attempt = Attempt(evidence=ctx.deps.evidence, report=compiled, issues=())
@@ -1797,7 +1793,7 @@ async def test_v2_defect_2_ratio_margin_exact_contract_binding_and_controls():
         charts=[],
     )
     compiled = compile_report(draft, ctx.deps.evidence)
-    assert check_claims(compiled, ctx.deps.evidence, ctx.frames, set()) == []
+    assert check_claims(compiled, ctx.deps.evidence, ctx.frames) == []
     assert immutable_blocker(ctx.deps.evidence, ctx.frames, set()) is None
 
     attempt = Attempt(evidence=ctx.deps.evidence, report=compiled, issues=())
@@ -1904,7 +1900,7 @@ async def test_v2_defect_2_ratio_margin_exact_contract_binding_and_controls():
         charts=[],
     )
     compiled2 = compile_report(draft2, ctx.deps.evidence)
-    assert check_claims(compiled2, ctx.deps.evidence, ctx.frames, set()) == []
+    assert check_claims(compiled2, ctx.deps.evidence, ctx.frames) == []
     attempt2 = Attempt(evidence=ctx.deps.evidence, report=compiled2, issues=())
     attempt2.bind_evidence_checks(ctx.frames)
     approved2 = CriticReport(
@@ -1993,7 +1989,7 @@ async def test_v2_defect_3_interaction_requires_substantive_cross_dimension_evid
         charts=[],
     )
     compiled = compile_report(draft, ctx.deps.evidence)
-    assert check_claims(compiled, ctx.deps.evidence, ctx.frames, set()) == []
+    assert check_claims(compiled, ctx.deps.evidence, ctx.frames) == []
     assert immutable_blocker(ctx.deps.evidence, ctx.frames, set()) is None
     attempt = Attempt(evidence=ctx.deps.evidence, report=compiled, issues=())
     checks = attempt.bind_evidence_checks(ctx.frames)
@@ -2164,16 +2160,25 @@ async def test_v2_unmeasured_profit_margin_and_unsupported_interaction_force_ana
                 final_report_markdown=f"Sales [[{refs[0]}]], cost [[{refs[1]}]], profit [[{refs[2]}]], cost ratio [[{refs[3]}]].",
                 charts=[],
             ))
-        # Attempt 2 (full analytical recovery): directly measures profit/sales!
+        # Attempt 2 (full analytical recovery): directly measures profit/sales alongside fresh sums!
+        s_sales = await measure(ctx, "sum", table="Finance", column="sales")
+        s_cost = await measure(ctx, "sum", table="Finance", column="cost")
+        s_profit = await measure(ctx, "sum", table="Finance", column="profit")
+        r_cost = await measure(
+            ctx, "ratio_of_sums", table="Finance",
+            numerator_column="cost", denominator_column="sales",
+            missing_policy="complete_pairs", ratio_scale="percent",
+        )
         r_profit = await measure(
             ctx, "ratio_of_sums", table="Finance",
             numerator_column="profit", denominator_column="sales",
             missing_policy="complete_pairs", ratio_scale="percent",
         )
         replayed = [
-            evidence_ref(k)
-            for k, r in deps.evidence.records.items()
-            if r.source == "measurement" and r.origin == "replay" and r.status == "computed"
+            s_sales["report_refs"][0],
+            s_cost["report_refs"][0],
+            s_profit["report_refs"][0],
+            r_cost["report_refs"][0],
         ]
         all_refs = [*replayed, r_profit["report_refs"][0]]
         return SimpleNamespace(output=AnalystDraft(
@@ -2287,25 +2292,22 @@ async def test_v2_unsupported_interaction_forces_full_analytical_recovery_and_pa
                 final_report_markdown=f"Overall association [[{refs[0]}]] and cell counts [[{refs[1]}]] suggest a subgroup interaction.",
                 charts=[],
             ))
-        # Attempt 2 (full analytical recovery): measure grouped pearson(x, z) by region!
+        # Attempt 2 (full analytical recovery): measure overall and grouped pearson(x, z) by region!
+        c_xz = await measure(ctx, "pearson", table="Regional", column="x", second_column="z")
         c_grp = await measure(
             ctx, "pearson", table="Regional", column="x", second_column="z",
             grouping={"columns": ["region"], "missing": "exclude"},
         )
-        replayed = [
-            evidence_ref(k)
-            for k, r in deps.evidence.records.items()
-            if r.source == "measurement" and r.origin == "replay" and r.status == "computed"
-        ]
+        r_xz = c_xz["report_refs"][0]
         r_grp = c_grp["report_refs"][0]
-        all_refs = [*replayed, r_grp]
+        all_refs = [r_xz, r_grp]
         return SimpleNamespace(output=AnalystDraft(
             selected_evidence=all_refs,
             obligations=obligations_for_prompt(prompt, all_refs),
             unsupported_claims=[], material_limitations=[], validation_notes=["Measured grouped pearson by region."],
             hypothesis_validation=f"Grouped association by region flips from negative in East to positive in West ([[{r_grp}]]).",
             final_report_markdown=(
-                f"Overall association [[{replayed[0]}]] masks opposing regional patterns; "
+                f"Overall association [[{r_xz}]] masks opposing regional patterns; "
                 f"grouped association [[{r_grp}]] shows negative correlation in East and positive correlation in West."
             ),
             charts=[],
@@ -2438,7 +2440,7 @@ async def test_v3_grouped_pearson_identical_coefficients_reject_variation_and_pr
     ref = res["report_refs"][0]
     draft = draft_for(ref, "Regional x-y correlation")
     compiled = compile_report(draft, ctx.deps.evidence)
-    assert check_claims(compiled, ctx.deps.evidence, ctx.frames, set()) == []
+    assert check_claims(compiled, ctx.deps.evidence, ctx.frames) == []
     assert immutable_blocker(ctx.deps.evidence, ctx.frames, set()) is None
 
     attempt = Attempt(evidence=ctx.deps.evidence, report=compiled, issues=())

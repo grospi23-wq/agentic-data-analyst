@@ -312,13 +312,13 @@ async def test_optional_exploratory_finding_can_be_withdrawn_while_mandatory_obl
     async def analyst(prompt, *, deps):
         calls["n"] += 1
         ctx = SimpleNamespace(deps=deps)
-        # Mandatory measurement supporting Q1 & H_business.
-        mandatory = await measure(ctx, "sum", table="Sales", column="amount", required=True)
+        # Primary measurement supporting Q1 & H_business.
+        mandatory = await measure(ctx, "sum", table="Sales", column="amount")
         m_ref = mandatory["report_refs"][0]
         obs = obligations_for_prompt(prompt, [m_ref])
         if calls["n"] == 1:
-            # Optional exploratory side finding (required=False), NOT bound to an obligation.
-            optional = await measure(ctx, "mean", table="Sales", column="cost", required=False)
+            # Exploratory side finding NOT bound to an obligation.
+            optional = await measure(ctx, "mean", table="Sales", column="cost")
             o_ref = optional["report_refs"][0]
             return SimpleNamespace(output=AnalystDraft(
                 selected_evidence=[m_ref, o_ref],
@@ -429,7 +429,8 @@ async def test_narrow_undefined_ratio_exception_preserves_obligation_boundary(q1
         assert result["reason"] == "Analytical obligation Q1 is unresolved."
     else:
         assert result["presentation_status"] == "generated", result["reason"]
-        assert "full group ranking is unavailable" in result["narrative"]
+        critic_payload = json.loads(runtime.critic.await_args.args[0])
+        assert len(critic_payload["measurement_audit"]["failed_or_undefined"]) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -470,43 +471,10 @@ async def test_obligation_summary_cannot_cite_evidence_absent_from_evidence_refs
         ],
     })
     compiled = compile_report(valid_draft, ctx.deps.evidence, obs)
-    assert not check_claims(compiled, ctx.deps.evidence, ctx.frames, set(), obligations=obs)
+    assert not check_claims(compiled, ctx.deps.evidence, ctx.frames, obligations=obs)
     compiled.obligations[1].claim_refs = [2]  # summary cites [[1]], but claim_refs only declares [2]
-    issues = check_claims(compiled, ctx.deps.evidence, ctx.frames, set(), obligations=obs)
+    issues = check_claims(compiled, ctx.deps.evidence, ctx.frames, obligations=obs)
     assert any("summary cites claims absent from its claim_refs" in i for i in issues)
-
-
-async def test_optional_measurement_cannot_support_mandatory_obligation_and_recovers_with_required_true(sources, runtime):
-    runtime.auto_obligations = False
-    runtime.single.return_value.output.primary_questions = ["What is total sales revenue?"]
-    prompts = []
-
-    async def analyst(prompt, *, deps):
-        prompts.append(prompt)
-        ctx = SimpleNamespace(deps=deps)
-        # Attempt 1 mistakenly measures Q1's revenue with required=False; Attempt 2 re-measures with required=True.
-        rev = await measure(ctx, "sum", table="Sales", column="amount", required=len(prompts) > 1)
-        rev_ref = rev["report_refs"][0]
-        # Include an unrelated optional cost average (required=False) on Attempt 1 only, cited in narrative, not obligations.
-        if len(prompts) == 1:
-            opt_cost = await measure(ctx, "mean", table="Sales", column="cost", required=False)
-            opt_ref = opt_cost["report_refs"][0]
-            return SimpleNamespace(output=AnalystDraft(
-                selected_evidence=[rev_ref, opt_ref],
-                obligations=obligations_for_prompt(prompt, [rev_ref]),
-                unsupported_claims=[], material_limitations=[], validation_notes=["Measured sales."],
-                hypothesis_validation=f"Sales total [[{rev_ref}]].",
-                final_report_markdown=f"Sales total [[{rev_ref}]]. Optional side cost [[{opt_ref}]].",
-                charts=[],
-            ))
-        return SimpleNamespace(output=draft_for(rev_ref, "Sales total", obligations=obligations_for_prompt(prompt, [rev_ref])))
-
-    runtime.analyst.side_effect = analyst
-    result = await run_route("csv", sources)
-    assert runtime.analyst.await_count == 2
-    assert result["presentation_status"] == "generated", result["reason"]
-    diag2 = json.loads(prompts[1].split("Previous decision and diagnostics:\n")[1].split("\n\nPrevious attempt:")[0])
-    assert any("optional measurement (required=false)" in f for f in diag2["check_failures"])
 
 
 async def test_uncompiled_obligation_responses_are_preserved_in_retry_context_after_compilation_error(sources, runtime):
@@ -539,7 +507,7 @@ async def test_uncompiled_obligation_responses_are_preserved_in_retry_context_af
     result = await run_route("csv", sources)
     assert runtime.analyst.await_count == 2
     assert result["presentation_status"] == "generated", result["reason"]
-    rctx = json.loads(prompts[1].split("Previous attempt:\n")[1].split("\nMeasurements to repeat")[0])
+    rctx = json.loads(prompts[1].split("Previous attempt:\n")[1].split("\nCurrent evidence:\n")[0])
     # Uncompiled AnalystOutput keeps obligations=[], while historical_draft_obligations preserves prior work.
     assert rctx["report"]["obligations"] == []
     hist_obs = rctx["historical_draft_obligations"]
@@ -585,7 +553,7 @@ async def test_unknown_obligation_id_is_not_echoed_in_errors(sources, runtime):
     )
     compiled.obligations[1].obligation_id = secret_id
     compiled.obligations[1].status = "unresolved"
-    issues = check_claims(compiled, ctx.deps.evidence, ctx.frames, set(), obligations=obs)
+    issues = check_claims(compiled, ctx.deps.evidence, ctx.frames, obligations=obs)
     assert any("does not match the original CDO obligations" in i for i in issues)
     assert all(secret_id not in i for i in issues)
 

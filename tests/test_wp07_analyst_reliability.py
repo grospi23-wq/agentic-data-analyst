@@ -46,12 +46,12 @@ def _build_ledger(df: pd.DataFrame, *, table: str = "Sales", attempt_id: str = "
     return ledger, fp
 
 
-def _add_meas(ledger: EvidenceLedger, df: pd.DataFrame, fp: str, spec: MeasurementSpec, *, required: bool = True, origin: str = "tool"):
+def _add_meas(ledger: EvidenceLedger, df: pd.DataFrame, fp: str, spec: MeasurementSpec, *, origin: str = "tool"):
     res = calculate(spec, df)
     status = "computed" if res.defined else "undefined"
     key = ledger.add(Evidence(
         source="measurement", status=status, table=spec.table, spec=spec, result=res,
-        fingerprint=fp, required=required, origin=origin,
+        fingerprint=fp, origin=origin,
     ))
     refs = report_refs(key, ledger.records[key])
     return key, (refs[0] if refs else None)
@@ -79,7 +79,8 @@ def test_schema_and_prompts_clarify_unsupported_claims_charts_and_retry_retentio
     root = Path(__file__).resolve().parents[1]
     synth = (root / "prompts/analyst_synthesis.txt").read_text(encoding="utf-8")
     retry = (root / "prompts/analyst_retry.txt").read_text(encoding="utf-8")
-    assert "do NOT place a permitted undefined ratio limitation alone in" in synth
+    assert "material_limitations rather than unsupported_claims" in synth
+    assert "required=true" not in synth and "required=false" not in synth
     assert "EXACTLY ONE grouped report_ref" in synth
     assert "Scalar bar chart" in synth
     assert "Preserve useful compatible charts" in retry
@@ -87,7 +88,7 @@ def test_schema_and_prompts_clarify_unsupported_claims_charts_and_retry_retentio
     assert "material_limitations instead of" in retry
 
 
-def test_permitted_undefined_ratio_vs_mixed_unresolved_claim_gate():
+def test_undefined_ratio_disclosed_in_limitations_vs_mixed_unresolved_claim_gate():
     df = pd.DataFrame({
         "status": ["Fulfilled", "Fulfilled", "Cancelled"],
         "sales": [100, 200, 0],
@@ -104,11 +105,9 @@ def test_permitted_undefined_ratio_vs_mixed_unresolved_claim_gate():
         missing_policy="complete_pairs", ratio_scale="percent",
         grouping={"columns": ["status"], "missing": "exclude", "view": "rank", "limit": 7},
     ))
-    assert len(ledger.ratio_limitations()) == 1
-    required = {r.metric() for r in ledger.records.values() if r.source == "measurement" and r.required}
     obs = obligations_for(["Compare sales and margin by status."], "Status differs.")
 
-    # (a) Disclosing permitted undefined ratio in material_limitations (empty unsupported_claims) passes.
+    # (a) Disclosing undefined ratio in material_limitations (empty unsupported_claims) passes.
     clean_draft = AnalystDraft(
         selected_evidence=[ref_sales],
         obligations=[
@@ -125,8 +124,7 @@ def test_permitted_undefined_ratio_vs_mixed_unresolved_claim_gate():
         charts=[DraftChart(chart_type="bar", group_series="measure", evidence_refs=[ref_sales])],
     )
     rep_clean = compile_report(clean_draft, ledger, obs)
-    assert check_claims(rep_clean, ledger, frames, required, obligations=obs) == []
-    assert rep_clean.numeric_limitations == ledger.ratio_limitations()
+    assert check_claims(rep_clean, ledger, frames, obligations=obs) == []
 
     # (b) Mixed entry in unsupported_claims STILL blocks publication fail-closed (never auto-deleted).
     mixed_draft = clean_draft.model_copy(update={
@@ -135,7 +133,7 @@ def test_permitted_undefined_ratio_vs_mixed_unresolved_claim_gate():
         ]
     })
     rep_mixed = compile_report(mixed_draft, ledger, obs)
-    issues = check_claims(rep_mixed, ledger, frames, required, obligations=obs)
+    issues = check_claims(rep_mixed, ledger, frames, obligations=obs)
     assert issues == ["Unresolved analytical obligations remain in unsupported_claims (1 item(s))."]
 
 
@@ -161,14 +159,14 @@ def test_diagnose_draft_collects_multi_defect_categories_and_stays_fail_closed()
     ))
     _, ref_opt = _add_meas(ledger, df, fp, MeasurementSpec(
         table="Sales", method="sum", column="sales",
-    ), required=False)
+    ))
 
     # Prior attempt snapshot for historical ref detection
     hist_ledger, _ = _build_ledger(df, attempt_id="att-1")
     _, hist_ref = _add_meas(hist_ledger, df, fp, MeasurementSpec(table="Sales", method="sum", column="sales"))
     hist_snap = HistoricalAttemptEvidence(
         attempt_number=1, attempt_id="att-1", records=dict(hist_ledger.records),
-        invalid_requests={}, source_fingerprints=dict(hist_ledger.source_fingerprints),
+        source_fingerprints=dict(hist_ledger.source_fingerprints),
     )
 
     obs = obligations_for(["Compare channel sales and profit."], "Channel performance varies.")
@@ -199,8 +197,7 @@ def test_diagnose_draft_collects_multi_defect_categories_and_stays_fail_closed()
         primary_questions=("Compare channel sales and profit.",),
         business_hypothesis="Channel performance varies.",
     )
-    required = {r.metric() for r in ledger.records.values() if r.source == "measurement" and r.required}
-    missions._validate_candidate(attempt, bad_draft, frames, required, missing_profile=False)
+    missions._validate_candidate(attempt, bad_draft, frames, missing_profile=False)
 
     # Original primary compilation error preserved, zero verified claims, zero TextIssue enum values.
     assert attempt.report is not None and attempt.report.claims == []
@@ -210,7 +207,6 @@ def test_diagnose_draft_collects_multi_defect_categories_and_stays_fail_closed()
     assert "historical evidence reference from a prior attempt" in joined
     assert "A grouped series must come from one common measurement." in joined
     assert "missing from selected_evidence" in joined
-    assert "Optional measurement evidence cannot back mandatory" in joined
     assert "cites evidence absent from its evidence_refs" in joined
     assert "Unreferenced literal digits detected in hypothesis_validation" in joined
     # Raw ref strings and literal values never leak.
@@ -402,8 +398,8 @@ def test_analyst_retry_context_omits_internal_id_maps_compacts_revisions_and_pre
     spec_c = MeasurementSpec(table="Sales", method="sum", column="cost")
     k1_s, ref1_s = _add_meas(att1.evidence, df, frame_digest(df), spec_s, origin="tool")
     k1_c, ref1_c = _add_meas(att1.evidence, df, frame_digest(df), spec_c, origin="tool")
-    k2_s, ref2_s = _add_meas(att2.evidence, df, frame_digest(df), spec_s, origin="replay")
-    k2_c, ref2_c = _add_meas(att2.evidence, df, frame_digest(df), spec_c, origin="replay")
+    k2_s, ref2_s = _add_meas(att2.evidence, df, frame_digest(df), spec_s, origin="tool")
+    k2_c, ref2_c = _add_meas(att2.evidence, df, frame_digest(df), spec_c, origin="tool")
 
     d1 = AnalystDraft(
         selected_evidence=[ref1_s, ref1_c],
@@ -464,7 +460,7 @@ def test_diagnose_draft_ambiguous_bare_legacy_ref_and_char_budget_truncation():
     legacy_res = calculate(legacy_spec, df)
     legacy_key = ledger.add(Evidence(
         source="measurement", status="computed", table="Sales", missing_column="region",
-        numerator=1, denominator=2, spec=legacy_spec, result=legacy_res, fingerprint=fp, required=True,
+        numerator=1, denominator=2, spec=legacy_spec, result=legacy_res, fingerprint=fp,
     ))
     bare_legacy = evidence_ref(legacy_key)
     _, typed_ref = _add_meas(ledger, df, fp, MeasurementSpec(table="Sales", method="sum", column="sales"))
@@ -540,7 +536,7 @@ def test_analyst_retry_context_fallbacks_and_revision_compaction_stages():
         att.evidence.add_profiles({"Sales": get_full_profile(df)}, frames)
     spec = MeasurementSpec(table="Sales", method="sum", column="sales")
     k1, ref1 = _add_meas(att1.evidence, df, frame_digest(df), spec, origin="tool")
-    k2, ref2 = _add_meas(att2.evidence, df, frame_digest(df), spec, origin="replay")
+    k2, ref2 = _add_meas(att2.evidence, df, frame_digest(df), spec, origin="tool")
 
     # Add 5 heterogeneous revision records and verify compaction + max_revisions truncation.
     att1.revisions = [
@@ -674,15 +670,26 @@ async def test_end_to_end_multi_attempt_mission_diagnostics_retry_retention_and_
             }
             return ModelResponse(parts=[ToolCallPart(out_tool, bad_draft, tool_call_id="fin1")])
 
-        # Attempt 2: resolve replayed refs purely via historical_measurement_report_ref_to_current_ref!
-        retry_p = seen_analyst_prompts[-1]
-        prev_marker = "Previous attempt review:\n"
-        prev_block = retry_p.split(prev_marker, 1)[1] if prev_marker in retry_p else retry_p.split("Previous attempt:\n", 1)[1]
-        dec = json.JSONDecoder()
-        prev_ctx, _ = dec.raw_decode(prev_block.lstrip())
-        ref_map = prev_ctx["historical_measurement_report_ref_to_current_ref"]
-        r1 = ref_map[attempt1_refs[0]]
-        r2 = ref_map[attempt1_refs[1]]
+        # Attempt 2: re-measure grouped revenue fresh and fix all multi-defect draft errors!
+        if not tool_returns:
+            return ModelResponse(parts=[
+                ToolCallPart("measure_table", {
+                    "table": "Sales",
+                    "measurement": {
+                        "method": "sum", "column": "revenue",
+                        "grouping": {"columns": ["region"], "missing": "exclude", "view": "rank", "limit": 7},
+                    },
+                }, tool_call_id="m3"),
+                ToolCallPart("measure_table", {
+                    "table": "Sales",
+                    "measurement": {
+                        "method": "mean", "column": "revenue",
+                        "grouping": {"columns": ["region"], "missing": "exclude", "view": "rank", "limit": 7},
+                    },
+                }, tool_call_id="m4"),
+            ])
+        refs = [r["report_refs"][0] for r in tool_returns if isinstance(r, dict) and r.get("report_refs")]
+        r1, r2 = refs[0], refs[1]
         good_draft = {
             "selected_evidence": [r1, r2],
             "obligations": [
@@ -722,15 +729,14 @@ async def test_end_to_end_multi_attempt_mission_diagnostics_retry_retention_and_
     assert "missing from selected_evidence" in retry_prompt
     assert "historical_profiler_evidence_to_current_id" not in retry_prompt
     assert "historical_measurement_evidence_to_current_id" not in retry_prompt
-    assert "historical_measurement_report_ref_to_current_ref" in retry_prompt
+    assert "historical_profiler_report_ref_to_current_ref" in retry_prompt
     assert "prior_chart_proposals" in retry_prompt
     prev_block = retry_prompt.split("Previous attempt:\n", 1)[1]
     prev_ctx, _ = json.JSONDecoder().raw_decode(prev_block.lstrip())
     assert len(prev_ctx["prior_chart_proposals"]) == 1
     prop = prev_ctx["prior_chart_proposals"][0]
     assert prop["chart_type"] == "bar" and prop["group_series"] == "measure"
-    mapped = prev_ctx["historical_measurement_report_ref_to_current_ref"]
-    assert prop["current_evidence_refs"] == [mapped[attempt1_refs[0]], mapped[attempt1_refs[1]]]
+    assert prop["unmapped_evidence_count"] == 2
     assert [s["method"] for s in prop["scopes"]] == ["sum", "mean"]
     assert [s["grouping"] for s in prop["scopes"]] == [["region"], ["region"]]
 
@@ -791,12 +797,12 @@ def test_retry_context_preserves_actionable_lost_evidence_units_and_chart_propos
         _, r_cost = _add_meas(att.evidence, df, fp, spec_cost, origin=origin)
         r_opt = None
         if include_optional:
-            _, r_opt = _add_meas(att.evidence, df, fp, spec_opt, required=False, origin="tool")
+            _, r_opt = _add_meas(att.evidence, df, fp, spec_opt, origin="tool")
         leg_res = calculate(spec_legacy, df)
         leg_key = att.evidence.add(Evidence(
             source="measurement", status="computed", table="Sales", missing_column="region",
             numerator=1, denominator=4, spec=spec_legacy, result=leg_res, fingerprint=fp,
-            required=True, origin=origin,
+            origin=origin,
         ))
         leg_refs = report_refs(leg_key, att.evidence.records[leg_key])
         r_leg_count = next(r for r in leg_refs if r.endswith(":count"))
@@ -807,8 +813,8 @@ def test_retry_context_preserves_actionable_lost_evidence_units_and_chart_propos
         }
 
     att1, refs1 = setup_attempt("att-1", origin="tool", include_optional=True)
-    att2, refs2 = setup_attempt("att-2", origin="replay", include_optional=False)
-    att3, refs3 = setup_attempt("att-3", origin="replay", include_optional=False)
+    att2, refs2 = setup_attempt("att-2", origin="tool", include_optional=False)
+    att3, refs3 = setup_attempt("att-3", origin="tool", include_optional=False)
 
     # Attempt 1 proposes two distinct charts (one invalid multi-ref grouped, one valid scalar) and fails compilation.
     draft1 = AnalystDraft(
@@ -934,59 +940,6 @@ def test_retry_context_preserves_actionable_lost_evidence_units_and_chart_propos
     assert b_rev["changes"]["charts"]["omitted_lost_charts"] == 1
 
 
-def test_diagnose_draft_diagnoses_optional_obligation_and_missing_selection_independently():
-    """Finding 2: An optional measurement in obligation evidence_refs that is ALSO missing from
-    selected_evidence must surface BOTH obligation ineligibility and selection absence independently,
-    without recommending adding the optional measurement as sufficient support."""
-    df = pd.DataFrame({"sales": [100, 200], "cost": [60, 120]})
-    frames = {"Sales": df}
-    ledger, fp = _build_ledger(df)
-    _, ref_req = _add_meas(ledger, df, fp, MeasurementSpec(table="Sales", method="sum", column="sales"), required=True)
-    _, ref_opt = _add_meas(ledger, df, fp, MeasurementSpec(table="Sales", method="mean", column="cost"), required=False)
-    obs = obligations_for(["Summarize sales and cost."], "Sales exceed cost.")
-
-    # Both defects simultaneously on Q1: ref_opt is optional AND absent from selected_evidence!
-    # Also on H_business: ref_req is required & eligible, absent from selected_evidence.
-    draft = AnalystDraft(
-        selected_evidence=[],
-        obligations=[
-            DraftObligation(obligation_id="H_business", status="answered", evidence_refs=[ref_req],
-                            summary=f"Sales sum [[{ref_req}]]."),
-            DraftObligation(obligation_id="Q1", status="answered", evidence_refs=[ref_opt],
-                            summary=f"Cost mean [[{ref_opt}]]."),
-        ],
-        unsupported_claims=[],
-        material_limitations=[],
-        validation_notes=[],
-        hypothesis_validation=f"Sales [[{ref_req}]].",
-        final_report_markdown=f"Sales [[{ref_req}]] and cost [[{ref_opt}]].",
-        charts=[],
-    )
-
-    with pytest.raises(CompilationError) as exc_info:
-        compile_report(draft, ledger, obs)
-
-    attempt = Attempt(
-        evidence=ledger,
-        primary_questions=("Summarize sales and cost.",),
-        business_hypothesis="Sales exceed cost.",
-    )
-    required = {r.metric() for r in ledger.records.values() if r.source == "measurement" and r.required}
-    missions._validate_candidate(attempt, draft, frames, required, missing_profile=False)
-
-    assert attempt.report is not None and attempt.report.claims == []
-    assert not any(isinstance(i, TextIssue) for i in attempt.issues)
-    joined = "\n".join(attempt.issues)
-    # 1) Optional measurement ineligibility is NEVER skipped when also missing from selected_evidence.
-    assert "Optional measurement evidence cannot back mandatory obligation Q1 evidence_refs; use required measurements." in joined
-    # 2) Selection membership is diagnosed independently WITHOUT telling the Analyst to keep/add the optional ref.
-    assert "An evidence reference in obligation Q1 evidence_refs is absent from selected_evidence" in joined
-    assert "replace with a required measurement" in joined
-    assert "A current report_ref cited in obligation Q1 evidence_refs is missing from selected_evidence; add it to selected_evidence." not in joined
-    # 3) Eligible required ref missing from selected_evidence still gets normal add-to-selection guidance.
-    assert "A current report_ref cited in obligation H_business evidence_refs is missing from selected_evidence; add it to selected_evidence." in joined
-
-
 def test_compact_diagnostics_block_untrusted_obligation_ids_cited_in_and_chart_canaries():
     """Finding 3: Adversarial canary strings in untrusted obligation IDs, selection_reconciliation
     cited_in metadata, fabricated refs, and malformed chart proposals must never leak into compact
@@ -1002,7 +955,7 @@ def test_compact_diagnostics_block_untrusted_obligation_ids_cited_in_and_chart_c
         att.evidence.add_profiles({"Sales": get_full_profile(df)}, frames)
     spec = MeasurementSpec(table="Sales", method="sum", column="sales")
     _, ref1 = _add_meas(att1.evidence, df, fp, spec, origin="tool")
-    _, ref2 = _add_meas(att2.evidence, df, fp, spec, origin="replay")
+    _, ref2 = _add_meas(att2.evidence, df, fp, spec, origin="tool")
 
     att1.revisions = [
         {
@@ -1097,7 +1050,7 @@ def test_chart_allowlists_match_draft_chart_schema_and_sanitize_unsupported_valu
         grouping={"columns": ["region"], "missing": "exclude", "view": "pareto", "limit": 7},
     )
     _, ref1 = _add_meas(att1.evidence, df, fp, spec, origin="tool")
-    _, ref2 = _add_meas(att2.evidence, df, fp, spec, origin="replay")
+    _, ref2 = _add_meas(att2.evidence, df, fp, spec, origin="tool")
 
     att1.draft_charts = (
         DraftChart(chart_type="line", group_series="cumulative", evidence_refs=[ref1]),
@@ -1123,105 +1076,3 @@ def test_chart_allowlists_match_draft_chart_schema_and_sanitize_unsupported_valu
     # Unsupported scatter/count sanitized to "unknown".
     assert lost[1]["chart_type"] == "unknown" and lost[1]["group_series"] == "unknown"
     assert lost[1]["current_evidence_refs"] == [ref2]
-
-
-def test_optional_first_and_optional_only_mandatory_obligation_primary_error_consistency():
-    """Closeout 2: Primary CompilationError and supplementary diagnostics must consistently
-    require replacing an optional measurement in a mandatory obligation (optional-first and
-    optional-only cases), while preserving valid optional narrative citations."""
-    df = pd.DataFrame({"sales": [100, 200], "cost": [60, 120]})
-    frames = {"Sales": df}
-    ledger, fp = _build_ledger(df)
-    _, ref_req = _add_meas(ledger, df, fp, MeasurementSpec(table="Sales", method="sum", column="sales"), required=True)
-    _, ref_opt = _add_meas(ledger, df, fp, MeasurementSpec(table="Sales", method="mean", column="cost"), required=False)
-    obs = obligations_for(["Summarize sales and cost."], "Sales exceed cost.")
-    required = {r.metric() for r in ledger.records.values() if r.source == "measurement" and r.required}
-
-    # (a) Optional-first ordering: H_business (first obligation) has optional ref missing from selected_evidence,
-    # followed by Q1 with eligible required ref missing from selected_evidence.
-    draft_opt_first = AnalystDraft(
-        selected_evidence=[],
-        obligations=[
-            DraftObligation(obligation_id="H_business", status="answered", evidence_refs=[ref_opt],
-                            summary=f"Cost mean [[{ref_opt}]]."),
-            DraftObligation(obligation_id="Q1", status="answered", evidence_refs=[ref_req],
-                            summary=f"Sales sum [[{ref_req}]]."),
-        ],
-        unsupported_claims=[],
-        material_limitations=[],
-        validation_notes=[],
-        hypothesis_validation=f"Sales [[{ref_req}]].",
-        final_report_markdown=f"Sales [[{ref_req}]] and cost [[{ref_opt}]].",
-        charts=[],
-    )
-    with pytest.raises(CompilationError) as exc_first:
-        compile_report(draft_opt_first, ledger, obs)
-    assert "replace with a required measurement" in str(exc_first.value)
-    assert "add it to selected_evidence" not in str(exc_first.value)
-
-    att_first = Attempt(
-        evidence=ledger,
-        primary_questions=("Summarize sales and cost.",),
-        business_hypothesis="Sales exceed cost.",
-    )
-    missions._validate_candidate(att_first, draft_opt_first, frames, required, missing_profile=False)
-    assert att_first.report is not None and att_first.report.claims == []
-    assert not any(isinstance(i, TextIssue) for i in att_first.issues)
-    assert att_first.issues[0] == str(exc_first.value)
-    joined_first = "\n".join(att_first.issues)
-    assert "Optional measurement evidence cannot back mandatory obligation H_business evidence_refs; use required measurements." in joined_first
-    assert "A current report_ref cited in obligation H_business evidence_refs is missing from selected_evidence; add it to selected_evidence." not in joined_first
-    assert "A current report_ref cited in obligation Q1 evidence_refs is missing from selected_evidence; add it to selected_evidence." in joined_first
-
-    # (b) Optional-only case: H_business is valid and selected; ONLY Q1 cites missing optional ref.
-    draft_opt_only = AnalystDraft(
-        selected_evidence=[ref_req],
-        obligations=[
-            DraftObligation(obligation_id="H_business", status="answered", evidence_refs=[ref_req],
-                            summary=f"Sales sum [[{ref_req}]]."),
-            DraftObligation(obligation_id="Q1", status="answered", evidence_refs=[ref_opt],
-                            summary=f"Cost mean [[{ref_opt}]]."),
-        ],
-        unsupported_claims=[],
-        material_limitations=[],
-        validation_notes=[],
-        hypothesis_validation=f"Sales [[{ref_req}]].",
-        final_report_markdown=f"Sales [[{ref_req}]].",
-        charts=[],
-    )
-    with pytest.raises(CompilationError) as exc_only:
-        compile_report(draft_opt_only, ledger, obs)
-    assert "replace with a required measurement" in str(exc_only.value)
-    assert "add it to selected_evidence" not in str(exc_only.value)
-
-    att_only = Attempt(
-        evidence=ledger,
-        primary_questions=("Summarize sales and cost.",),
-        business_hypothesis="Sales exceed cost.",
-    )
-    missions._validate_candidate(att_only, draft_opt_only, frames, required, missing_profile=False)
-    assert att_only.report is not None and att_only.report.claims == []
-    assert not any(isinstance(i, TextIssue) for i in att_only.issues)
-    joined_only = "\n".join(att_only.issues)
-    assert "add it to selected_evidence" not in joined_only
-    assert "Optional measurement evidence cannot back mandatory obligation Q1 evidence_refs; use required measurements." in joined_only
-
-    # (c) Valid optional narrative citation preserved: required measurement backs mandatory obligations,
-    # while optional measurement is selected and cited only in final_report_markdown.
-    draft_valid_opt_narrative = AnalystDraft(
-        selected_evidence=[ref_req, ref_opt],
-        obligations=[
-            DraftObligation(obligation_id="H_business", status="answered", evidence_refs=[ref_req],
-                            summary=f"Sales sum [[{ref_req}]]."),
-            DraftObligation(obligation_id="Q1", status="answered", evidence_refs=[ref_req],
-                            summary=f"Sales sum [[{ref_req}]]."),
-        ],
-        unsupported_claims=[],
-        material_limitations=[],
-        validation_notes=["Verified required sales sum; included optional cost context in narrative."],
-        hypothesis_validation=f"Sales [[{ref_req}]].",
-        final_report_markdown=f"Sales sum [[{ref_req}]] alongside optional mean cost context [[{ref_opt}]].",
-        charts=[],
-    )
-    rep_valid = compile_report(draft_valid_opt_narrative, ledger, obs)
-    assert check_claims(rep_valid, ledger, frames, required, obligations=obs) == []

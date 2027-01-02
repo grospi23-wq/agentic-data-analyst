@@ -8,7 +8,6 @@ Maintains backward compatibility for tests via function aliases.
 
 import asyncio
 from contextlib import asynccontextmanager
-from dataclasses import replace
 import inspect
 import json
 import pickle
@@ -42,7 +41,6 @@ from agents import (
     multi_orchestrator_agent,
     load_prompt,
     get_execution_backend,
-    replay_required_measurements,
 )
 from memory_schema import (
     AnalystMemoryStore,
@@ -76,7 +74,7 @@ from lib.revision import (
 )
 from lib.selection import draft_digest, reconcile_selection
 from lib.validation import (
-    Attempt, EvidenceLedger, HistoricalAttemptEvidence, Metric, ReplayTarget, Review, TextIssue,
+    Attempt, EvidenceLedger, HistoricalAttemptEvidence, Review, TextIssue,
     analyst_retry_context, blocker_binding_digest, build_blocker_bindings, check_claims,
     immutable_blocker, render_claims, retry_review_context, shared_requirements_binding_digest,
 )
@@ -207,7 +205,7 @@ async def _run_critic_review(
 
 
 def _validate_candidate(attempt: Attempt, draft: AnalystDraft, frames: dict[str, pd.DataFrame],
-                        required: set[Metric], missing_profile: bool) -> None:
+                        missing_profile: bool) -> None:
     """Compile and independently verify every candidate against the same trusted frames."""
     first_candidate = attempt.report is None
     attempt.selected_evidence = tuple(draft.selected_evidence)
@@ -228,11 +226,11 @@ def _validate_candidate(attempt: Attempt, draft: AnalystDraft, frames: dict[str,
             primary_error=str(exc),
         ))
         attempt.report = unpublished_draft(draft, attempt.evidence)
-    issues.extend(check_claims(attempt.report, attempt.evidence, frames, required, compiled=compiled,
+    issues.extend(check_claims(attempt.report, attempt.evidence, frames, compiled=compiled,
                                obligations=attempt.obligations))
     if missing_profile:
         issues.append("A requested table profile is unavailable.")
-    terminal = immutable_blocker(attempt.evidence, frames, required, missing_profile)
+    terminal = immutable_blocker(attempt.evidence, frames, missing_profile)
     if terminal is not None and terminal not in issues:
         issues.insert(0, terminal)
     # Surface terminal blockers first, then other blocking causes, then repairable text issues.
@@ -252,7 +250,7 @@ def _validate_candidate(attempt: Attempt, draft: AnalystDraft, frames: dict[str,
         revised, missing = proposal
         # Validate the complete proposed report before replacing the Correction input.
         try:
-            remaining = check_claims(revised, attempt.evidence, frames, required,
+            remaining = check_claims(revised, attempt.evidence, frames,
                                      obligations=attempt.obligations)
         except Exception:
             # The original validated candidate remains available to targeted Correction.
@@ -480,40 +478,6 @@ def _outstanding_obligations(previous: Attempt, decision: CriticReport | None) -
     return [ob_id for ob_id in expected if ob_id in outstanding]
 
 
-def _unrepaired_invalid_summary(ledger: EvidenceLedger) -> list[dict]:
-    """Summarize required invalid requests still awaiting an explicit model choice."""
-    items = []
-    for key, request in ledger.invalid_requests.items():
-        if request.original.required and request.corrected_by is None:
-            items.append({
-                "evidence_id": key,
-                "table": request.original.table,
-                "reason": request.original.reason,
-                "allowed_correction_count": len(request.original.repair_options),
-            })
-    return items
-
-
-def _compact_replay_diagnostic(summary: dict) -> dict:
-    """Keep retry diagnostics concise while surfacing replay counts and any non-computed issues."""
-    compact = {
-        key: summary[key]
-        for key in (
-            "attempt", "replayed", "computed", "undefined", "failed",
-            "duplicates_deduplicated", "unrepaired_invalid_skipped",
-            "source_incompatible", "malformed_specs", "calculation_failed",
-        )
-    }
-    non_computed = [
-        {k: v for k, v in entry.items() if k != "historical_evidence_ids"}
-        for entry in summary["entries"]
-        if entry["status"] != "computed"
-    ]
-    if non_computed:
-        compact["non_computed_entries"] = non_computed
-    return compact
-
-
 def _clone_evidence_ledger(ledger: EvidenceLedger) -> EvidenceLedger:
     """Clone attempt ledger containers for an evidence-preserving post-Critic revision without mutating the source."""
     return EvidenceLedger(
@@ -523,7 +487,6 @@ def _clone_evidence_ledger(ledger: EvidenceLedger) -> EvidenceLedger:
         populations=ledger.populations.copy(),
         records=dict(ledger.records),
         numeric_limitations=list(ledger.numeric_limitations),
-        invalid_requests=ledger.invalid_requests.copy(),
     )
 
 
@@ -783,10 +746,7 @@ async def _shared_phase5_synthesis(
         exploration = strategy.exploration
     # Only round-trip process-owned, freshly loaded frames. Pandas deep copies share object cells.
     snapshot = pickle.dumps(deps.dfs, protocol=pickle.HIGHEST_PROTOCOL)
-    required_measurements: set[Metric] = set()
-    required_replay_targets: dict[tuple[Metric, bool, str | None], ReplayTarget] = {}
     evidence_history: list[HistoricalAttemptEvidence] = []
-    pending_duplicates = 0
     pre_attempt = Attempt(primary_questions=primary_questions, render_presentation=render_presentation,
                           business_hypothesis=business_hypothesis,
                           cross_sheet_hypothesis=cross_sheet_hypothesis,
@@ -796,7 +756,7 @@ async def _shared_phase5_synthesis(
     pre_attempt.evidence.join_audits = deps.evidence.join_audits.copy()
     pre_attempt.evidence.populations = deps.evidence.populations.copy()
     pre_attempt.evidence.source_fingerprints = deps.evidence.source_fingerprints.copy()
-    if (pre_blocker := immutable_blocker(pre_attempt.evidence, deps.dfs, required_measurements, missing_profile)) is not None:
+    if (pre_blocker := immutable_blocker(pre_attempt.evidence, deps.dfs, missing_profile)) is not None:
         pre_attempt.evidence.add_profiles(combined_reports, deps.dfs)
         pre_attempt.issues = (pre_blocker,)
         if bridge:
@@ -830,10 +790,9 @@ async def _shared_phase5_synthesis(
             attempt.revisions = source_attempt.revisions.copy()
             attempt.critic_protocol_retries = source_attempt.critic_protocol_retries.copy()
             _append_post_critic_review_audit(attempt.revisions, source_attempt, source_num)
-            attempt.replay_history = source_attempt.replay_history.copy()
             attempt.evidence_history = tuple(evidence_history)
             attempt.original_draft = base_draft.model_copy(deep=True)
-            if (pre_rev_blocker := immutable_blocker(attempt.evidence, deps.dfs, required_measurements, missing_profile)) is not None:
+            if (pre_rev_blocker := immutable_blocker(attempt.evidence, deps.dfs, missing_profile)) is not None:
                 attempt.issues = (pre_rev_blocker,)
                 if bridge:
                     await bridge.emit(5, "Synthesis", "error", attempt.publication_blocker() or pre_rev_blocker)
@@ -876,7 +835,7 @@ async def _shared_phase5_synthesis(
                 change.update(revision_diff(base_draft, revised, attempt.evidence, attempt.evidence))
                 draft = revised
                 stage = "Aggregate revalidation"
-                _validate_candidate(attempt, draft, deps.dfs, required_measurements, missing_profile)
+                _validate_candidate(attempt, draft, deps.dfs, missing_profile)
                 change.update(status="invalid" if attempt.issues else "validated",
                               remaining_issues=attempt.issues)
                 # No nested correction loop: a failed post-Critic revision falls back to full recovery.
@@ -905,11 +864,9 @@ async def _shared_phase5_synthesis(
                 logfire.error("Analysis attempt failed", stage=stage, attempt=number)
         else:
             if previous is not None:
-                attempt.evidence.invalid_requests = previous.evidence.invalid_requests.copy()
                 attempt.revisions = previous.revisions.copy()
                 attempt.critic_protocol_retries = previous.critic_protocol_retries.copy()
                 _append_post_critic_review_audit(attempt.revisions, previous, number - 1)
-                attempt.replay_history = previous.replay_history.copy()
                 attempt.evidence_history = tuple(evidence_history)
             attempt.evidence.join_audits = deps.evidence.join_audits.copy()
             attempt.evidence.populations = deps.evidence.populations.copy()
@@ -924,21 +881,7 @@ async def _shared_phase5_synthesis(
                                               join_audits=attempt.evidence.join_audits.copy())
             attempt.evidence.add_profiles(combined_reports, deps.dfs)
             if previous is not None:
-                ordered_targets = tuple(sorted(
-                    required_replay_targets.values(),
-                    key=lambda t: (t.spec_json, t.legacy, t.source_fingerprint or ""),
-                ))
-                replay_summary = await asyncio.to_thread(
-                    replay_required_measurements,
-                    current,
-                    attempt.evidence,
-                    ordered_targets,
-                    attempt_number=number,
-                    duplicates_deduplicated=pending_duplicates,
-                )
-                attempt.replay_summary = replay_summary
-                attempt.replay_history.append(replay_summary)
-                if (pre_retry_blocker := immutable_blocker(attempt.evidence, deps.dfs, required_measurements, missing_profile)) is not None:
+                if (pre_retry_blocker := immutable_blocker(attempt.evidence, deps.dfs, missing_profile)) is not None:
                     attempt.issues = (pre_retry_blocker,)
                     if bridge:
                         await bridge.emit(5, "Synthesis", "error", attempt.publication_blocker() or pre_retry_blocker)
@@ -979,8 +922,6 @@ async def _shared_phase5_synthesis(
                     diagnostics["shared_outstanding_requirements"] = _compact_shared_requirements_for_prompt(
                         shared_requirements
                     )
-                if attempt.replay_summary is not None:
-                    diagnostics["measurement_replay"] = _compact_replay_diagnostic(attempt.replay_summary)
                 use_validated_context = (
                     previous.report is None
                     and not previous.draft_obligations
@@ -990,9 +931,6 @@ async def _shared_phase5_synthesis(
                 outstanding = _outstanding_obligations(obligation_source, decision or unresolved_decision)
                 if outstanding:
                     diagnostics["outstanding_obligations"] = outstanding
-                unrepaired = _unrepaired_invalid_summary(attempt.evidence)
-                if unrepaired:
-                    diagnostics["unrepaired_invalid_requests"] = unrepaired
                 if use_validated_context and last_validated_attempt is not None:
                     retry_ctx = analyst_retry_context(last_validated_attempt[1], attempt)
                     retry_ctx["validated_context_attempt"] = last_validated_attempt[0]
@@ -1012,13 +950,6 @@ async def _shared_phase5_synthesis(
                     json.dumps(diagnostics),
                     json.dumps(retry_ctx),
                 )
-            current_required = attempt.evidence.required_records()
-            repeat = [
-                json.loads(key) for key in sorted(required_measurements)
-                if (rec := current_required.get(key)) is None
-                or (rec.status != "computed" and rec.ratio_limitation() is None)
-            ]
-            prompt += "\nMeasurements to repeat in this attempt: " + json.dumps(repeat)
             prompt += "\nCurrent evidence:\n" + json.dumps(draft_catalog(attempt.evidence), separators=(",", ":"))
             if bridge:
                 await bridge.emit(5, "Synthesis", "running", f"Analysis attempt {number}/4.")
@@ -1038,7 +969,7 @@ async def _shared_phase5_synthesis(
                     prior, ledger = last_draft
                     attempt.revisions.append({"stage": "retry", "attempt": number,
                                               **revision_diff(prior, draft, ledger, attempt.evidence)})
-                _validate_candidate(attempt, draft, deps.dfs, required_measurements, missing_profile)
+                _validate_candidate(attempt, draft, deps.dfs, missing_profile)
 
                 if (attempt.report is not None and attempt.issues
                         and all(isinstance(issue, TextIssue) for issue in attempt.issues)):
@@ -1055,7 +986,7 @@ async def _shared_phase5_synthesis(
                     change.update(revision_diff(draft, revised, attempt.evidence, attempt.evidence))
                     draft = revised
                     stage = "Aggregate revalidation"
-                    _validate_candidate(attempt, draft, deps.dfs, required_measurements, missing_profile)
+                    _validate_candidate(attempt, draft, deps.dfs, missing_profile)
                     change.update(reason=response.output.reason, status="invalid" if attempt.issues else "validated",
                                   remaining_issues=attempt.issues)
 
@@ -1078,15 +1009,8 @@ async def _shared_phase5_synthesis(
                 attempt.error = f"{stage} failed on attempt {number}."
                 if draft is not None and attempt.report is None:
                     attempt.report = unpublished_draft(draft, attempt.evidence)
-                if attempt.issues is None and any(
-                    r.source == "measurement" and r.required and r.status != "computed"
-                    and r.ratio_limitation() is None
-                    and not (r.status == "invalid" and (req := attempt.evidence.invalid_requests.get(k)) is not None and req.corrected_by is not None)
-                    for k, r in attempt.evidence.records.items()
-                ):
-                    attempt.issues = ("A required measurement did not complete successfully.",)
                 logfire.error("Analysis attempt failed", stage=stage, attempt=number)
-        terminal = immutable_blocker(attempt.evidence, deps.dfs, required_measurements, missing_profile)
+        terminal = immutable_blocker(attempt.evidence, deps.dfs, missing_profile)
         if terminal is not None:
             if attempt.issues is None or terminal not in attempt.issues:
                 attempt.issues = (terminal, *(attempt.issues or ()))
@@ -1101,16 +1025,6 @@ async def _shared_phase5_synthesis(
         if not blocker or terminal is not None or critic_protocol_exhausted:
             return attempt
         evidence_history.append(attempt.snapshot_evidence(number))
-        attempt_targets, pending_duplicates = attempt.evidence.required_replay_targets()
-        for target in attempt_targets:
-            identity = target.identity_key()
-            existing = required_replay_targets.get(identity)
-            if existing is None:
-                required_replay_targets[identity] = target
-            else:
-                merged_ids = tuple(dict.fromkeys((*existing.historical_evidence_ids, *target.historical_evidence_ids)))
-                required_replay_targets[identity] = replace(existing, historical_evidence_ids=merged_ids)
-        required_measurements.update(attempt.evidence.requested_measurements())
         if draft is not None:
             last_draft = (draft, attempt.evidence)
         if attempt.structural_blocker() is None and attempt.report is not None:
@@ -1526,7 +1440,7 @@ async def _mission(route: MissionRoute, source: str | Path, target_sheet: str | 
                                                  render_presentation=render_presentation)
 
         result["revision_history"] = [*attempt.revisions, *attempt.critic_protocol_retries]
-        result["measurement_replay"] = attempt.replay_history
+        result["measurement_replay"] = []
         release = attempt.analytical_result()
         review = attempt.review
         artifact = None

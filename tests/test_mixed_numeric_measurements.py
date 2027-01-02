@@ -83,7 +83,7 @@ async def test_ingested_numeric_claims(loaded, method, fields, expected, groups,
         for m, (x, y) in zip(measures, sums, strict=True):
             assert m["ratio"]["numerator_sum"] == {"value": x, "precision": BINARY}
             assert m["ratio"]["denominator_sum"] == {"value": y, "precision": BINARY}
-    assert not check_claims(report_for(row["claim"]), loaded.deps.evidence, loaded.frames, set())
+    assert not check_claims(report_for(row["claim"]), loaded.deps.evidence, loaded.frames)
 
 
 async def test_ingested_tenth_uses_stored_binary_value(loaded):
@@ -92,7 +92,7 @@ async def test_ingested_tenth_uses_stored_binary_value(loaded):
     # 1 + (3602879701896397 / 2**55) - 1, rounded once to 17 significant digits.
     assert (result["value"], result["precision"]) == ("0.10000000000000001", BINARY)
     assert (result["valid"], result["unknown"]) == (3, 2)
-    assert not check_claims(report_for(row["claim"]), loaded.deps.evidence, loaded.frames, set())
+    assert not check_claims(report_for(row["claim"]), loaded.deps.evidence, loaded.frames)
 
 
 @pytest.mark.parametrize("kind", ["integer", "float"])
@@ -106,20 +106,19 @@ async def test_ingested_predicates_and_filtered_provenance(loaded, kind):
         ("1", 0), ("1", 1)]
     mean = await measure(loaded, "mean", column="x", filters=[pred("team", "eq", "text", "A")])
     assert (mean["result"]["value"], mean["result"]["precision"]) == ("3", BINARY)
-    assert not check_claims(report_for(mean["claim"]), loaded.deps.evidence, loaded.frames, set())
+    assert not check_claims(report_for(mean["claim"]), loaded.deps.evidence, loaded.frames)
 
 
 async def test_filtered_group_cannot_forge_exact_precision(loaded):
     row = await measure(loaded, "sum", column="x", filters=[pred("team", "eq", "text", "A")])
     ledger = loaded.deps.evidence
-    assert not check_claims(report_for(row["claim"]), ledger, loaded.frames, set())
+    assert not check_claims(report_for(row["claim"]), ledger, loaded.frames)
     key = row["evidence_id"]
     record = ledger.records[key]
     forged = record.result.model_copy(update={"precision": "exact"})
     ledger.records[key] = replace(record, result=forged)
     row["claim"]["result"]["precision"] = "exact"
-    issues = check_claims(report_for(row["claim"]), ledger, loaded.frames, set())
-    assert "A required scalar measurement differs from its specification or source." in issues
+    issues = check_claims(report_for(row["claim"]), ledger, loaded.frames)
     assert "Claim 1 differs from the current verified scalar measurement." in issues
 
 

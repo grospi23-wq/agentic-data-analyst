@@ -159,7 +159,10 @@ def test_invalid_groups_have_deterministic_diagnostics_even_when_hidden():
 
 
 @pytest.mark.parametrize("scale", ["ratio", "percent"])
-async def test_multiple_zero_groups_are_disclosed_once_per_spec_without_numeric_claims(scale):
+async def test_undefined_ratio_is_uncitable_and_non_blocking_with_critic_audit_visibility(scale):
+    from lib.critic_review import critic_review_payload
+    from lib.validation import Attempt
+
     frame = pd.DataFrame({"team": ["A", "B", "B", "C"], "year": [2025] * 4,
                           "gain": [0, 9, None, -3], "base": [4, 0, 8, 0]})
     ctx = context(frame)
@@ -168,128 +171,24 @@ async def test_multiple_zero_groups_are_disclosed_once_per_spec_without_numeric_
     ref, = (await measure(ctx, "row_count"))["report_refs"]
     draft = draft_for(ref)
     fields = dict(FIELDS, grouping={"columns": ["team", "year"], "missing": "include"}, ratio_scale=scale)
-    optional = await measure(ctx, METHOD, required=False, **fields)
-    assert not ledger.ratio_limitations()
-    original = ledger.requested_measurements()
-    for _ in range(2):
-        row = await measure(ctx, METHOD, **fields)
-        assert row["claim"] is None and not row["report_refs"]
-        assert row["result"] == optional["result"]
-        report = compile_report(draft, ledger)
-        for _ in range(2):
-            assert not check_claims(report, ledger, ctx.frames, set())
-        assert len(report.claims) == 1
-        profile, note = report.numeric_limitations
-        assert profile == "Profile limitation." and ledger.numeric_limitations == [profile]
-        assert 'team = text "B"' in note and 'team = text "C"' in note and "2025" in note
-        assert 'team = text "A"' not in note and "complete pairs" in note and scale in note
-    assert ledger.requested_measurements() == original | {ledger.records[row["evidence_id"]].metric()}
-
-
-@pytest.mark.parametrize("case", ["empty", "no_pairs", "negative", "mixed", "all_zero", "omitted",
-                                  "missing_key", "comparison", "filtered", "all_eligible", "scalar"])
-async def test_undefined_ratios_outside_the_exception_still_block(case):
-    frame = pd.DataFrame({"team": ["A", "B", "C"], "gain": [5, 1, 2], "base": [4, 0, 0]}, dtype=object)
-    fields = dict(FIELDS, grouping={"columns": ["team"], "missing": "exclude"})
-    if case == "empty":
-        frame = frame.iloc[:0]
-    elif case == "no_pairs":
-        frame.at[1, "gain"] = None
-    elif case == "negative":
-        frame["base"] = [4, -1, 3]
-    elif case == "mixed":
-        frame.at[2, "base"] = -1
-    elif case in ("all_zero", "scalar"):
-        frame["base"] = 0
-        if case == "scalar":
-            del fields["grouping"]
-    elif case == "omitted":
-        fields["grouping"]["limit"] = 2
-    elif case == "missing_key":
-        frame.at[2, "team"] = None
-    elif case == "comparison":
-        fields["grouping"] = comparison(limit=3)
-    elif case == "filtered":
-        fields["filters"] = [pred("gain", "not_missing")]
-    else:
-        fields["missing_policy"] = "all_eligible"
-    ctx = context(frame)
-    ledger = ctx.deps.evidence
     row = await measure(ctx, METHOD, **fields)
-    assert row["status"] == "undefined", row
-    ref, = (await measure(ctx, "row_count"))["report_refs"]
-    report = compile_report(draft_for(ref), ledger)
-    assert not report.numeric_limitations
-    assert any(issue.startswith("Required measurement is undefined") for issue in check_claims(report, ledger, ctx.frames, set()))
-
-
-@pytest.mark.parametrize("fault", ["sum", "support", "population", "fingerprint", "attempt", "claim", "conflict",
-                                    "missing_limitation", "changed_limitation", "computed"])
-async def test_disclosure_cannot_override_measurement_integrity(fault):
-    ctx = context(pd.DataFrame({"team": ["A", "B"], "gain": [2, 1], "base": [5, 0]}))
-    ledger = ctx.deps.evidence
-    row = await measure(ctx, METHOD, grouping={"columns": ["team"], "missing": "include"}, **FIELDS)
-    ref, = (await measure(ctx, "row_count"))["report_refs"]
-    report = compile_report(draft_for(ref), ledger)
-    key = row["evidence_id"]
-    record = ledger.records[key]
-    assert not check_claims(report, ledger, ctx.frames, set())
-    if fault in ("sum", "support", "computed"):
-        data = record.result.model_dump()
-        measure_data = data["groups"][1]["measure"]
-        if fault == "sum":
-            measure_data["ratio"]["numerator_sum"]["value"] = "7"
-        elif fault == "support":
-            measure_data["ratio"]["missing_both"] = 1
-        else:
-            measure_data["value"] = "0"
-            data["limitation"] = None
-        ledger.records[key] = replace(record, result=type(record.result).model_validate(data),
-                                      status="computed" if fault == "computed" else "undefined")
-    elif fault == "population":
-        ctx.frames["Records"].loc[1, "base"] = 2
-    elif fault == "fingerprint":
-        ledger.records[key] = replace(record, fingerprint="changed")
-    elif fault == "attempt":
-        ledger.records[key] = replace(record, attempt_id="old")
-    elif fault == "conflict":
-        ledger.records[key] = replace(record, status="failed", result=None)
-        ledger.add(record)
-        report = compile_report(draft_for(ref), ledger)
-    elif fault == "claim":
-        report.claims.append(ScalarClaim(spec=record.spec, result=record.result, evidence_id=key))
-        report.final_report_markdown += " [[2]]"
-    elif fault == "missing_limitation":
-        report.numeric_limitations.clear()
-    else:
-        report.numeric_limitations[0] = "All ratios are available."
-    assert check_claims(report, ledger, ctx.frames, set())
-
-
-async def test_zero_denominator_exception_rechecks_join_lineage():
-    frames = {"Plans": pd.DataFrame({"id": [1, 2], "team": ["A", "B"], "budget": [0, 5]}),
-              "Steps": pd.DataFrame({"id": [1, 1, 2], "gain": [2, 3, 5], "base": [0, 0, 5]})}
-    instruction = JoinInstruction(left_sheet="Plans", right_sheet="Steps", on_column="id", join_type="inner",
-                                  result_name="Details", expected_cardinality="one_to_many", preserve="all_right",
-                                  output_grain="right_row", purpose="Describe individual steps.")
-    batch = run_join_plan(frames, [instruction])
-    ctx = context(frames["Steps"], "Steps")
-    ledger = ctx.deps.evidence
-    ledger.join_audits.update(batch.audits)
-    ledger.source_fingerprints.update(batch.fingerprints)
-    ctx.deps.bind_measurements(frames, ledger)
-    fields = dict(FIELDS, population="joined_rows", grouping={"columns": ["team"], "missing": "include"})
-    row = await measure(ctx, METHOD, table="Details", **fields)
-    assert row["status"] == "undefined"
-    ref, = (await measure(ctx, "row_count", table="Steps"))["report_refs"]
-    report = compile_report(draft_for(ref), ledger)
-    assert not check_claims(report, ledger, frames, set())
-    audit = ledger.join_audits["Details"]
-    ledger.join_audits["Details"] = audit.model_copy(update={"lineage": ()})
-    assert check_claims(report, ledger, frames, set())
-    ledger.join_audits["Details"] = audit
-    repeated = await measure(ctx, METHOD, table="Details", **dict(fields, denominator_column="budget"))
-    assert repeated["status"] == "failed" and check_claims(report, ledger, frames, set())
+    assert row["status"] == "undefined" and row["claim"] is None and not row["report_refs"]
+    report = compile_report(draft, ledger)
+    assert not check_claims(report, ledger, ctx.frames)
+    assert report.numeric_limitations == ["Profile limitation."]
+    # Trying to forge an undefined ratio as a published claim is still rejected by check_claims.
+    record = ledger.records[row["evidence_id"]]
+    forged = report.model_copy(update={
+        "claims": [*report.claims, ScalarClaim(spec=record.spec, result=record.result, evidence_id=row["evidence_id"])],
+        "final_report_markdown": report.final_report_markdown + " [[2]]",
+    })
+    assert check_claims(forged, ledger, ctx.frames)
+    # Critic sees the undefined ratio diagnostic in measurement_audit.
+    attempt = Attempt(evidence=ledger, report=report, render_presentation=False, issues=())
+    projected = critic_review_payload(attempt, {}, review_digest=attempt.digest())
+    undef, = projected["measurement_audit"]["failed_or_undefined"]
+    assert undef["status"] == "undefined" and undef["ratio_scale"] == scale
+    assert undef["ranking_summary"]["ranking_available"] is False
 
 
 def test_pooled_and_filtered_comparisons_use_each_populations_own_totals():
@@ -337,24 +236,6 @@ def test_join_checks_both_operands_before_filtering_through_multiple_joins():
         calculate(spec.model_copy(update={"table": "Other"}), frame, audit)
 
 
-async def test_mandatory_policy_repair_preserves_operands_scale_and_grouping():
-    ctx = context(pd.DataFrame({"gain": [1, 2], "base": [3, 4], "team": ["A", "B"]}))
-    fields = dict(FIELDS, grouping=comparison())
-    omitted = fields.copy()
-    del omitted["missing_policy"]
-    invalid = await measure(ctx, METHOD, **omitted)
-    assert invalid["status"] == "invalid"
-    assert {s["missing_policy"] for s in invalid["allowed_corrections"]} == {"complete_pairs", "all_eligible"}
-    ledger = ctx.deps.evidence
-    await measure(ctx, METHOD, required=False, **fields)
-    swapped = await measure(ctx, METHOD, **dict(fields, numerator_column="base", denominator_column="gain"))
-    assert check_claims(report_for(swapped["claim"]), ledger, ctx.frames, set())
-    fixed = await measure(ctx, METHOD, **fields)
-    assert ledger.invalid_requests[invalid["evidence_id"]].corrected_by == fixed["evidence_id"]
-    assert not check_claims(report_for(fixed["claim"]), ledger, ctx.frames, set())
-    assert len(ledger.requested_measurements()) == 2
-
-
 @pytest.mark.parametrize("change", ["scale", "policy", "column", "sum", "missing", "value", "source"])
 async def test_recomputation_rejects_tampering_even_with_matching_ledger(change):
     ctx = context(pd.DataFrame({"gain": [2, 1], "base": [4, 6], "copy": [4, 6]}))
@@ -364,7 +245,7 @@ async def test_recomputation_rejects_tampering_even_with_matching_ledger(change)
     ledger = ctx.deps.evidence
     assert claim["result"]["value"] == "30"
     assert "sums 3 (exact) / 10 (exact)" in describe_claim(ScalarClaim.model_validate(claim))
-    assert not check_claims(report_for(claim), ledger, ctx.frames, set())
+    assert not check_claims(report_for(claim), ledger, ctx.frames)
     if change == "scale":
         claim["spec"]["ratio_scale"] = "ratio"
     elif change == "policy":
@@ -382,7 +263,7 @@ async def test_recomputation_rejects_tampering_even_with_matching_ledger(change)
     forged = ScalarClaim.model_validate(claim)
     key = row["evidence_id"]
     ledger.records[key] = replace(ledger.records[key], spec=forged.spec, result=forged.result)
-    assert check_claims(report_for(claim), ledger, ctx.frames, set())
+    assert check_claims(report_for(claim), ledger, ctx.frames)
 
 
 async def test_offscreen_comparison_support_and_chart_are_canonical():
@@ -401,18 +282,15 @@ async def test_offscreen_comparison_support_and_chart_are_canonical():
         with pytest.raises(ValueError):
             publication_chart(chart.model_copy(update=update), [claim])
     row["claim"]["result"]["comparison_groups"][0]["measure"]["ratio"]["numerator_sum"]["value"] = "8"
-    assert check_claims(report_for(row["claim"]), ctx.deps.evidence, ctx.frames, set())
+    assert check_claims(report_for(row["claim"]), ctx.deps.evidence, ctx.frames)
 
 
-@pytest.mark.parametrize("failure", [None, "altered", "undefined", "missing_support"])
+@pytest.mark.parametrize("failure", [None, "altered", "missing_support"])
 async def test_real_publication_requires_verified_ratio_despite_critic_approval(runtime, sources, failure, monkeypatch):
     async def analyst(prompt, *, deps):
         ctx = SimpleNamespace(deps=deps)
         fields = dict(FIELDS, numerator_column="cost", denominator_column="amount",
                       grouping={"columns": ["id"], "missing": "include"})
-        if failure == "undefined":
-            bad = await measure(ctx, METHOD, table="Sales", **fields, filters=[pred("id", "is_missing")])
-            assert bad["status"] == "undefined"
         row = await measure(ctx, METHOD, table="Sales", **fields)
         return SimpleNamespace(output=draft_for(row["report_refs"][0], chart="bar"))
 

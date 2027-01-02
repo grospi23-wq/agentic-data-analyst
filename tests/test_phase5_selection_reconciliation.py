@@ -112,7 +112,7 @@ async def build_world():
     for name, method, fields in (("amount", "sum", {"column": "amount"}), ("cost", "sum", {"column": "cost"}),
                                  ("rows", "row_count", {})):
         refs[name] = (await measure(ctx, method, table="Sales", **fields))["report_refs"][0]
-    refs["units_optional"] = (await measure(ctx, "sum", table="Sales", column="units", required=False))["report_refs"][0]
+    refs["units_optional"] = (await measure(ctx, "sum", table="Sales", column="units"))["report_refs"][0]
     keys = {
         "prof_rows": add_profiler(ctx, None),
         "prof_amount": add_profiler(ctx, "amount"),
@@ -150,8 +150,7 @@ def reconcile(w, draft, frames=None):
 
 def issues(w, draft, frames=None):
     report = compile_report(draft, w.ledger, OBLIGATIONS)
-    return check_claims(report, w.ledger, w.frames if frames is None else frames,
-                        set(w.ledger.requested_measurements()), obligations=OBLIGATIONS)
+    return check_claims(report, w.ledger, w.frames if frames is None else frames, obligations=OBLIGATIONS)
 
 
 # ---------------------------------------------------------------------------
@@ -312,20 +311,26 @@ async def test_unresolved_obligation_is_not_hidden_by_reconciliation(runtime, so
     assert reconciliations(attempt) and "Analytical obligation H_business is unresolved." in attempt.issues
 
 
-async def test_failed_required_measurement_still_blocks_after_reconciliation(runtime, sources):
-    """Obligation completeness is independent of selection bookkeeping."""
+async def test_failed_exploratory_measurement_reaches_critic_audit_after_reconciliation(runtime, sources):
+    """Selection bookkeeping preserves non-blocking failed exploratory measurements for Critic audit."""
     async def analyst(prompt, *, deps):
         draft, _, _ = await run12_draft(prompt, deps)
         failed = await measure(SimpleNamespace(deps=deps), "sum", table="Sales", column="absent")
         assert failed["status"] == "failed"
         return SimpleNamespace(output=draft)
 
+    approved = runtime.critic.return_value.output
+    runtime.critic.side_effect = lambda prompt: SimpleNamespace(
+        output=approved.model_copy(update={"evidence_check_responses": evidence_check_responses_for(json.loads(prompt))})
+    )
     runtime.analyst.side_effect = analyst
     result = await run_route("csv", sources)
-    assert result["presentation_status"] != "generated" and runtime.critic.await_count == 0
+    assert result["presentation_status"] == "generated", result["reason"]
+    assert runtime.critic.await_count == 1
     attempt = last_attempt(runtime)
-    assert reconciliations(attempt) and attempt.publication_blocker() is not None
-    assert any(i.startswith("Required measurement failed (Sales [analytical rows]: sum(absent))") for i in attempt.issues)
+    assert reconciliations(attempt) and attempt.publication_blocker() is None
+    critic_payload = json.loads(runtime.critic.await_args.args[0])
+    assert len(critic_payload["measurement_audit"]["failed_or_undefined"]) == 1
 
 
 async def test_retry_cannot_cite_historical_evidence_and_is_not_reconciled(runtime, sources):
@@ -427,33 +432,34 @@ async def test_final_attempt_retains_historical_original_drafts_and_binds_digest
             draft = draft.model_copy(update={"validation_notes": ["HISTORICAL_DRAFT_SENTINEL_ATTEMPT_1"]})
             return SimpleNamespace(output=draft)
         if n == 2:
-            # Attempt 2: clean draft with NO reconciliation (exact current replayed refs only).
-            replayed_refs = [
-                report_refs(k, r)[0]
-                for k, r in deps.evidence.records.items()
-                if r.source == "measurement" and r.origin == "replay" and r.status == "computed"
+            # Attempt 2: clean draft with NO reconciliation (fresh current refs only).
+            ctx = SimpleNamespace(deps=deps)
+            fresh_refs = [
+                (await measure(ctx, "sum", table="Sales", column="amount"))["report_refs"][0],
+                (await measure(ctx, "sum", table="Sales", column="cost"))["report_refs"][0],
+                (await measure(ctx, "row_count", table="Sales"))["report_refs"][0],
             ]
-            assert len(replayed_refs) == 3
             labels = ("First", "Second", "Third")
             return SimpleNamespace(output=AnalystDraft(
-                selected_evidence=replayed_refs,
-                obligations=obligations_for_prompt(prompt, replayed_refs),
-                final_report_markdown=" ".join(f"{label} [[{ref}]]." for label, ref in zip(labels, replayed_refs, strict=True)),
+                selected_evidence=fresh_refs,
+                obligations=obligations_for_prompt(prompt, fresh_refs),
+                final_report_markdown=" ".join(f"{label} [[{ref}]]." for label, ref in zip(labels, fresh_refs, strict=True)),
                 hypothesis_validation="Second attempt clean draft.",
                 validation_notes=["CLEAN_ATTEMPT_TWO_NOTE"],
             ))
-        # Attempt 3: reconciled again on replayed refs + unused profiler counts.
-        replayed_refs = [
-            report_refs(k, r)[0]
-            for k, r in deps.evidence.records.items()
-            if r.source == "measurement" and r.origin == "replay" and r.status == "computed"
+        # Attempt 3: reconciled again on fresh refs + unused profiler counts.
+        ctx = SimpleNamespace(deps=deps)
+        fresh_refs = [
+            (await measure(ctx, "sum", table="Sales", column="amount"))["report_refs"][0],
+            (await measure(ctx, "sum", table="Sales", column="cost"))["report_refs"][0],
+            (await measure(ctx, "row_count", table="Sales"))["report_refs"][0],
         ]
         unused = profiler_counts(deps, "Sales")[:2]
         labels = ("First", "Second", "Third")
         return SimpleNamespace(output=AnalystDraft(
-            selected_evidence=[*unused, replayed_refs[0]],
-            obligations=obligations_for_prompt(prompt, replayed_refs),
-            final_report_markdown=" ".join(f"{label} [[{ref}]]." for label, ref in zip(labels, replayed_refs, strict=True)),
+            selected_evidence=[*unused, fresh_refs[0]],
+            obligations=obligations_for_prompt(prompt, fresh_refs),
+            final_report_markdown=" ".join(f"{label} [[{ref}]]." for label, ref in zip(labels, fresh_refs, strict=True)),
             hypothesis_validation="Third attempt reconciled draft.",
             validation_notes=["RECONCILED_ATTEMPT_THREE_NOTE"],
         ))
@@ -558,16 +564,17 @@ async def test_final_attempt_without_reconciliation_still_retains_prior_reconcil
         if turn["n"] == 1:
             draft, _, _ = await run12_draft(prompt, deps)
             return SimpleNamespace(output=draft)
-        replayed_refs = [
-            report_refs(k, r)[0]
-            for k, r in deps.evidence.records.items()
-            if r.source == "measurement" and r.origin == "replay" and r.status == "computed"
+        ctx = SimpleNamespace(deps=deps)
+        fresh_refs = [
+            (await measure(ctx, "sum", table="Sales", column="amount"))["report_refs"][0],
+            (await measure(ctx, "sum", table="Sales", column="cost"))["report_refs"][0],
+            (await measure(ctx, "row_count", table="Sales"))["report_refs"][0],
         ]
         labels = ("First", "Second", "Third")
         return SimpleNamespace(output=AnalystDraft(
-            selected_evidence=replayed_refs,
-            obligations=obligations_for_prompt(prompt, replayed_refs),
-            final_report_markdown=" ".join(f"{label} [[{ref}]]." for label, ref in zip(labels, replayed_refs, strict=True)),
+            selected_evidence=fresh_refs,
+            obligations=obligations_for_prompt(prompt, fresh_refs),
+            final_report_markdown=" ".join(f"{label} [[{ref}]]." for label, ref in zip(labels, fresh_refs, strict=True)),
             hypothesis_validation="Clean retry.",
             validation_notes=["Clean retry note."],
         ))
@@ -632,22 +639,20 @@ async def test_unit_every_citation_location_triggers_addition_in_first_appearanc
     assert audit["pruned"] == []
 
 
-async def test_unit_optional_measurement_cited_in_narrative_is_eligible_but_not_in_obligations():
+async def test_unit_verified_measurement_is_eligible_in_narrative_and_obligations():
     w = await build_world()
     ok = make_draft(w, selected=[w.amount, w.cost], md=f"Amount [[{w.amount}]]. Cost [[{w.cost}]]. Units [[{w.units_optional}]].")
     reconciled, audit = reconcile(w, ok)
     assert reconciled.selected_evidence == [w.amount, w.cost, w.units_optional] and issues(w, reconciled) == []
 
-    bad = make_draft(w, selected=[w.amount, w.cost], obligation_refs=[w.amount, w.units_optional])
-    assert reconcile(w, bad) == (bad, None)
-    with pytest.raises(
-        CompilationError,
-        match=r"obligation Q1 evidence_refs is absent from selected_evidence.*replace with a required measurement",
-    ):
-        compile_report(bad, w.ledger, OBLIGATIONS)
-    forced = bad.model_copy(update={"selected_evidence": [w.amount, w.cost, w.units_optional]})
-    assert ("Analytical obligation Q1 cites an optional measurement (required=false); "
-            "measure obligation evidence with required=true.") in issues(w, forced)
+    ob_draft = make_draft(
+        w, selected=[w.amount, w.cost],
+        md=f"Amount [[{w.amount}]]. Cost [[{w.cost}]]. Units [[{w.units_optional}]].",
+        obligation_refs=[w.amount, w.units_optional],
+    )
+    reconciled_ob, audit_ob = reconcile(w, ob_draft)
+    assert audit_ob is not None and reconciled_ob.selected_evidence == [w.amount, w.cost, w.units_optional]
+    assert issues(w, reconciled_ob) == []
 
 
 async def test_unit_idempotent_and_deterministic():
@@ -748,9 +753,9 @@ async def test_unit_historical_and_other_attempt_references_are_never_authorized
 async def test_unit_non_publishable_evidence_is_never_added_or_concealed():
     w = await build_world()
     python = evidence_ref(w.ledger.add(Evidence("python", "computed", scalar=1)))
-    failed = evidence_ref((await measure(w.ctx, "sum", table="Sales", column="absent", required=False))["evidence_id"])
-    undefined_row = await measure(w.ctx, "mean", table="Sales", column="void", required=False)
-    invalid = evidence_ref((await measure(w.ctx, "event_rate", table="Sales", required=False))["evidence_id"])
+    failed = evidence_ref((await measure(w.ctx, "sum", table="Sales", column="absent"))["evidence_id"])
+    undefined_row = await measure(w.ctx, "mean", table="Sales", column="void")
+    invalid = evidence_ref((await measure(w.ctx, "event_rate", table="Sales"))["evidence_id"])
     assert undefined_row["status"] == "undefined"
     undefined = evidence_ref(undefined_row["evidence_id"])
     expected = {python: "Exploratory Python evidence cannot be cited", failed: "Non-publishable measurement evidence",

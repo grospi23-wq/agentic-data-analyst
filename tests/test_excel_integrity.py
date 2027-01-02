@@ -37,7 +37,7 @@ async def test_string_headers_agree_with_metadata_and_measurements(tmp_path):
     for label, expected in [("2026", "30"), (str(stamp), "5.5")]:
         row = await measure(ctx, "sum", table="Sales", column=label)
         assert row["result"]["value"] == expected
-        assert not check_claims(report_for(row["claim"]), ctx.deps.evidence, frames, set())
+        assert not check_claims(report_for(row["claim"]), ctx.deps.evidence, frames)
     assert frame_digest(frame) == meta._frame_digest == load_file_discovery(path)[0].sheets["Sales"]._frame_digest
     assert path.read_bytes() == original
 

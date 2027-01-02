@@ -31,8 +31,8 @@ async def test_twenty_nine_verified_claims_seven_missing():
     draft, attempt, frames = await fixture(29, 7)
     source = draft.model_dump_json()
     before = compile_report(draft, attempt.evidence, attempt.obligations)
-    assert check_claims(before, attempt.evidence, frames, set(), obligations=attempt.obligations) == [TextIssue.COVERAGE]
-    missions._validate_candidate(attempt, draft, frames, set(), False)
+    assert check_claims(before, attempt.evidence, frames, obligations=attempt.obligations) == [TextIssue.COVERAGE]
+    missions._validate_candidate(attempt, draft, frames, False)
     report = attempt.report
     assert attempt.issues == ()
     assert report.model_dump(exclude={"final_report_markdown"}) == before.model_dump(exclude={"final_report_markdown"})
@@ -49,7 +49,7 @@ async def test_twenty_nine_verified_claims_seven_missing():
     assert attempt.coverage_source_json == attempt.snapshot_evidence(1).original_draft_json == source
     assert draft.model_dump_json() == source
     digest = attempt.digest()
-    missions._validate_candidate(attempt, draft, frames, set(), False)
+    missions._validate_candidate(attempt, draft, frames, False)
     assert attempt.report == report and attempt.issues == () and attempt.revisions == [record]
     assert attempt.digest() == digest
 
@@ -77,7 +77,7 @@ async def test_ineligible_candidates_keep_original_gates(fault):
     elif fault == "complete":
         draft.final_report_markdown += " " + " ".join(f"[[{r}]]" for r in draft.selected_evidence[1:])
     original = draft.model_dump_json()
-    missions._validate_candidate(attempt, draft, frames, set(), False)
+    missions._validate_candidate(attempt, draft, frames, False)
     assert bool(attempt.issues) == (fault != "complete")
     assert not attempt.revisions and attempt.coverage_source_json is None
     assert "Supplementary evidence" not in attempt.report.final_report_markdown
