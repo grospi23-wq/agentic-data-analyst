@@ -100,7 +100,8 @@ async def test_role_bound_grounded_identifiers_pass_validation_and_correction_eq
     "Summary: category `Tier 1` [[REF]].",
     # Citation removal must NEVER splice fragments into a manufactured identifier match!
     "See column `q[[REF]]1_sales`.",
-    "See col[[REF]]umn `q1_sales`.",
+    "See `q[[REF]]1_sales`.",
+    "See tab[[REF]]le `Sheet1`.",
     # Double backticks and fenced code blocks (even with valid role-bound syntax!)
     "column ``q1_sales`` leads [[REF]].",
     "```column `q1_sales` ``` leads [[REF]].",
@@ -269,7 +270,7 @@ async def test_targeted_correction_uses_role_bound_grounded_identifiers(tmp_path
             hypothesis_validation=f"Confirmed for column `q1_sales` [[{ref}]].",
             final_report_markdown=(
                 f"In table `Sheet1`, column `q1_sales` differs between category `Tier-1` and category `Tier-2` [[{ref}]].\n"
-                f"Bare `q1_sales` line lacks role prefix [[{ref}]]."
+                f"Bare `Sheet1` table lacks role prefix [[{ref}]]."
             ),
             charts=[],
         )
@@ -289,7 +290,7 @@ async def test_targeted_correction_uses_role_bound_grounded_identifiers(tmp_path
             base_digest=req["base_digest"],
             reason="Use explicit role-bound references for grounded identifiers.",
             edits=[
-                {"target": "report/1", "text": f"Role-bound column `q1_sales` line [[{ref}]]."},
+                {"target": "report/1", "text": f"Role-bound table `Sheet1` line [[{ref}]]."},
                 {"target": "obligation-1/0", "text": f"Obligation `Q1`: column `q1_sales` compares category `Tier-1` and category `Tier-2` [[{ref}]]."},
             ],
         ))

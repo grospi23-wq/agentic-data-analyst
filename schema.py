@@ -261,7 +261,12 @@ class AssertedAssociation(BaseModel):
         description="The two distinct column names whose association is asserted in report prose."
     )
     direction: Literal["positive", "negative", "zero", "unspecified"] = Field(
-        description="Direction asserted in prose ('positive', 'negative', 'zero'), or 'unspecified' if unstated.",
+        description=(
+            "Direction asserted in prose: 'positive' or 'negative' when prose states that sign; "
+            "'zero' ONLY when prose asserts a mathematically exact zero correlation (measured sign='zero'); "
+            "'unspecified' when prose describes a negligible, near-zero, or non-directional association "
+            "on a tiny nonzero coefficient or leaves sign unstated."
+        ),
     )
     claim_refs: list[Annotated[int, Field(strict=True, ge=1)]] = Field(
         default_factory=list,

@@ -258,6 +258,13 @@ without repeating claim markers:
   measuring the checked pairs). In asserted_associations, list every field-pair association asserted in
   prose at this scope (accounting for every cited Pearson claim_ref), with its stated direction
   ("positive", "negative", "zero", or "unspecified") and cited claim_refs:
+  - Use "positive" or "negative" when prose explicitly states that sign.
+  - Reserve "zero" STRICTLY for prose asserting a mathematically exact zero correlation (measured
+    sign="zero"). When prose describes a negligible, near-zero, or non-directional association on a
+    tiny nonzero measured coefficient (e.g., "negligible linear association" when the measured
+    coefficient is near zero with sign="negative" or "positive"), use "unspecified" (or the exact
+    measured sign if prose explicitly states "tiny negative"/"tiny positive"). Do NOT emit "zero"
+    for a nonzero measured coefficient unless prose literally asserts exact zero (which must block).
   - For ungrouped checks, set group_scope="ungrouped" and leave group_keys empty.
   - For grouped checks, NEVER use "ungrouped": bind each asserted direction to exact typed group_keys
     with group_scope="specific_groups", or use group_scope="all_groups" ONLY when prose asserts that

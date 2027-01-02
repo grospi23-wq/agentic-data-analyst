@@ -620,6 +620,9 @@ def _build_association_checks(report: AnalystOutput) -> list[dict[str, Any]]:
             "scope_note": (
                 "Inspect narrative, hypothesis_validation, material_limitations, and obligation summaries. "
                 "Two adjacent correlations never establish the unmeasured third pair. "
+                "Use direction='zero' ONLY when prose asserts a mathematically exact zero correlation "
+                "(measured sign='zero'); use direction='unspecified' for negligible, near-zero, or "
+                "non-directional wording on a nonzero coefficient. "
                 "For grouped Pearson claims, bind each asserted direction to exact typed group_keys "
                 "(group_scope='specific_groups') or 'all_groups' only when every group shares that sign."
             ),
@@ -1080,9 +1083,15 @@ def _check_association_substantive(
                 if assoc.direction != "unspecified":
                     actual_sign = measured["sign"]
                     if assoc.direction != actual_sign:
+                        hint = (
+                            " Use direction='zero' only for mathematically exact zero (sign='zero'); "
+                            "use 'unspecified' for negligible or near-zero prose on a nonzero coefficient."
+                            if assoc.direction == "zero" and actual_sign in {"positive", "negative"}
+                            else ""
+                        )
                         return (
                             f"Evidence check {cid} failed: asserted direction {assoc.direction!r} for "
-                            f"({pair[0]}, {pair[1]}) contradicts measured Pearson sign {actual_sign!r} in claim {ref}."
+                            f"({pair[0]}, {pair[1]}) contradicts measured Pearson sign {actual_sign!r} in claim {ref}.{hint}"
                         ), covered_refs
             else:
                 group_entries = measured.get("group_signs", ())

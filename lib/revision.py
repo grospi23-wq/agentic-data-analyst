@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from hashlib import sha256
 import json
 import re
+from typing import Any
 
 import pandas as pd
 
@@ -170,9 +171,67 @@ def correction_request(
                 for ref, claim in zip(draft.selected_evidence, report.claims, strict=True) if ref in needed}
     payload: dict = {"base_digest": _digest(draft), "targets": targets, "evidence": evidence}
     allowed_by_role = allowed.as_dict()
-    if allowed_by_role and any(t["issue"] == "literal_digits" for t in targets.values()):
+    if allowed_by_role and targets:
         payload["allowed_identifiers"] = allowed_by_role
     return payload
+
+
+def diagnose_ineffective_correction(
+    request: Mapping[str, Any],
+    correction: DraftCorrection,
+    revised_draft: AnalystDraft,
+    revised_report: AnalystOutput | None,
+    *,
+    frames: Mapping[str, pd.DataFrame] | None = None,
+    obligations: tuple[AnalyticalObligation, ...] = (),
+) -> dict[str, Any] | None:
+    """Inspect a post-revalidation failed correction and return concise, value-free actionable diagnostics."""
+    targets = request.get("targets")
+    if not isinstance(targets, Mapping) or not targets:
+        return None
+    edits = {edit.target: edit.text for edit in correction.edits}
+    unchanged_targets = sorted(
+        target
+        for target, task in targets.items()
+        if isinstance(task, Mapping)
+        and "line" in task
+        and edits.get(target) == task["line"]
+    )
+    remaining_defects: list[dict[str, str]] = []
+    if revised_report is not None:
+        after_targets = correction_request(
+            revised_draft, revised_report, frames=frames, obligations=obligations,
+        )["targets"]
+        for target, task in sorted(after_targets.items()):
+            remaining_defects.append({"target": target, "issue": str(task["issue"])})
+    if not unchanged_targets and not remaining_defects:
+        return None
+    guidance_parts: list[str] = []
+    if unchanged_targets:
+        guidance_parts.append(
+            f"Previous targeted correction left target(s) unchanged ({', '.join(unchanged_targets)}); "
+            "revise those lines directly rather than repeating rejected text."
+        )
+    if any(item["issue"] == "literal_digits" for item in remaining_defects):
+        lit_targets = ", ".join(item["target"] for item in remaining_defects if item["issue"] == "literal_digits")
+        guidance_parts.append(
+            f"Disallowed literal digits remain at ({lit_targets}); remove all numeric literals from prose "
+            "(including added findings for missing citations), cite exact [[ev:...]] references instead, "
+            "and use exact backticked grounded column names or explicit role `identifier` formatting for "
+            "digit-bearing identifiers."
+        )
+    if any(item["issue"] == "missing_citation" for item in remaining_defects):
+        cov_targets = ", ".join(item["target"] for item in remaining_defects if item["issue"] == "missing_citation")
+        guidance_parts.append(
+            f"Missing narrative citations remain for ({cov_targets}); cite every selected [[ev:...]] reference "
+            "in final_report_markdown without literal digits."
+        )
+    return {
+        "ineffective_edits": bool(unchanged_targets),
+        "unchanged_targets": unchanged_targets,
+        "remaining_defects": remaining_defects,
+        "guidance": " ".join(guidance_parts),
+    }
 
 
 def apply_correction(draft: AnalystDraft, request: dict, correction: DraftCorrection) -> AnalystDraft:

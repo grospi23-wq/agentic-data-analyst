@@ -70,7 +70,8 @@ from lib.report_compiler import CompilationError, compile_report, diagnose_draft
 from lib.revision import (
     apply_correction, apply_post_critic_revision, attribute_review_requirements, blocking_finding_key,
     build_full_recovery_resolution_request, build_outstanding_blockers, build_revision_resolution_request,
-    correction_request, plan_post_critic_revision, revision_diff, supplement_coverage,
+    correction_request, diagnose_ineffective_correction, plan_post_critic_revision, revision_diff,
+    supplement_coverage,
 )
 from lib.selection import draft_digest, reconcile_selection
 from lib.validation import (
@@ -911,6 +912,18 @@ async def _shared_phase5_synthesis(
                     ev_issue = previous.evidence_check_blocker(decision)
                     if ev_issue is not None:
                         diagnostics["evidence_check_failure"] = ev_issue
+                prev_corr_diag = next(
+                    (
+                        rev["correction_diagnostics"]
+                        for rev in reversed(previous.revisions)
+                        if rev.get("stage") == "correction"
+                        and rev.get("attempt") == number - 1
+                        and isinstance(rev.get("correction_diagnostics"), dict)
+                    ),
+                    None,
+                )
+                if prev_corr_diag is not None:
+                    diagnostics["correction_feedback"] = prev_corr_diag
                 if unresolved_decision is not None and last_critic_attempt is not None:
                     diagnostics["unresolved_critic_feedback"] = {
                         "attempt": last_critic_attempt[0],
@@ -989,6 +1002,19 @@ async def _shared_phase5_synthesis(
                     _validate_candidate(attempt, draft, deps.dfs, missing_profile)
                     change.update(reason=response.output.reason, status="invalid" if attempt.issues else "validated",
                                   remaining_issues=attempt.issues)
+                    if attempt.issues:
+                        corr_diag = diagnose_ineffective_correction(
+                            request,
+                            response.output,
+                            draft,
+                            attempt.report,
+                            frames=deps.dfs,
+                            obligations=attempt.obligations,
+                        )
+                        if corr_diag is not None:
+                            change["correction_diagnostics"] = corr_diag
+                            if corr_diag["ineffective_edits"]:
+                                change["ineffective_edits"] = True
 
                 if attempt.structural_blocker() is None:
                     stage = "Critic"

@@ -31,7 +31,12 @@ from schema import (
 
 REFERENCE = re.compile(r"(?<!\[)\[\[([1-9][0-9]{0,5})\]\](?!\])")
 RAW_EVIDENCE_TOKEN = re.compile(r"(?<![A-Za-z0-9_])ev:[A-Za-z0-9]{8,}(?::[A-Za-z]+)?", re.IGNORECASE)
-_ROLE_BOUND_ID = re.compile(r"\b(table|column|obligation|category)[ \t]+`([^`\r\n]+)`(?!`)", re.IGNORECASE)
+_GROUNDED_ID_SPAN = re.compile(
+    r"(?:\b(table|column|obligation|category)[ \t]+)?(?<!`)`([^`\r\n]+)`(?!`)",
+    re.IGNORECASE,
+)
+_BARE_COLUMN_TOKEN = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
+_OBLIGATION_ID_SHAPE = re.compile(r"^Q[1-9][0-9]*$", re.IGNORECASE)
 _FENCE_LINE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})")
 _DISALLOWED_ID_CHARS = re.compile(r"[%$€£¥<>=+:]|\d[.,/]\d|\s-\d|\[\[|\]\]")
 _NOT_APPLICABLE = {"", "n/a", "na", "none", "not applicable"}
@@ -44,6 +49,7 @@ class GroundedIdentifiers:
     columns: frozenset[str] = frozenset()
     obligations: frozenset[str] = frozenset()
     categories: frozenset[str] = frozenset()
+    ambiguous_columns: frozenset[str] = frozenset()
 
     def by_role(self, role: str) -> frozenset[str]:
         return {
@@ -65,8 +71,32 @@ class GroundedIdentifiers:
             if values
         }
 
+    def is_unambiguous_bare_column(self, token: str) -> bool:
+        """True only for exact grounded column identifiers unambiguous across tables and roles."""
+        if (
+            token not in self.columns
+            or token in self.ambiguous_columns
+            or not _is_unambiguous_bare_column_shape(token)
+        ):
+            return False
+        other_roles = {
+            item.casefold()
+            for item in (self.tables | self.obligations | self.categories)
+        }
+        return token.casefold() not in other_roles
+
     def __bool__(self) -> bool:
         return bool(self.tables or self.columns or self.obligations or self.categories)
+
+
+def _is_unambiguous_bare_column_shape(token: str) -> bool:
+    """Require strict programmatic column shape (letters/digits/underscores, >=2 letters, not Q1..Qn)."""
+    return (
+        _is_safe_digit_identifier(token)
+        and _BARE_COLUMN_TOKEN.fullmatch(token) is not None
+        and sum(ch.isalpha() for ch in token) >= 2
+        and _OBLIGATION_ID_SHAPE.fullmatch(token) is None
+    )
 
 
 def _is_safe_digit_identifier(token: str) -> bool:
@@ -98,6 +128,7 @@ def grounded_digit_identifiers(
     ob_ids: set[str] = set()
     tables: set[str] = set()
     columns: set[str] = set()
+    column_tables: dict[str, set[str]] = {}
     categories: set[str] = set()
 
     for ob in obligations:
@@ -113,6 +144,7 @@ def grounded_digit_identifiers(
                 c = str(col)
                 if _is_safe_digit_identifier(c):
                     columns.add(c)
+                    column_tables.setdefault(c, set()).add(t)
     elif report is not None:
         for claim in report.claims:
             if isinstance(claim, ScalarClaim):
@@ -132,6 +164,7 @@ def grounded_digit_identifiers(
             for col_name in col_names:
                 if col_name is not None and _is_safe_digit_identifier(col_name):
                     columns.add(col_name)
+                    column_tables.setdefault(col_name, set()).add(t_name)
 
     # Authorize ONLY observed text group keys from verified, defined grouped results —
     # never analyst-supplied filter, event, or comparison operands.
@@ -146,22 +179,28 @@ def grounded_digit_identifiers(
                     if part is not None and part.kind == "text" and _is_safe_digit_identifier(part.value):
                         categories.add(part.value)
 
+    ambiguous_columns = frozenset(col for col, tbls in column_tables.items() if len(tbls) > 1)
     return GroundedIdentifiers(
         tables=frozenset(tables),
         columns=frozenset(columns),
         obligations=frozenset(ob_ids),
         categories=frozenset(categories),
+        ambiguous_columns=ambiguous_columns,
     )
 
 
 def strip_grounded_identifiers(text: str, grounded: GroundedIdentifiers) -> str:
-    """Remove only explicit role-bound single-backtick identifiers matching their exact grounded role."""
+    """Remove role-bound grounded identifiers and exact, unambiguous backtick-enclosed grounded column names."""
     if not grounded or "`" not in text:
         return text
-    return _ROLE_BOUND_ID.sub(
-        lambda match: " " if match[2] in grounded.by_role(match[1]) else match[0],
-        text,
-    )
+
+    def _replace(match: re.Match[str]) -> str:
+        role, token = match[1], match[2]
+        if role is not None:
+            return " " if token in grounded.by_role(role) else match[0]
+        return " " if grounded.is_unambiguous_bare_column(token) else match[0]
+
+    return _GROUNDED_ID_SPAN.sub(_replace, text)
 
 
 def _iter_fenced_lines(text: str) -> Iterator[tuple[int, str, bool]]:

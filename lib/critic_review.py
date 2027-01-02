@@ -1037,7 +1037,9 @@ _EVIDENCE_CHECK_FIELD_GUIDE: dict[str, dict[str, Any]] = {
         "note": (
             "absent_adjacent_pairs in the input only lists unmeasured adjacent column pairs; "
             "it is NOT a defect by itself. Leave missing_pairs=[] unless the prose actually "
-            "asserts an association for an unmeasured pair (if prose disclaims or omits it, do not add it to missing_pairs)."
+            "asserts an association for an unmeasured pair (if prose disclaims or omits it, do not add it to missing_pairs). "
+            "Reserve direction='zero' strictly for mathematically exact zero (measured sign='zero'); "
+            "use direction='unspecified' for negligible or near-zero prose on a nonzero coefficient."
         ),
     },
 }
