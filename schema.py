@@ -664,7 +664,12 @@ class AnalystDraft(BaseModel):
             "with zero denominator) that bound interpretation without leaving an obligation unresolved."
         ),
     )
-    validation_notes: list[str]
+    validation_notes: list[str] = Field(
+        description=(
+            "Concise record distinguishing checks actually performed from methodological reasoning "
+            "(method fit, population, grain, denominator, assumptions, meaningful alternatives where applicable)."
+        ),
+    )
     hypothesis_validation: str
     final_report_markdown: str
     charts: list[DraftChart] = Field(default_factory=list)
@@ -718,7 +723,11 @@ class AnalystOutput(BaseModel):
         default_factory=list, description="Every material caveat needed to interpret the report. Use claim references for quantities."
     )
     validation_notes: List[str] = Field(
-        ..., description="Analyst assertions about checks performed; these require independent support."
+        ...,
+        description=(
+            "Analyst assertions distinguishing checks performed from methodological reasoning; "
+            "these require independent support."
+        ),
     )
     hypothesis_validation: str = Field(
         ...,

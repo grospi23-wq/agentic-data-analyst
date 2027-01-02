@@ -22,6 +22,7 @@ from lib.measurements import (
     GroupedResult, GroupRow, MeasurementError, MeasurementResult, MeasurementSpec, ScalarClaim,
     calculate, count_and_population, numeric_text, plain,
 )
+from lib.planning_profile import sanitize_discovery_hints, sanitize_planning_summary
 from lib.population import Population, ROW_SCOPE, frame_digest
 from generated_modules.data_profiler import ProfilerReport
 from schema import (
@@ -553,6 +554,8 @@ def retry_review_context(previous: "Attempt", current: "Attempt") -> dict:
     context = dict(old)
     context.pop("proposed_presentation", None)
     context.pop("presentation_preview_error", None)
+    context.pop("discovery_hints", None)
+    context.pop("planning_summary", None)
     omitted = [key for key in ("populations", "join_audits") if old[key] == new[key]]
     for key in omitted:
         del context[key]
@@ -1781,6 +1784,43 @@ class Attempt:
     analysis_mode: str = ""
     exploration: StrategyExploration | None = None
     planning_mode: PlanningMode = "cdo"
+    planning_summary: Mapping[str, Any] | None = None
+    discovery_hints: Mapping[str, Any] | None = None
+    _trusted_hint_columns: dict[str, frozenset[str]] = field(default_factory=dict, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if self.planning_mode != "autonomous":
+            self.planning_summary = None
+            self.discovery_hints = None
+            self._trusted_hint_columns = {}
+            return
+        raw_hints = self.discovery_hints
+        if isinstance(raw_hints, Mapping) and isinstance(raw_hints.get("name"), str) and raw_hints["name"]:
+            cols = frozenset(
+                col["name"]
+                for col in (raw_hints.get("columns") or ())
+                if isinstance(col, Mapping) and isinstance(col.get("name"), str) and col["name"]
+            )
+            if cols:
+                self._trusted_hint_columns = {raw_hints["name"]: cols}
+        elif hasattr(raw_hints, "name") and hasattr(raw_hints, "columns"):
+            cols = frozenset(c.name for c in getattr(raw_hints, "columns", ()) if isinstance(getattr(c, "name", None), str))
+            if cols and isinstance(raw_hints.name, str) and raw_hints.name:
+                self._trusted_hint_columns = {raw_hints.name: cols}
+        self.discovery_hints = sanitize_discovery_hints(raw_hints)
+        self.planning_summary = sanitize_planning_summary(
+            self.planning_summary,
+            allowed_columns=self._trusted_columns(),
+        )
+
+    def _trusted_columns(self) -> dict[str, frozenset[str]] | None:
+        cols_by_table: dict[str, set[str]] = {
+            t: set(cols) for t, cols in self._trusted_hint_columns.items()
+        }
+        for rec in self.evidence.records.values():
+            if rec.source == "profiler" and rec.spec is not None and rec.spec.column:
+                cols_by_table.setdefault(rec.spec.table, set()).add(rec.spec.column)
+        return {t: frozenset(cols) for t, cols in cols_by_table.items()} if cols_by_table else None
 
     def bind_evidence_checks(self, frames: Mapping[str, pd.DataFrame] | None) -> list[dict]:
         """Compute and bind application-owned evidence checks against trusted frames for the current report."""
@@ -1893,6 +1933,18 @@ class Attempt:
             payload["exploration"] = self.exploration.model_dump()
         if self.planning_mode != "cdo":
             payload["planning_mode"] = self.planning_mode
+        if self.planning_mode == "autonomous":
+            allowed_tables = set(self.evidence.populations) or None
+            sanitized_hints = sanitize_discovery_hints(self.discovery_hints, allowed_tables=allowed_tables)
+            if sanitized_hints is not None:
+                payload["discovery_hints"] = sanitized_hints
+            sanitized_summary = sanitize_planning_summary(
+                self.planning_summary,
+                allowed_tables=allowed_tables,
+                allowed_columns=self._trusted_columns(),
+            )
+            if sanitized_summary is not None:
+                payload["planning_summary"] = sanitized_summary
         if self.revision_resolution_request is not None:
             payload["revision_resolution_request"] = self.revision_resolution_request
         active_checks = self.active_evidence_checks()

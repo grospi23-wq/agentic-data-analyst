@@ -751,7 +751,9 @@ async def _shared_phase5_synthesis(
                           cross_sheet_hypothesis=cross_sheet_hypothesis,
                           analysis_mode=analysis_mode,
                           exploration=exploration,
-                          planning_mode=planning_mode)
+                          planning_mode=planning_mode,
+                          planning_summary=planning_summary,
+                          discovery_hints=discovery_hints)
     pre_attempt.evidence.join_audits = deps.evidence.join_audits.copy()
     pre_attempt.evidence.populations = deps.evidence.populations.copy()
     pre_attempt.evidence.source_fingerprints = deps.evidence.source_fingerprints.copy()
@@ -778,6 +780,8 @@ async def _shared_phase5_synthesis(
                           analysis_mode=analysis_mode,
                           exploration=exploration,
                           planning_mode=planning_mode,
+                          planning_summary=planning_summary,
+                          discovery_hints=discovery_hints,
                           outstanding_blocker_ids=tuple(fid for fid, _ in blocker_bindings),
                           outstanding_blocker_bindings=blocker_bindings,
                           shared_requirements_digest=shared_digest)

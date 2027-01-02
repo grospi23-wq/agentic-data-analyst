@@ -965,6 +965,10 @@ def critic_review_payload(
         payload["planning_mode"] = canonical["planning_mode"]
     if "exploration" in canonical:
         payload["exploration"] = canonical["exploration"]
+    if "discovery_hints" in canonical:
+        payload["discovery_hints"] = canonical["discovery_hints"]
+    if "planning_summary" in canonical:
+        payload["planning_summary"] = canonical["planning_summary"]
 
     payload["report"] = compact_report
     payload["cited_claims"] = cited_claims

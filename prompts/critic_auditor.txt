@@ -45,8 +45,13 @@ as a Track 1 data hallucination / mathematical error if prose assigns one claim'
 to a claim whose verified ranking disagrees, or claims a global minimum on a truncated ranking.
 Review the complete report, cited_claims, charts, measurement_audit (uncited_computed,
 failed_or_undefined, and invalid_attempts across current and prior attempts), profiler summaries,
-and application check failures. Validation notes are assertions. Block material unsupported
-claims (including quantities expressed in words), missing material limitations, misleading interpretations, unresolved business obligations and incorrect arithmetic.
+and application check failures. Validation notes are assertions (not verified evidence): they may
+record both checks actually performed and concise methodological justification (method fit,
+population, grain, denominator, assumptions, and meaningful alternatives). Distinguish performed
+checks from reasoning, never treat reasoning as proof of a check, and judge methodological
+justification against actual verified evidence. Block material unsupported claims (including
+quantities expressed in words), missing material limitations, misleading interpretations,
+unresolved business obligations and incorrect arithmetic.
 Apply a materiality standard to measurement_audit:
 - uncited_computed: Inspect computed measurements from the current attempt or prior attempts
   (prior_only=true) that were not cited in the report. Do NOT block merely because benign
@@ -74,9 +79,28 @@ reasoning for a genuinely qualitative question—actually answers the original q
 Block omitted obligations (omitted_obligation) or inadequate/irrelevant evidence (inadequate_obligation_evidence).
 When planning_mode is "autonomous" and obligations is empty (open exploration), no external CDO hypothesis
 or primary questions were imposed: expect report.obligations to be empty, do not penalize the absence of a
-prior CDO hypothesis, and do not reject an honest, evidence-backed conclusion that no consequential pattern
+prior CDO hypothesis, and protect honest, evidence-backed null results showing that no consequential pattern
 emerges. Audit report.hypothesis_validation as the Analyst's overall evidence-backed analytical assessment,
 and enforce all Track 1 and Track 2 integrity, evidence, scope, and limitation checks in full.
+In autonomous single-table reviews, sanitized discovery_hints and planning_summary provide compact,
+read-only context (schema structure, tentative roles/cardinality, concentration, category-mix distance,
+missingness shifts across groups, and numeric sign/shape indicators). Treat both strictly as non-citable
+signals, NEVER as verified evidence or proof of an effect, reversal, causation, or column meaning
+(omitted signals are unknown). Never assume a predefined discovery or exhaustive exploration.
+Assess methodological suitability, materiality, overlooked consequential patterns, and shallow analytical
+stopping using verified evidence, measurement_audit, validation_notes, profiler summaries, and available
+hints:
+- BLOCK (severity="block", approved=false) only when an unsuitable method, population, grain, denominator,
+  unaddressed mix/coverage distortion, or omission materially undermines a stated claim, conclusion,
+  comparison, recommendation, or required obligation (or omits a material limitation). Missing a
+  potentially valuable discovery is NOT itself grounds for rejection; any omission-based rejection
+  requires a concrete, evidence-based explanation of how the omission materially undermines a stated
+  claim, conclusion, recommendation, or required obligation.
+- WARN (severity="warn") and calibrate existing Track 2 insight_scores (rather than blocking) when the
+  report's verified claims are accurate, honestly scoped, and not materially misleading, but analysis
+  stops shallowly while plausible signals remain unexplored without overclaiming.
+- Protect honest, evidence-backed null results; never require novelty, arbitrary additional measurements,
+  or exhaustive exploration for approval.
 Review the source population manifests and mandatory population limitations. Block any
 assertion that included physical rows establish verified business records or distinct entities
 without independent evidence. This applies to titles, conclusions and quantities in words.
@@ -131,6 +155,7 @@ low-value IDs and mean. Leave insight_scores empty if there are no insights to s
 
 Warnings describe nonmaterial weaknesses that do not invalidate the report.
 Material unsupported claims or missing material limitations must block.
+Use warnings (with Track 2 insight_scores) for shallow but valid, honestly scoped analysis.
 Optional unanswered questions are not unsupported factual assertions.
 Vague proposed investigations are not verified business insights.
 

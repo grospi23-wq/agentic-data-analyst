@@ -9,12 +9,14 @@ row samples, raw extrema, private paths, cell lists, small-cell details, or row 
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from fractions import Fraction
 from itertools import combinations
 import json
+import math
 from numbers import Integral
+import re
 from typing import Any
 
 import numpy as np
@@ -34,6 +36,8 @@ MAX_MISSINGNESS_PAIRS_PER_TABLE = 16
 MAX_JOINT_GRID_CELLS = MAX_GROUP_DISPLAY_LIMIT * MAX_GROUP_DISPLAY_LIMIT  # 400
 MAX_PLANNING_CELLS = 500_000
 MAX_PLANNING_BYTES = 12_288
+MAX_DISCOVERY_HINT_COLUMNS = 64
+MAX_DISCOVERY_HINT_BYTES = 6_144
 MIN_DISCLOSURE_COUNT = 2
 
 SIGNAL_NAMES = frozenset({"concentration", "missingness_by_group", "category_mix", "numeric_shape"})
@@ -42,6 +46,39 @@ PLANNING_NOTICE = (
     "Non-citable and not verified evidence. High category-mix distance or missingness shift "
     "prioritizes checking subgroup mix or coverage, never proves reversal, causation, or significance; "
     "zero distance does not exclude effect differences. An omitted signal is unknown."
+)
+DISCOVERY_HINTS_NOTICE = (
+    "Read-only tentative schema metadata from discovery; non-citable and not verified evidence. "
+    "Inferred roles and name hints are tentative; when inspected_rows < row_count, counts are sampled."
+)
+_ALLOWED_VALUE_FAMILIES = frozenset({"numeric", "boolean", "temporal", "text", "empty", "mixed", "other"})
+_ALLOWED_INFERRED_ROLES = frozenset({"identifier_candidate", "code_candidate", "measure_candidate", "undetermined"})
+_ALLOWED_NAME_HINTS = frozenset({"id", "key", "pk", "fk", "uuid", "guid", "code", "num", "no", "number"})
+_ALLOWED_SCOPES = frozenset({"complete", "sampled"})
+_ALLOWED_UNSUPPORTED_COLUMN_REASONS = frozenset({
+    "ambiguous_or_absent", "mixed", "other", "temporal", "empty",
+    "high_cardinality_dimension", "unique_or_non_repeated_dimension",
+    "constant_dimension", "non_measurable_numeric", "heterogeneous_values",
+})
+_MISSION_OMISSION_RE = re.compile(
+    r"^(?:Skipped \d+ (?:remaining )?table\(s\) under max_(?:tables|total_cells) limit \(\d+\)"
+    r"|Planning summary truncated to respect max_serialized_bytes \(\d+\))\.$"
+)
+_MISSION_RESTRICTED_RE = re.compile(
+    r"^Aggregate disclosure restricted for signal\(s\): ([a-z_]+(?:, [a-z_]+)*); omitted signals are unknown\.$"
+)
+_TABLE_FIXED_OMISSION_RE = re.compile(
+    r"^(?:Source frame unavailable for planning summary"
+    r"|Sample scope: inspected \d+ of \d+ rows"
+    r"|Skipped \d+ (?:candidate dimension|numeric column|missingness target|dimension pair|missingness-by-group check)\(s\) "
+    r"(?:under max_(?:dimensions|numeric_columns|missingness_targets|dimension_pairs|missingness_pairs)_per_table|exceeding max_joint_grid_cells) \(\d+\)"
+    r"|Remaining scans stopped under mission max_total_cells limit \(\d+\))\.$"
+)
+_TABLE_COL_OMISSION_RE = re.compile(
+    r"^(?:Concentration|Numeric sign indicators) omitted for (.+) under small-cell disclosure threshold\.$"
+)
+_TABLE_PAIR_OMISSION_RE = re.compile(
+    r"^(?:Category-mix TVD suppressed|Missingness-by-group omitted) for \((.+)\) under small-cell disclosure threshold\.$"
 )
 
 
@@ -662,10 +699,311 @@ def build_planning_summary(
     return build_planning_summary_with_stats(discovery, dfs, limits=limits).payload
 
 
+def _safe_int(value: Any) -> int | None:
+    return None if isinstance(value, bool) or not isinstance(value, Integral) else int(value)
+
+
+def _safe_float(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    out = float(value)
+    return out if math.isfinite(out) else None
+
+
+def _safe_str(value: Any) -> str | None:
+    return value if isinstance(value, str) else None
+
+
+def _pick_fields(
+    item: Mapping[str, Any],
+    *,
+    ints: tuple[str, ...] = (),
+    floats: tuple[str, ...] = (),
+    bools: tuple[str, ...] = (),
+    enums: Mapping[str, Collection[str]] = {},
+) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k in ints:
+        if (v := _safe_int(item.get(k))) is not None and v >= 0:
+            out[k] = v
+    for k in floats:
+        if (v := _safe_float(item.get(k))) is not None:
+            out[k] = v
+    for k in bools:
+        if isinstance(v := item.get(k), bool):
+            out[k] = v
+    for k, allowed in enums.items():
+        if (v := _safe_str(item.get(k))) in allowed:
+            out[k] = v
+    return out
+
+
+def sanitize_discovery_hints(
+    raw_hints: SheetMetadata | Mapping[str, Any] | None,
+    *,
+    allowed_tables: Collection[str] | None = None,
+    max_columns: int = MAX_DISCOVERY_HINT_COLUMNS,
+    max_bytes: int = MAX_DISCOVERY_HINT_BYTES,
+) -> dict[str, Any] | None:
+    """Project SheetMetadata or a raw hint dict to compact, allowlisted, non-citable schema metadata."""
+    if isinstance(raw_hints, SheetMetadata):
+        source: Mapping[str, Any] = raw_hints.model_dump(
+            exclude={"population": True, "numeric_limitations": True, "sample_rows": True, "columns": {"__all__": {"sample_values"}}}
+        )
+    elif isinstance(raw_hints, Mapping):
+        source = raw_hints
+    else:
+        return None
+
+    if source.get("truncated") is True and "name" not in source:
+        minimal = {"citable": False, "truncated": True}
+        return minimal if _serialize_bytes(minimal) <= max_bytes else {}
+
+    table_name = _safe_str(source.get("name"))
+    row_count = _safe_int(source.get("row_count"))
+    if not table_name or row_count is None or row_count < 0:
+        return None
+    if allowed_tables is not None and table_name not in allowed_tables:
+        return None
+    inspected_rows = _safe_int(source.get("inspected_rows"))
+    if inspected_rows is None or inspected_rows < 0:
+        inspected_rows = row_count
+
+    columns: list[dict[str, Any]] = []
+    if isinstance(source.get("columns"), (list, tuple)):
+        for col in source["columns"]:
+            if not isinstance(col, Mapping) or not (col_name := _safe_str(col.get("name"))):
+                continue
+            entry: dict[str, Any] = {
+                "name": col_name,
+                **_pick_fields(
+                    col,
+                    ints=("nonmissing_count", "distinct_count"),
+                    bools=("numeric_measurement",),
+                    enums={
+                        "value_family": _ALLOWED_VALUE_FAMILIES,
+                        "inferred_role": _ALLOWED_INFERRED_ROLES,
+                        "name_hint": _ALLOWED_NAME_HINTS,
+                    },
+                ),
+            }
+            if col.get("profile") == "numeric":
+                entry["profile"] = "numeric"
+            if col.get("outlier_eligible") is True:
+                entry["outlier_eligible"] = True
+            if (unit_step := _safe_int(col.get("unit_step"))) in (-1, 1):
+                entry["unit_step"] = unit_step
+            columns.append(entry)
+
+    prior_omitted = _safe_int(source.get("omitted_columns"))
+    omitted_columns = prior_omitted if (prior_omitted is not None and prior_omitted >= 0) else 0
+    if max_columns >= 0 and len(columns) > max_columns:
+        omitted_columns += len(columns) - max_columns
+        columns = columns[:max_columns]
+
+    payload: dict[str, Any] = {
+        "citable": False,
+        "notice": DISCOVERY_HINTS_NOTICE,
+        "name": table_name,
+        "row_count": row_count,
+        "inspected_rows": inspected_rows,
+        "columns": columns,
+    }
+    if omitted_columns:
+        payload["omitted_columns"] = omitted_columns
+    while columns and _serialize_bytes(payload) > max_bytes:
+        columns.pop()
+        omitted_columns += 1
+        payload["omitted_columns"] = omitted_columns
+    if _serialize_bytes(payload) > max_bytes:
+        minimal = {"citable": False, "truncated": True}
+        return minimal if _serialize_bytes(minimal) <= max_bytes else {}
+    return payload
+
+
+def _is_allowed_mission_omission(text: str) -> bool:
+    if _MISSION_OMISSION_RE.match(text):
+        return True
+    m = _MISSION_RESTRICTED_RE.match(text)
+    return bool(m and all(name in SIGNAL_NAMES for name in m.group(1).split(", ")))
+
+
+def _is_allowed_table_omission(text: str, known_cols: Collection[str]) -> bool:
+    if _TABLE_FIXED_OMISSION_RE.match(text):
+        return True
+    if (m := _TABLE_COL_OMISSION_RE.match(text)):
+        return m.group(1) in known_cols
+    if (m := _TABLE_PAIR_OMISSION_RE.match(text)):
+        inner = m.group(1)
+        parts = inner.split(", ")
+        if len(parts) == 2 and parts[0] in known_cols and parts[1] in known_cols:
+            return True
+        return any(inner.startswith(f"{a}, ") and inner[len(a) + 2:] in known_cols for a in known_cols)
+    return False
+
+
+def _sanitize_planning_table(
+    raw_table: Mapping[str, Any],
+    *,
+    allowed_columns: Collection[str] | None = None,
+) -> dict[str, Any] | None:
+    if not (table_name := _safe_str(raw_table.get("table"))):
+        return None
+    entry: dict[str, Any] = {
+        "table": table_name,
+        **_pick_fields(raw_table, ints=("row_count", "inspected_rows"), enums={"scope": _ALLOWED_SCOPES}),
+    }
+    observed_cols: set[str] = set()
+
+    if isinstance(raw_table.get("dimensions"), (list, tuple)):
+        dims = [
+            {
+                "column": col,
+                **_pick_fields(
+                    item,
+                    ints=("nonmissing_count", "missing_count", "distinct_count"),
+                    floats=("top_share", "concentration_hhi"),
+                    enums={"value_family": _ALLOWED_VALUE_FAMILIES},
+                ),
+            }
+            for item in raw_table["dimensions"]
+            if isinstance(item, Mapping) and (col := _safe_str(item.get("column")))
+        ]
+        if dims:
+            observed_cols.update(d["column"] for d in dims)
+            entry["dimensions"] = dims
+
+    if isinstance(raw_table.get("category_mix"), (list, tuple)):
+        mix = []
+        for item in raw_table["category_mix"]:
+            if not isinstance(item, Mapping):
+                continue
+            cols = item.get("columns")
+            if not isinstance(cols, (list, tuple)) or len(cols) != 2 or not all(isinstance(c, str) and c for c in cols):
+                continue
+            observed_cols.update(cols)
+            m = {
+                "columns": [cols[0], cols[1]],
+                **_pick_fields(
+                    item,
+                    ints=("both_present_rows", "missing_either_key_rows", "missing_first_key_rows", "missing_second_key_rows"),
+                    floats=("coverage_rate",),
+                    bools=("complete_group_output_feasible", "available"),
+                ),
+            }
+            tvd = item.get("tvd")
+            if tvd is None:
+                m["tvd"] = None
+            elif (tvd_f := _safe_float(tvd)) is not None:
+                m["tvd"] = tvd_f
+            mix.append(m)
+        if mix:
+            entry["category_mix"] = mix
+
+    if isinstance(raw_table.get("missingness_by_group"), (list, tuple)):
+        miss = [
+            {
+                "dimension": dim,
+                "target_column": target,
+                **_pick_fields(
+                    item,
+                    ints=("eligible_rows", "missing_dimension_rows"),
+                    floats=("overall_missing_rate", "group_missing_rate_range"),
+                ),
+            }
+            for item in raw_table["missingness_by_group"]
+            if isinstance(item, Mapping)
+            and (dim := _safe_str(item.get("dimension")))
+            and (target := _safe_str(item.get("target_column")))
+        ]
+        if miss:
+            observed_cols.update(c for m in miss for c in (m["dimension"], m["target_column"]))
+            entry["missingness_by_group"] = miss
+
+    if isinstance(raw_table.get("numeric_shape"), (list, tuple)):
+        nums = [
+            {
+                "column": col,
+                **_pick_fields(
+                    item,
+                    ints=("nonmissing_count", "missing_count"),
+                    bools=(
+                        "outlier_eligible", "constant", "has_zero", "has_negative",
+                        "has_positive", "all_nonnegative", "ratio_denominator_feasible",
+                    ),
+                    enums={"profile": ("numeric", "none")},
+                ),
+            }
+            for item in raw_table["numeric_shape"]
+            if isinstance(item, Mapping) and (col := _safe_str(item.get("column")))
+        ]
+        if nums:
+            observed_cols.update(n["column"] for n in nums)
+            entry["numeric_shape"] = nums
+
+    if isinstance(raw_table.get("unsupported_or_skipped_columns"), Mapping):
+        unsup = {
+            k: int(v)
+            for k, v in sorted(raw_table["unsupported_or_skipped_columns"].items())
+            if isinstance(k, str) and k in _ALLOWED_UNSUPPORTED_COLUMN_REASONS and (val := _safe_int(v)) is not None and val >= 0
+        }
+        if unsup:
+            entry["unsupported_or_skipped_columns"] = unsup
+
+    if isinstance(raw_table.get("omissions"), (list, tuple)):
+        known_cols = set(allowed_columns) if allowed_columns is not None else observed_cols
+        oms = [s for s in raw_table["omissions"] if isinstance(s, str) and _is_allowed_table_omission(s, known_cols)]
+        if oms:
+            entry["omissions"] = oms
+
+    return entry
+
+
+def sanitize_planning_summary(
+    raw_summary: Mapping[str, Any] | None,
+    *,
+    allowed_tables: Collection[str] | None = None,
+    allowed_columns: Mapping[str, Collection[str]] | None = None,
+    max_bytes: int = MAX_PLANNING_BYTES,
+) -> dict[str, Any] | None:
+    """Allowlist-sanitize and byte-bound a planning_summary payload as non-citable hints."""
+    if not isinstance(raw_summary, Mapping):
+        return None
+    if raw_summary.get("truncated") is True and "tables" not in raw_summary:
+        minimal = {"citable": False, "truncated": True}
+        return minimal if _serialize_bytes(minimal) <= max_bytes else {}
+
+    tables: list[dict[str, Any]] = []
+    if isinstance(raw_summary.get("tables"), (list, tuple)):
+        for raw_t in raw_summary["tables"]:
+            if not isinstance(raw_t, Mapping) or not (t_name := _safe_str(raw_t.get("table"))):
+                continue
+            if allowed_tables is not None and t_name not in allowed_tables:
+                continue
+            sanitized_t = _sanitize_planning_table(
+                raw_t, allowed_columns=allowed_columns.get(t_name) if allowed_columns is not None else None
+            )
+            if sanitized_t is not None:
+                tables.append(sanitized_t)
+    tables.sort(key=lambda item: item["table"])
+    if allowed_tables is not None and not tables:
+        return None
+
+    payload: dict[str, Any] = {"citable": False, "notice": PLANNING_NOTICE, "tables": tables}
+    if isinstance(raw_summary.get("omissions"), (list, tuple)):
+        oms = [s for s in raw_summary["omissions"] if isinstance(s, str) and _is_allowed_mission_omission(s)]
+        if oms:
+            payload["omissions"] = oms
+    return _enforce_byte_budget(payload, max_bytes)
+
+
 __all__ = [
     "DEFAULT_PLANNING_LIMITS",
+    "DISCOVERY_HINTS_NOTICE",
     "MAX_DIMENSION_PAIRS_PER_TABLE",
     "MAX_DIMENSIONS_PER_TABLE",
+    "MAX_DISCOVERY_HINT_BYTES",
+    "MAX_DISCOVERY_HINT_COLUMNS",
     "MAX_GROUP_DISPLAY_LIMIT",
     "MAX_JOINT_GRID_CELLS",
     "MAX_MISSINGNESS_PAIRS_PER_TABLE",
@@ -682,4 +1020,6 @@ __all__ = [
     "SIGNAL_NAMES",
     "build_planning_summary",
     "build_planning_summary_with_stats",
+    "sanitize_discovery_hints",
+    "sanitize_planning_summary",
 ]
