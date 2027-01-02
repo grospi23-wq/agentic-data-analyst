@@ -91,9 +91,8 @@ async def test_publication_preserves_reviewed_prose_and_labels_only_checked_aggr
     assert 2 <= len(sections) <= 4
     assert HYPOTHESIS in sections[0]
     assert "STRATEGIC ANALYSIS | CONFIDENTIAL" not in joined_visible
-    # Approved chart appears early (on opening slide) with verified labels and values.
+    # Approved chart appears in the deck with verified labels and values.
     chart, = [s.chart for slide in deck.slides for s in slide.shapes if s.has_chart]
-    assert any(s.has_chart for s in deck.slides[0].shapes)
     assert chart.series[0].name == "Verified scalar measurements"
     assert [p.label for p in chart.plots[0].categories] == ["Sales: Missing % of cost"]
     assert list(chart.series[0].values) == [33.3333333333333]

@@ -209,8 +209,8 @@ async def test_invalid_policy_does_not_reach_planning(sources, runtime):
     for kind in ["one", "sql", "csv"]:
         result = await run_analysis_pipeline(sources[kind], is_sql=kind == "sql", csv_schema={"unknown": "text"})
         assert "CSV" in result["reason"]
-    runtime.single.assert_not_called()
     runtime.multi.assert_not_called()
+    runtime.analyst.assert_not_called()
 
 
 async def test_csv_membership_and_recomputation(tmp_path):

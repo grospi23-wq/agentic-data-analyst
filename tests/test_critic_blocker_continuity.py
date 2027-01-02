@@ -13,8 +13,9 @@ from lib.revision import build_full_recovery_resolution_request, plan_post_criti
 from lib.selection import draft_digest
 from lib.validation import Attempt, Review, build_blocker_bindings
 from schema import (
-    AnalysisStrategy, AnalystDraft, AnalystOutput, BlockingFindingResolution, CriticalFinding,
-    CriticReport, DraftCorrection, DraftObligation, RevisionRewrite,
+    AnalystDraft, AnalystOutput, BlockingFindingResolution, CriticalFinding,
+    CriticReport, DraftCorrection, DraftObligation, MultiSheetStrategy, RevisionRewrite,
+    SheetAnalysisPlan,
 )
 from test_mission_reliability import (  # noqa: F401
     draft_for, evidence_check_responses_for, obligations_for_prompt, runtime,
@@ -24,27 +25,37 @@ from test_scalar_measurements import context, measure
 
 @pytest.fixture
 def region_revenue_csv(tmp_path):
-    """Exact external reproduction synthetic CSV."""
-    path = tmp_path / "RegionalRevenue.csv"
-    pd.DataFrame({
-        "region": ["N", "S", "N", "S"],
-        "revenue": [100, 200, 300, 400],
-        "units": [1, 2, 3, 5],
-    }).to_csv(path, index=False)
+    """Exact external reproduction synthetic dataset (relational separate-mode workbook for CDO obligations)."""
+    path = tmp_path / "RegionalRevenue.xlsx"
+    with pd.ExcelWriter(path) as writer:
+        pd.DataFrame({
+            "region": ["N", "S", "N", "S"],
+            "revenue": [100, 200, 300, 400],
+            "units": [1, 2, 3, 5],
+        }).to_excel(writer, sheet_name="RegionalRevenue", index=False)
+        pd.DataFrame({"note_id": [1, 2]}).to_excel(writer, sheet_name="Notes", index=False)
     return path
 
 
-def _region_strategy() -> AnalysisStrategy:
-    return AnalysisStrategy(
-        run_outlier_detection=False,
-        target_columns_for_outliers=[],
-        run_correlation_matrix=False,
+def _region_strategy() -> MultiSheetStrategy:
+    return MultiSheetStrategy(
+        analysis_mode="separate",
         business_hypothesis="Revenue and unit volume differ across regions.",
         primary_questions=["How does revenue compare across regions N and S?"],
         reasoning="Compare overall and regional revenue and units.",
-        id_like_columns=[],
-        excluded_from_profiling=[],
-        correlation_columns=[],
+        per_sheet_plans=[SheetAnalysisPlan(
+            sheet_name="RegionalRevenue",
+            should_profile=True,
+            id_like_columns=[],
+            excluded_from_profiling=[],
+            correlation_columns=[],
+            primary_focus="Regional revenue",
+            run_correlation_matrix=False,
+            run_outlier_detection=False,
+            target_columns_for_outliers=[],
+        )],
+        joins_to_execute=[],
+        cross_sheet_hypothesis="",
     )
 
 
@@ -72,7 +83,7 @@ async def test_analytical_rejection_omitted_resolution_blocks_publication_extern
     """External reproduction: analytical block finding (inadequate_obligation_evidence on Q1)
     followed by identical content with fresh refs and Critic approval omitting blocking_resolutions
     MUST stay blocked and exhaust attempts without publication."""
-    runtime.single.return_value.output = _region_strategy()
+    runtime.multi.return_value.output = _region_strategy()
     critic_payloads: list[dict] = []
 
     async def analyst(prompt, *, deps):
@@ -123,7 +134,7 @@ async def test_analytical_rejection_omitted_resolution_blocks_publication_extern
     runtime.analyst.side_effect = analyst
     runtime.critic.side_effect = critic
 
-    result = await missions.execute_analysis_mission(str(region_revenue_csv))
+    result = await missions.execute_multi_sheet_mission(str(region_revenue_csv))
 
     assert result["presentation_status"] == "skipped"
     assert result["pptx_path"] is None
@@ -151,7 +162,7 @@ async def test_substantive_stratified_analytical_rejection_blocks_without_resolu
     """Substantively justified analytical rejection requiring regional stratification:
     Attempt 2 repeating unstratified totals with fresh refs stays blocked; Attempt 3 adding
     grouped regional revenue and receiving explicit BF1 resolution publishes."""
-    runtime.single.return_value.output = _region_strategy()
+    runtime.multi.return_value.output = _region_strategy()
     analyst_calls = 0
     critic_payloads: list[dict] = []
 
@@ -251,7 +262,7 @@ async def test_substantive_stratified_analytical_rejection_blocks_without_resolu
     runtime.analyst.side_effect = analyst
     runtime.critic.side_effect = critic
 
-    result = await missions.execute_analysis_mission(str(region_revenue_csv))
+    result = await missions.execute_multi_sheet_mission(str(region_revenue_csv))
 
     assert result["presentation_status"] == "generated", result["reason"]
     assert result["critic_decision"] == "approved"
@@ -271,7 +282,7 @@ async def test_justified_reassessment_of_erroneous_prior_finding_publishes_witho
     """When Attempt 1 already measured grouped regional revenue and Critic 1 erroneously flagged Q1
     as missing stratification, Attempt 2 may reuse current replayed verified evidence without
     unnecessary new measurements, and Critic 2 may publish via an explicitly reasoned reassessment."""
-    runtime.single.return_value.output = _region_strategy()
+    runtime.multi.return_value.output = _region_strategy()
     tool_calls_by_attempt: list[int] = []
     critic_payloads: list[dict] = []
 
@@ -341,7 +352,7 @@ async def test_justified_reassessment_of_erroneous_prior_finding_publishes_witho
     runtime.analyst.side_effect = analyst
     runtime.critic.side_effect = critic
 
-    result = await missions.execute_analysis_mission(str(region_revenue_csv))
+    result = await missions.execute_multi_sheet_mission(str(region_revenue_csv))
 
     assert result["presentation_status"] == "generated", result["reason"]
     assert result["critic_decision"] == "approved"
@@ -360,7 +371,7 @@ async def test_intermediate_stage_failures_preserve_analytical_blockers_into_att
 ):
     """Attempt 1 analytical BF1 -> Attempt 2 Analyst error -> Attempt 3 Critic error ->
     Attempt 4 still carries BF1 into Analyst diagnostics and Critic resolution checklist."""
-    runtime.single.return_value.output = _region_strategy()
+    runtime.multi.return_value.output = _region_strategy()
     analyst_prompts: list[str] = []
     critic_calls = 0
 
@@ -434,7 +445,7 @@ async def test_intermediate_stage_failures_preserve_analytical_blockers_into_att
     runtime.analyst.side_effect = analyst
     runtime.critic.side_effect = critic
 
-    result = await missions.execute_analysis_mission(str(region_revenue_csv))
+    result = await missions.execute_multi_sheet_mission(str(region_revenue_csv))
 
     assert result["presentation_status"] == "generated", result["reason"]
     assert runtime.analyst.await_count == 4
@@ -458,7 +469,7 @@ async def test_multiple_analytical_blockers_partial_resolution_new_finding_dedup
     Attempt 2 resolves BF1, leaves BF2 open, duplicates BF2 verbatim (must NOT duplicate or advance ID),
     and raises a brand-new blocker (BF3);
     Attempt 3 receives exact stable IDs ['BF2', 'BF3'] + preserved shared requirement and resolves both."""
-    runtime.single.return_value.output = _region_strategy()
+    runtime.multi.return_value.output = _region_strategy()
     shared_sf = "Ensure regional coverage caveats are consistent across all sections."
     critic_payloads: list[dict] = []
     analyst_prompts: list[str] = []
@@ -567,7 +578,7 @@ async def test_multiple_analytical_blockers_partial_resolution_new_finding_dedup
     runtime.analyst.side_effect = analyst
     runtime.critic.side_effect = critic
 
-    result = await missions.execute_analysis_mission(str(region_revenue_csv))
+    result = await missions.execute_multi_sheet_mission(str(region_revenue_csv))
 
     assert result["presentation_status"] == "generated", result["reason"]
     assert runtime.analyst.await_count == 3
@@ -587,7 +598,7 @@ async def test_mixed_analytical_and_textual_findings_register_all_blockers_and_u
     """Attempt 1 returns BOTH an analytical finding (inadequate_obligation_evidence) and a
     localized textual finding (unsupported_claim). Must skip targeted revision, register BOTH
     blockers (BF1, BF2), and require explicit resolution of BOTH before publication."""
-    runtime.single.return_value.output = _region_strategy()
+    runtime.multi.return_value.output = _region_strategy()
     critic_payloads: list[dict] = []
 
     async def analyst(prompt, *, deps):
@@ -662,7 +673,7 @@ async def test_mixed_analytical_and_textual_findings_register_all_blockers_and_u
     runtime.analyst.side_effect = analyst
     runtime.critic.side_effect = critic
 
-    result = await missions.execute_analysis_mission(str(region_revenue_csv))
+    result = await missions.execute_multi_sheet_mission(str(region_revenue_csv))
 
     assert result["presentation_status"] == "generated", result["reason"]
     runtime.correction.assert_not_called()
@@ -679,7 +690,7 @@ async def test_cleared_analytical_blocker_allows_targeted_revision_for_new_local
 ):
     """Attempt 1 analytical BF1 -> Attempt 2 clears BF1 cleanly and raises a localized textual blocker ->
     Attempt 3 uses single-use targeted post-Critic revision with stable ID BF2 (never resets to BF1)."""
-    runtime.single.return_value.output = _region_strategy()
+    runtime.multi.return_value.output = _region_strategy()
     critic_payloads: list[dict] = []
 
     analyst_calls = 0
@@ -781,7 +792,7 @@ async def test_cleared_analytical_blocker_allows_targeted_revision_for_new_local
     runtime.correction.side_effect = correct
     runtime.critic.side_effect = critic
 
-    result = await missions.execute_analysis_mission(str(region_revenue_csv))
+    result = await missions.execute_multi_sheet_mission(str(region_revenue_csv))
 
     assert result["presentation_status"] == "generated", result["reason"]
     assert runtime.analyst.await_count == 2
@@ -797,7 +808,7 @@ async def test_unresolved_prior_analytical_blocker_prevents_targeted_route_and_u
 ):
     """Attempt 1 analytical BF1 -> Attempt 2 leaves BF1 unresolved AND raises a localized textual blocker ->
     MUST NOT overwrite BF1 or take targeted revision; falls back to full recovery tracking BOTH BF1 and BF2."""
-    runtime.single.return_value.output = _region_strategy()
+    runtime.multi.return_value.output = _region_strategy()
     critic_payloads: list[dict] = []
 
     async def analyst(prompt, *, deps):
@@ -879,7 +890,7 @@ async def test_unresolved_prior_analytical_blocker_prevents_targeted_route_and_u
     runtime.analyst.side_effect = analyst
     runtime.critic.side_effect = critic
 
-    result = await missions.execute_analysis_mission(str(region_revenue_csv))
+    result = await missions.execute_multi_sheet_mission(str(region_revenue_csv))
 
     assert result["presentation_status"] == "generated", result["reason"]
     runtime.correction.assert_not_called()
@@ -895,7 +906,7 @@ async def test_evidence_check_failure_prevents_clearing_analytical_blocker(runti
     """Attempt 1 analytical BF1 -> Attempt 2 Critic marks BF1 resolved=True & approved=True BUT omits
     required evidence_check_responses -> Attempt 2 blocks AND BF1 MUST NOT clear -> Attempt 3 must still
     resolve BF1 and satisfy evidence checks before publishing."""
-    runtime.single.return_value.output = _region_strategy()
+    runtime.multi.return_value.output = _region_strategy()
     critic_payloads: list[dict] = []
 
     async def analyst(prompt, *, deps):
@@ -970,7 +981,7 @@ async def test_evidence_check_failure_prevents_clearing_analytical_blocker(runti
     runtime.analyst.side_effect = analyst
     runtime.critic.side_effect = critic
 
-    result = await missions.execute_analysis_mission(str(region_revenue_csv))
+    result = await missions.execute_multi_sheet_mission(str(region_revenue_csv))
 
     assert result["presentation_status"] == "generated", result["reason"]
     # Phase 1B repairs Attempt 2's omitted evidence_check_responses via 1 Critic-only retry while keeping BF1 intact.
@@ -990,7 +1001,7 @@ async def test_omitted_resolution_request_cannot_bypass_active_mission_blockers_
 ):
     """Defense-in-depth: even if build_full_recovery_resolution_request were accidentally omitted/None
     while mission-level blockers are active, Attempt.outstanding_blocker_ids still blocks publication."""
-    runtime.single.return_value.output = _region_strategy()
+    runtime.multi.return_value.output = _region_strategy()
     monkeypatch.setattr(missions, "build_full_recovery_resolution_request", lambda *a, **kw: None)
 
     async def analyst(prompt, *, deps):
@@ -1036,7 +1047,7 @@ async def test_omitted_resolution_request_cannot_bypass_active_mission_blockers_
     runtime.analyst.side_effect = analyst
     runtime.critic.side_effect = critic
 
-    result = await missions.execute_analysis_mission(str(region_revenue_csv))
+    result = await missions.execute_multi_sheet_mission(str(region_revenue_csv))
 
     assert result["presentation_status"] == "skipped"
     assert result["pptx_path"] is None
@@ -1262,7 +1273,7 @@ async def test_warning_only_rejection_and_ordinary_first_pass_approval_controls(
 ):
     """Controls: ordinary first-pass approval publishes in 1 pass with no resolution request;
     warning-only rejection creates NO blockers and publishes on Attempt 2 without blocking_resolutions."""
-    runtime.single.return_value.output = _region_strategy()
+    runtime.multi.return_value.output = _region_strategy()
     critic_payloads: list[dict] = []
 
     async def analyst(prompt, *, deps):
@@ -1314,7 +1325,7 @@ async def test_warning_only_rejection_and_ordinary_first_pass_approval_controls(
     runtime.analyst.side_effect = analyst
     runtime.critic.side_effect = critic
 
-    result = await missions.execute_analysis_mission(str(region_revenue_csv))
+    result = await missions.execute_multi_sheet_mission(str(region_revenue_csv))
 
     assert result["presentation_status"] == "generated", result["reason"]
     assert result["critic_decision"] == "approved"
@@ -1377,7 +1388,7 @@ async def test_v2_case_and_whitespace_distinct_blockers_end_to_end_require_both_
 ):
     """End-to-end: SKU 'AB' vs 'ab' analytical blockers remain distinct (BF1, BF2),
     resolving only BF1 blocks publication, and resolving both publishes."""
-    runtime.single.return_value.output = _region_strategy()
+    runtime.multi.return_value.output = _region_strategy()
     critic_payloads: list[dict] = []
 
     async def analyst(prompt, *, deps):
@@ -1459,7 +1470,7 @@ async def test_v2_case_and_whitespace_distinct_blockers_end_to_end_require_both_
     runtime.analyst.side_effect = analyst
     runtime.critic.side_effect = critic
 
-    result = await missions.execute_analysis_mission(str(region_revenue_csv))
+    result = await missions.execute_multi_sheet_mission(str(region_revenue_csv))
     assert result["presentation_status"] == "generated", result["reason"]
     assert runtime.critic.await_count == 3
 

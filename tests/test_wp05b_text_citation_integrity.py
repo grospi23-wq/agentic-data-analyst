@@ -246,8 +246,16 @@ async def test_filter_and_event_operands_cannot_self_authorize_categories(attack
 
 async def test_targeted_correction_uses_role_bound_grounded_identifiers(tmp_path, runtime):
     wb = tmp_path / "Sheet1.xlsx"
-    pd.DataFrame({"q1_sales": [10, 20], "segment": ["Tier-1", "Tier-2"]}).to_excel(wb, sheet_name="Sheet1", index=False)
-    runtime.single.return_value.output.primary_questions = ["How does q1_sales differ across segments?"]
+    with pd.ExcelWriter(wb) as writer:
+        pd.DataFrame({"q1_sales": [10, 20], "segment": ["Tier-1", "Tier-2"]}).to_excel(writer, sheet_name="Sheet1", index=False)
+        pd.DataFrame({"note_id": [1, 2]}).to_excel(writer, sheet_name="Notes", index=False)
+    multi = runtime.multi.return_value.output
+    multi.analysis_mode = "separate"
+    multi.joins_to_execute = []
+    multi.primary_questions = ["How does q1_sales differ across segments?"]
+    multi.per_sheet_plans = [
+        multi.per_sheet_plans[0].model_copy(update={"sheet_name": "Sheet1", "id_like_columns": [], "excluded_from_profiling": []}),
+    ]
     runtime.auto_obligations = False
 
     async def analyst(prompt, *, deps):
@@ -297,7 +305,7 @@ async def test_targeted_correction_uses_role_bound_grounded_identifiers(tmp_path
 
     runtime.analyst.side_effect = analyst
     runtime.correction.side_effect = correct
-    result = await missions.execute_analysis_mission(str(wb), target_sheet="Sheet1")
+    result = await missions.execute_multi_sheet_mission(str(wb))
     assert runtime.correction.await_count == 1
     assert result["validation_status"] == "scoped_checks_passed", result["reason"]
     assert result["presentation_status"] == "generated", result["reason"]

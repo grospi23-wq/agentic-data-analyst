@@ -25,16 +25,15 @@ from typing import Dict, cast, Tuple
 from generated_modules.data_profiler import ProfilerReport, get_full_profile
 from schema import (
     SheetAnalysisPlan, SpecialistType, AnalystDraft, MultiSheetStrategy, CriticReport,
-    MissionRoute, MissionResult, PlanningMode, PresentationSpec, mission_result,
+    MissionRoute, MissionResult, PlanningMode, PresentationSpec, VALID_PLANNING_MODES,
+    mission_result, resolve_planning_mode,
 )
 from lib.ui_bridge import UIBridge 
 from agents import (
     BackendConfigurationError,
     AgentDeps,
     AnalystDeps,
-    AnalysisStrategy,
     openrouter_provider,
-    orchestrator_agent,
     analyst_agent,
     correction_agent,
     critic_agent,
@@ -77,12 +76,11 @@ from lib.selection import draft_digest, reconcile_selection
 from lib.validation import (
     Attempt, EvidenceLedger, HistoricalAttemptEvidence, Review, TextIssue,
     analyst_retry_context, blocker_binding_digest, build_blocker_bindings, check_claims,
-    immutable_blocker, render_claims, retry_review_context, shared_requirements_binding_digest,
+    immutable_blocker, render_claims, shared_requirements_binding_digest,
 )
 from execution_backend import CodeExecutionBackend
 
 OUTPUT_DIR = Path("outputs")
-_VALID_PLANNING_MODES: tuple[PlanningMode, ...] = ("cdo", "autonomous")
 
 
 # ---------------------------------------------------------------------------
@@ -711,7 +709,7 @@ async def _shared_phase5_synthesis(
     planning_summary: dict | None = None,
 ) -> Attempt:
     """Keep the report, evidence and decision together throughout each attempt."""
-    if planning_mode not in _VALID_PLANNING_MODES:
+    if planning_mode not in VALID_PLANNING_MODES:
         raise ValueError(f"Unsupported planning mode: {planning_mode!r}.")
     schema_context = _schema_context(deps.dfs, deps.evidence.join_audits, deps.discovery)
     profiles = {k: model_profile(v) for k, v in combined_reports.items()}
@@ -1236,82 +1234,46 @@ def _load_sql_source(source: str, manager: MemoryManager | None = None) -> tuple
         engine.dispose()
 
 
-def _single_strategy(sheet: str, strategy: AnalysisStrategy) -> MultiSheetStrategy:
-    plan = SheetAnalysisPlan(
-        sheet_name=sheet, should_profile=True, primary_focus=strategy.business_hypothesis,
-        id_like_columns=strategy.id_like_columns,
-        excluded_from_profiling=strategy.excluded_from_profiling,
-        correlation_columns=strategy.correlation_columns if strategy.run_correlation_matrix else [],
-        run_correlation_matrix=strategy.run_correlation_matrix,
-        run_outlier_detection=strategy.run_outlier_detection,
-        target_columns_for_outliers=strategy.target_columns_for_outliers if strategy.run_outlier_detection else [],
-    )
-    return MultiSheetStrategy(
-        analysis_mode="separate", business_hypothesis=strategy.business_hypothesis,
-        primary_questions=strategy.primary_questions, reasoning=strategy.reasoning,
-        specialist_type=strategy.specialist_type, per_sheet_plans=[plan],
-        joins_to_execute=[], cross_sheet_hypothesis="",
-        exploration=strategy.exploration,
-    )
-
-
 async def _build_planning_context(
     discovery: GlobalDiscoveryMap,
     dfs: Dict[str, pd.DataFrame],
 ) -> dict:
-    """Shared read-only preliminary planning summary built before single or relational CDO calls."""
+    """Shared read-only preliminary planning summary built before autonomous or relational analysis."""
     return await asyncio.to_thread(build_planning_summary, discovery, dfs)
 
 
 async def _single_analysis(
     discovery: GlobalDiscoveryMap, deps: AnalystDeps, result: MissionResult, bridge: UIBridge | None,
-    *, render_presentation: bool = True, planning_mode: PlanningMode = "cdo",
+    *, render_presentation: bool = True,
 ) -> Attempt:
     meta = next(iter(discovery.sheets.values()))
     planning_summary = await _build_planning_context(discovery, deps.dfs)
-    if planning_mode == "autonomous":
-        if bridge:
-            await bridge.emit(2, "Preparation", "done", "Autonomous single-table preparation complete.")
-        profile = await asyncio.to_thread(
-            get_full_profile,
-            deps.dfs[meta.name],
-            skip_discrete_outliers=True,
-            outlier_columns=None,
-            excluded_columns=[],
-            correlation_columns=None,
-            repeated_columns=set(),
-        )
-        for note in meta.numeric_limitations:
-            if note not in profile.numeric_limitations:
-                profile.numeric_limitations.append(note)
-        profiles = {meta.name: profile}
-        result["profile_results"] = profiles
-        discovery_hints = meta.model_dump(
-            exclude={"population": True, "numeric_limitations": True, **_PRIVATE_SHEET_FIELDS}
-        )
-        return await _shared_phase5_synthesis(
-            deps, profiles, None, result["route"], bridge, render_presentation,
-            planning_mode="autonomous",
-            table_name=meta.name,
-            discovery_hints=discovery_hints,
-            planning_summary=planning_summary,
-        )
-    metadata = meta.model_dump_json(exclude=_PRIVATE_SHEET_FIELDS)
-    strategy_prompt = pb.build_cdo_single_prompt(meta.name, metadata, planning_summary)
-    response = await orchestrator_agent.run(strategy_prompt)
-    original = response.output
-    strategy = _single_strategy(meta.name, original)
-    result["strategy"] = strategy
     if bridge:
-        await bridge.emit(2, "Strategy", "done", "Strategy defined.")
-    _, profile = await _profile_sheet_async(deps.dfs[meta.name], strategy.per_sheet_plans[0],
-                                            original.run_correlation_matrix)
+        await bridge.emit(2, "Preparation", "done", "Autonomous single-table preparation complete.")
+    profile = await asyncio.to_thread(
+        get_full_profile,
+        deps.dfs[meta.name],
+        skip_discrete_outliers=True,
+        outlier_columns=None,
+        excluded_columns=[],
+        correlation_columns=None,
+        repeated_columns=set(),
+    )
     for note in meta.numeric_limitations:
         if note not in profile.numeric_limitations:
             profile.numeric_limitations.append(note)
     profiles = {meta.name: profile}
     result["profile_results"] = profiles
-    return await _shared_phase5_synthesis(deps, profiles, strategy, result["route"], bridge, render_presentation)
+    discovery_hints = meta.model_dump(
+        exclude={"population": True, "numeric_limitations": True, **_PRIVATE_SHEET_FIELDS}
+    )
+    return await _shared_phase5_synthesis(
+        deps, profiles, None, result["route"], bridge, render_presentation,
+        planning_mode="autonomous",
+        table_name=meta.name,
+        discovery_hints=discovery_hints,
+        planning_summary=planning_summary,
+    )
 
 
 @asynccontextmanager
@@ -1389,20 +1351,15 @@ async def _mission(route: MissionRoute, source: str | Path, target_sheet: str | 
                    header_overrides: dict[str, int] | None = None, *,
                    csv_schema: CsvSchema | None = None, csv_missing_values: CsvMissingValues | None = None,
                    refresh_family: str | None = None, render_presentation: bool = True,
-                   planning_mode: PlanningMode = "cdo") -> MissionResult:
-    if planning_mode not in _VALID_PLANNING_MODES:
-        return mission_result(route, "Unsupported planning mode. Use 'cdo' or 'autonomous'.")
-    if planning_mode == "autonomous" and route != "single-sheet":
-        return mission_result(
-            route,
-            "Autonomous planning mode applies only to single-table CSV and Excel analyses.",
-            planning_mode=planning_mode,
-        )
+                   planning_mode: PlanningMode | None = None) -> MissionResult:
+    resolved_mode, mode_error = resolve_planning_mode(route, planning_mode)
+    if mode_error is not None:
+        return mission_result(route, mode_error, planning_mode=resolved_mode)
     if refresh_family is not None and (not isinstance(refresh_family, str) or not refresh_family.strip()
                                        or refresh_family != refresh_family.strip() or len(refresh_family) > 128):
         return mission_result(route, "Use a nonblank refresh family of up to 128 characters without outer spaces.",
-                              planning_mode=planning_mode)
-    result = mission_result(route, planning_mode=planning_mode)
+                              planning_mode=resolved_mode)
+    result = mission_result(route, planning_mode=resolved_mode)
     try:
         backend = get_execution_backend()
         result["backend"] = type(backend).__name__
@@ -1458,8 +1415,7 @@ async def _mission(route: MissionRoute, source: str | Path, target_sheet: str | 
             result["reason"] = "Model configuration requires OPENROUTER_API_KEY."
             return result
         if route == "single-sheet":
-            attempt = await _single_analysis(discovery, deps, result, bridge, render_presentation=render_presentation,
-                                             planning_mode=planning_mode)
+            attempt = await _single_analysis(discovery, deps, result, bridge, render_presentation=render_presentation)
         else:
             assert manager is not None
             attempt = await _relational_analysis(discovery, deps, expected, result, bridge, manager, refresh_family,
@@ -1538,7 +1494,7 @@ async def execute_analysis_mission(file_path: str | Path, target_sheet: str | No
                                    header_overrides: dict[str, int] | None = None, csv_schema: CsvSchema | None = None,
                                    csv_missing_values: CsvMissingValues | None = None,
                                    render_presentation: bool = True,
-                                   planning_mode: PlanningMode = "cdo") -> MissionResult:
+                                   planning_mode: PlanningMode | None = None) -> MissionResult:
     return await _mission("single-sheet", file_path, target_sheet, bridge, population_overrides, header_overrides,
                           csv_schema=csv_schema, csv_missing_values=csv_missing_values,
                           render_presentation=render_presentation, planning_mode=planning_mode)

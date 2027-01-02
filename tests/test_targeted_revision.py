@@ -65,9 +65,9 @@ async def test_undefined_ratio_is_surfaced_to_critic_and_digest_binds_obligation
     assert result["presentation_status"] == "generated", result["reason"]
     assert runtime.correction.await_count == runtime.critic.await_count == 1
     payload = json.loads(runtime.critic.await_args.args[0])
-    strategy = runtime.single.return_value.output
-    assert payload["primary_questions"] == strategy.primary_questions
-    assert payload["business_hypothesis"] == strategy.business_hypothesis
+    assert payload["planning_mode"] == "autonomous"
+    assert payload["primary_questions"] == []
+    assert payload["business_hypothesis"] == ""
     undef_entries = payload["measurement_audit"]["failed_or_undefined"]
     assert len(undef_entries) == 1 and undef_entries[0]["status"] == "undefined"
     assert "ranking the full population is unavailable" in undef_entries[0]["limitation"]

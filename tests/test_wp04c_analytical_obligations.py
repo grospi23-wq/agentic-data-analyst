@@ -112,11 +112,14 @@ async def test_complete_accounting_supports_qualitative_questions_and_compiles_i
 # 3. Negative: omitted obligations block before Critic, and can recover on retry
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize("route,omit_id", [("csv", "Q2"), ("csv", "H_business"), ("multi", "H_cross_sheet")])
-async def test_omitted_obligation_blocks_before_critic(route, omit_id, sources, runtime):
+@pytest.mark.parametrize("mode,omit_id", [("separate", "Q2"), ("separate", "H_business"), ("both", "H_cross_sheet")])
+async def test_omitted_obligation_blocks_before_critic(mode, omit_id, sources, runtime):
     runtime.auto_obligations = False
-    runtime.single.return_value.output.primary_questions = ["Q one?", "Q two?"]
-    runtime.multi.return_value.output.primary_questions = ["Q one?", "Q two?"]
+    multi = runtime.multi.return_value.output
+    multi.primary_questions = ["Q one?", "Q two?"]
+    if mode == "separate":
+        multi.analysis_mode = "separate"
+        multi.joins_to_execute = []
 
     async def analyst(prompt, *, deps):
         ref = evidence_ref(row_key(deps))
@@ -124,7 +127,7 @@ async def test_omitted_obligation_blocks_before_critic(route, omit_id, sources, 
         return SimpleNamespace(output=draft_for(ref, "Coverage", obligations=all_obs))
 
     runtime.analyst.side_effect = analyst
-    result = await run_route(route, sources)
+    result = await run_route("multi", sources)
     runtime.critic.assert_not_called()
     runtime.presentation.assert_not_called()
     assert result["validation_status"] == "failed"
@@ -134,7 +137,10 @@ async def test_omitted_obligation_blocks_before_critic(route, omit_id, sources, 
 
 async def test_omitted_obligation_recovers_on_retry(sources, runtime):
     runtime.auto_obligations = False
-    runtime.single.return_value.output.primary_questions = ["Q one?", "Q two?"]
+    multi = runtime.multi.return_value.output
+    multi.analysis_mode = "separate"
+    multi.joins_to_execute = []
+    multi.primary_questions = ["Q one?", "Q two?"]
     prompts = []
 
     async def analyst(prompt, *, deps):
@@ -146,7 +152,7 @@ async def test_omitted_obligation_recovers_on_retry(sources, runtime):
         return SimpleNamespace(output=draft_for(ref, "Coverage", obligations=all_obs))
 
     runtime.analyst.side_effect = analyst
-    result = await run_route("csv", sources)
+    result = await run_route("multi", sources)
     assert runtime.analyst.await_count == 2
     assert result["presentation_status"] == "generated", result["reason"]
     diag2 = json.loads(prompts[1].split("Previous decision and diagnostics:\n")[1].split("\n\nPrevious attempt:")[0])
@@ -163,7 +169,10 @@ async def test_omitted_obligation_recovers_on_retry(sources, runtime):
 ])
 async def test_unresolved_and_infeasible_obligations_block_without_partial_publication(status, expected_phrase, sources, runtime):
     runtime.auto_obligations = False
-    runtime.single.return_value.output.primary_questions = ["What is row count?", "What is causal discount lift?"]
+    multi = runtime.multi.return_value.output
+    multi.analysis_mode = "separate"
+    multi.joins_to_execute = []
+    multi.primary_questions = ["What is row count?", "What is causal discount lift?"]
 
     async def analyst(prompt, *, deps):
         ref = evidence_ref(row_key(deps))
@@ -176,7 +185,7 @@ async def test_unresolved_and_infeasible_obligations_block_without_partial_publi
         return SimpleNamespace(output=draft_for(ref, "Coverage", obligations=updated))
 
     runtime.analyst.side_effect = analyst
-    result = await run_route("csv", sources)
+    result = await run_route("multi", sources)
     # Neither model-asserted status triggers immutable_blocker early termination, and neither publishes partially.
     assert runtime.analyst.await_count == 4
     runtime.critic.assert_not_called()
@@ -236,7 +245,7 @@ async def test_tampered_compiled_obligations_fail_validation_and_invalidate_dige
         return SimpleNamespace(output=draft_for(ref, "Coverage", obligations=obligations_for_prompt(prompt, [ref])))
 
     runtime.analyst.side_effect = analyst
-    result = await run_route("csv", sources)
+    result = await run_route("multi", sources)
     assert result["presentation_status"] == "generated"
     attempt = runtime.validate.call_args.args[0]
     assert attempt.paired_decision() is not None and attempt.publication_blocker() is None
@@ -272,7 +281,7 @@ async def test_targeted_correction_repairs_literal_digits_in_obligation_summary(
 
     runtime.analyst.side_effect = analyst
     runtime.correction.side_effect = correct
-    result = await run_route("csv", sources)
+    result = await run_route("multi", sources)
     assert result["presentation_status"] == "generated", result["reason"]
     runtime.correction.assert_awaited_once()
     runtime.critic.assert_awaited_once()
@@ -350,7 +359,7 @@ async def test_optional_exploratory_finding_can_be_withdrawn_while_mandatory_obl
 
     runtime.analyst.side_effect = analyst
     runtime.critic.side_effect = critic
-    result = await run_route("csv", sources)
+    result = await run_route("multi", sources)
     assert calls["n"] == 2 and critic_calls == 2
     assert result["presentation_status"] == "generated", result["reason"]
 
@@ -403,7 +412,12 @@ async def test_critic_can_reject_inadequate_obligation_evidence_despite_valid_re
 @pytest.mark.parametrize("q1_status", ["unresolved", "answered"])
 async def test_narrow_undefined_ratio_exception_preserves_obligation_boundary(q1_status, sources, runtime):
     runtime.auto_obligations = False
-    pd.DataFrame({"team": ["East", "West"], "cost": [3, 1], "amount": [6, 0]}).to_csv(sources["csv"], index=False)
+    with pd.ExcelWriter(sources["multi"]) as writer:
+        pd.DataFrame({"team": ["East", "West"], "cost": [3, 1], "amount": [6, 0]}).to_excel(writer, sheet_name="Sales", index=False)
+        pd.DataFrame({"id": [1, 2], "region": ["West", "East"]}).to_excel(writer, sheet_name="Regions", index=False)
+    multi = runtime.multi.return_value.output
+    multi.analysis_mode = "separate"
+    multi.joins_to_execute = []
 
     async def analyst(prompt, *, deps):
         ctx = SimpleNamespace(deps=deps)
@@ -422,7 +436,7 @@ async def test_narrow_undefined_ratio_exception_preserves_obligation_boundary(q1
         return SimpleNamespace(output=draft_for(ref, "Scoped finding", obligations=obs))
 
     runtime.analyst.side_effect = analyst
-    result = await run_route("csv", sources)
+    result = await run_route("multi", sources)
     if q1_status == "unresolved":
         runtime.critic.assert_not_called()
         assert result["validation_status"] == "failed" and result["pptx_path"] is None
@@ -479,6 +493,9 @@ async def test_obligation_summary_cannot_cite_evidence_absent_from_evidence_refs
 
 async def test_uncompiled_obligation_responses_are_preserved_in_retry_context_after_compilation_error(sources, runtime):
     runtime.auto_obligations = False
+    multi = runtime.multi.return_value.output
+    multi.analysis_mode = "separate"
+    multi.joins_to_execute = []
     prompts = []
 
     async def analyst(prompt, *, deps):
@@ -504,7 +521,7 @@ async def test_uncompiled_obligation_responses_are_preserved_in_retry_context_af
         return SimpleNamespace(output=draft_for(ref, "Verified total", obligations=obs))
 
     runtime.analyst.side_effect = analyst
-    result = await run_route("csv", sources)
+    result = await run_route("multi", sources)
     assert runtime.analyst.await_count == 2
     assert result["presentation_status"] == "generated", result["reason"]
     rctx = json.loads(prompts[1].split("Previous attempt:\n")[1].split("\nCurrent evidence:\n")[0])

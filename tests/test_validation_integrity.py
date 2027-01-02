@@ -397,12 +397,12 @@ async def test_profiler_percentage_uses_source_values_and_rounding(tmp_path, run
     result = await missions.execute_analysis_mission(str(path))
     assert result["analysis_status"] == "completed" and "33.33%" in result["narrative"] and "1/3" in result["narrative"]
 
-    original = missions._profile_sheet_async
-    async def wrong_profile(*args):
-        name, profile = await original(*args)
+    original = missions.get_full_profile
+    def wrong_profile(*args, **kwargs):
+        profile = original(*args, **kwargs)
         profile.missing_data.column_stats["cost"]["count"] = 2
-        return name, profile
-    monkeypatch.setattr(missions, "_profile_sheet_async", wrong_profile)
+        return profile
+    monkeypatch.setattr(missions, "get_full_profile", wrong_profile)
     result = await missions.execute_analysis_mission(str(path))
     assert result["validation_status"] == "failed" and result["pptx_path"] is None
     runtime.presentation.assert_awaited_once()

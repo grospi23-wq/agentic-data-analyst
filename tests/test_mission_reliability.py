@@ -18,7 +18,7 @@ from execution_backend import AsyncSandbox, LocalExecBackend
 from memory_manager import MemoryManager
 from lib.report_compiler import evidence_ref
 from schema import (
-    AnalysisStrategy, AnalystDraft, AssertedAssociation, AssociationCheckResponse,
+    AnalystDraft, AssertedAssociation, AssociationCheckResponse,
     ComparableSumsCheckResponse, CriticReport, DraftChart, DraftObligation,
     EvidenceCheckResponse, JoinInstruction, MultiSheetStrategy, SheetAnalysisPlan,
     SpecialistType, mission_result,
@@ -179,26 +179,21 @@ def runtime(tmp_path, monkeypatch):
     memory_path = tmp_path / "memory.sqlite"
     monkeypatch.setattr(missions, "MemoryManager", lambda: MemoryManager(memory_path))
     monkeypatch.setattr(missions, "OUTPUT_DIR", tmp_path / "outputs")
-    single = AnalysisStrategy(
-        run_outlier_detection=False, target_columns_for_outliers=[], run_correlation_matrix=True,
-        business_hypothesis="Sales vary by cost.", primary_questions=["How do sales vary?"],
-        reasoning="Compare measures.", id_like_columns=["id"], excluded_from_profiling=["id"],
-        correlation_columns=["amount", "cost"], specialist_type=SpecialistType.RETAIL,
-    )
     plan = SheetAnalysisPlan(sheet_name="Sales", should_profile=True, primary_focus="Sales",
                              id_like_columns=["id"], excluded_from_profiling=[], correlation_columns=[])
     multi = MultiSheetStrategy(
-        business_hypothesis=single.business_hypothesis, primary_questions=single.primary_questions,
-        reasoning=single.reasoning, analysis_mode="both", per_sheet_plans=[plan],
+        business_hypothesis="Sales vary by cost.", primary_questions=["How do sales vary?"],
+        reasoning="Compare measures.", analysis_mode="both", per_sheet_plans=[plan],
         joins_to_execute=[JoinInstruction(left_sheet="Sales", right_sheet="Regions", on_column="id",
                                           join_type="left", result_name="Joined sales", expected_cardinality="one_to_one",
                                           purpose="Describe sales by region.", output_grain="left_row", preserve="all_left")],
         cross_sheet_hypothesis="Compare regional sales.",
+        specialist_type=SpecialistType.RETAIL,
     )
     report = AnalystDraft(selected_evidence=[], validation_notes=["Synthetic fixture."], hypothesis_validation="Inconclusive.",
                            final_report_markdown="Sample report.")
     mocks = []
-    for agent, output in [(missions.orchestrator_agent, single), (missions.multi_orchestrator_agent, multi),
+    for agent, output in [(missions.multi_orchestrator_agent, multi),
                           (missions.analyst_agent, report), (missions.critic_agent, CriticReport(
                               approved=True, presentation_approved=True, score=0.82, findings=[]))]:
         run = AsyncMock(return_value=SimpleNamespace(output=output))
@@ -213,9 +208,9 @@ def runtime(tmp_path, monkeypatch):
         output.selected_evidence = [ref]
         return SimpleNamespace(output=output)
 
-    mocks[2].side_effect = supported_report
+    mocks[1].side_effect = supported_report
     runtime_state = SimpleNamespace(auto_obligations=True)
-    analyst_mock = mocks[2]
+    analyst_mock = mocks[1]
 
     async def dispatch_analyst(*args, **kwargs):
         res = await analyst_mock(*args, **kwargs)
@@ -244,7 +239,7 @@ def runtime(tmp_path, monkeypatch):
     presentation = AsyncMock(wraps=missions._shared_phase6_formatting)
     monkeypatch.setattr(missions, "_shared_phase6_formatting", presentation)
     runtime_ns = SimpleNamespace(
-        single=mocks[0], multi=mocks[1], analyst=mocks[2], critic=mocks[3],
+        multi=mocks[0], analyst=mocks[1], critic=mocks[2],
         correction=correction, validate=validate, presentation=presentation,
         agents=mocks, memory=memory_path, auto_obligations=True,
     )
@@ -282,20 +277,17 @@ async def test_actual_routes(kind, sources, runtime):
     await deps.executor.run("total = dfs['Sales']['amount'].sum()", deps.namespace)
     assert await deps.executor.run("total", deps.namespace) == "7"
     if relational:
+        assert result["planning_mode"] == "cdo"
+        assert result["strategy"] is not None
         assert len(deps.dfs["Joined sales"]) == 2
+        runtime.multi.assert_awaited_once()
     else:
-        strategy = result["strategy"]
-        original = runtime.single.return_value.output
-        plan, = strategy.per_sheet_plans
-        assert plan.should_profile and strategy.analysis_mode == "separate"
-        assert plan.primary_focus == strategy.business_hypothesis == original.business_hypothesis
-        assert strategy.primary_questions == original.primary_questions
-        assert strategy.reasoning == original.reasoning and strategy.specialist_type == original.specialist_type
-        assert plan.id_like_columns == plan.excluded_from_profiling == ["id"]
-        assert plan.correlation_columns == ["amount", "cost"]
+        assert result["planning_mode"] == "autonomous"
+        assert result["strategy"] is None
+        runtime.multi.assert_not_called()
         profile = result["profile_results"]["Sales"]
         assert profile.missing_data.column_stats["id"] == {"count": 0, "pct": 0}
-        assert "id" not in profile.correlations
+        assert set(profile.correlations) == {"id", "amount", "cost"}
 
 
 @pytest.mark.parametrize(("expected", "valid"), [({"Empty": 0}, True), ({"Missing": 0}, False),
@@ -343,7 +335,8 @@ async def test_empty_source_is_accessible(tmp_path, runtime):
     result = await missions.execute_analysis_mission(str(empty))
     assert result["preflight"] == "passed" and "zero rows" in result["reason"]
     assert result["analysis_status"] == "incomplete" and result["presentation_status"] == "skipped"
-    runtime.single.assert_not_called()
+    runtime.multi.assert_not_called()
+    runtime.analyst.assert_not_called()
 
 
 @pytest.mark.parametrize("kind", ["csv", "multi", "sql"])
@@ -463,9 +456,9 @@ async def test_correlation_scope(requested, expected):
     assert profile.correlations == frame[expected].corr().to_dict()
 
 
-async def test_single_disabled_correlation_scope(sources, runtime):
-    runtime.single.return_value.output.run_correlation_matrix = False
-    result = await run_route("csv", sources)
+async def test_relational_disabled_correlation_scope(sources, runtime):
+    runtime.multi.return_value.output.per_sheet_plans[0].run_correlation_matrix = False
+    result = await run_route("multi", sources)
     assert result["analysis_status"] == "completed"
     assert result["profile_results"]["Sales"].correlations == {}
 

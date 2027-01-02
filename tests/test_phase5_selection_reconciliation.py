@@ -244,7 +244,7 @@ async def test_profiler_selection_required_by_an_obligation_survives_and_is_rend
             validation_notes=["Review assertion."]))
 
     runtime.analyst.side_effect = analyst
-    result = await run_route("csv", sources)
+    result = await run_route("multi", sources)
     assert result["presentation_status"] == "generated", result["reason"]
     runtime.correction.assert_not_called()
     attempt = last_attempt(runtime)
@@ -305,7 +305,7 @@ async def test_unresolved_obligation_is_not_hidden_by_reconciliation(runtime, so
         return SimpleNamespace(output=draft.model_copy(update={"obligations": obligations}))
 
     runtime.analyst.side_effect = analyst
-    result = await run_route("csv", sources)
+    result = await run_route("multi", sources)
     assert result["presentation_status"] != "generated" and runtime.critic.await_count == 0
     attempt = last_attempt(runtime)
     assert reconciliations(attempt) and "Analytical obligation H_business is unresolved." in attempt.issues
@@ -348,7 +348,7 @@ async def test_retry_cannot_cite_historical_evidence_and_is_not_reconciled(runti
     runtime.critic.return_value = SimpleNamespace(output=CriticReport(
         approved=False, score=0.3, findings=[], revision_instructions="Retry."))
     runtime.analyst.side_effect = analyst
-    await run_route("csv", sources)
+    await run_route("multi", sources)
     attempts = [call.args[0] for call in runtime.validate.call_args_list]
     second = attempts[1]
     assert second.issues[0] == "A reference in obligation H_business evidence_refs does not identify selected current evidence."
@@ -528,7 +528,7 @@ async def test_final_attempt_retains_historical_original_drafts_and_binds_digest
     assert "HISTORICAL_DRAFT_SENTINEL_ATTEMPT_1" not in rctx_json
 
     # Historical references preserved inside original_draft_json are NOT citable in the final attempt.
-    stale_ref = restored1.obligations[0].evidence_refs[-1]
+    stale_ref = restored1.selected_evidence[0]
     stale_draft = final_attempt.original_draft.model_copy(update={
         "selected_evidence": [stale_ref],
         "final_report_markdown": f"Stale [[{stale_ref}]].",

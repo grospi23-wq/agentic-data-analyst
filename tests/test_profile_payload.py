@@ -129,7 +129,6 @@ async def test_actual_analyst_and_critic_payloads_and_prompt_savings(columns, tm
     path = tmp_path / "Sales.csv"
     pd.DataFrame(rng.normal(size=(12, columns)), columns=[f"metric_{i:02d}" for i in range(columns)]).to_csv(path, index=False)
     sources = {"csv": str(path)}
-    runtime.single.return_value.output.correlation_columns = [f"metric_{i:02d}" for i in range(columns)]
     async def run():
         prompts, reviews = [], []
 

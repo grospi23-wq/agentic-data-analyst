@@ -310,9 +310,11 @@ async def test_service_hands_off_exact_literal_path_once(workspace, monkeypatch)
 
 
 def test_application_prompts_are_independent_of_working_directory(workspace):
-    write(workspace / "prompts/cdo_strategy.txt")
+    write(workspace / "prompts/cdo_multi_sheet.txt")
+    write(workspace / "prompts/autonomous_analyst.txt")
     write(workspace / "prompts/specialists/GENERAL.txt")
-    assert len(agents.load_prompt("cdo_strategy")) > 100
+    assert len(agents.load_prompt("cdo_multi_sheet")) > 100
+    assert len(agents.load_prompt("autonomous_analyst")) > 100
     assert len(missions._load_specialist_prompt(SpecialistType.GENERAL)) > 100
 
 

@@ -433,16 +433,27 @@ def test_critic_projection_verifies_digest_and_preserves_uncited_and_failed_evid
 async def test_k6_regression_end_to_end_both_planning_modes(
     planning_mode, critic_rejects_contradiction, tmp_path, runtime
 ):
-    csv_path = tmp_path / "InvoicesSanitized.csv"
-    _sanitized_k6_frame().to_csv(csv_path, index=False)
-
     if planning_mode == "cdo":
-        strategy = runtime.single.return_value.output
-        strategy.business_hypothesis = "Channel and region cells differ on total sales and total cost."
-        strategy.primary_questions = ["Which channel and region cells have the highest and lowest sales and cost?"]
-        strategy.id_like_columns = []
-        strategy.excluded_from_profiling = []
-        strategy.correlation_columns = ["sales", "cost", "units"]
+        source_path = tmp_path / "InvoicesSanitized.xlsx"
+        with pd.ExcelWriter(source_path) as writer:
+            _sanitized_k6_frame().to_excel(writer, sheet_name="InvoicesSanitized", index=False)
+            pd.DataFrame({"note_id": [1, 2]}).to_excel(writer, sheet_name="Notes", index=False)
+        multi = runtime.multi.return_value.output
+        multi.analysis_mode = "separate"
+        multi.joins_to_execute = []
+        multi.business_hypothesis = "Channel and region cells differ on total sales and total cost."
+        multi.primary_questions = ["Which channel and region cells have the highest and lowest sales and cost?"]
+        multi.per_sheet_plans = [
+            multi.per_sheet_plans[0].model_copy(update={
+                "sheet_name": "InvoicesSanitized",
+                "id_like_columns": [],
+                "excluded_from_profiling": [],
+                "correlation_columns": ["sales", "cost", "units"],
+            })
+        ]
+    else:
+        source_path = tmp_path / "InvoicesSanitized.csv"
+        _sanitized_k6_frame().to_csv(source_path, index=False)
 
     captured_critic_payloads: list[dict] = []
     captured_raw_lengths: list[tuple[int, int]] = []
@@ -550,11 +561,14 @@ async def test_k6_regression_end_to_end_both_planning_modes(
     runtime.analyst.side_effect = analyst
     runtime.critic.side_effect = critic
 
-    result = await missions.execute_analysis_mission(
-        str(csv_path),
-        render_presentation=False,
-        planning_mode=planning_mode,
-    )
+    if planning_mode == "cdo":
+        result = await missions.execute_multi_sheet_mission(str(source_path), render_presentation=False)
+    else:
+        result = await missions.execute_analysis_mission(
+            str(source_path),
+            render_presentation=False,
+            planning_mode="autonomous",
+        )
 
     assert captured_critic_payloads
     # Compact payload is strictly smaller than canonical {"profiler": ..., **review_payload()}.
@@ -577,13 +591,6 @@ async def test_k6_targeted_post_critic_revision_updates_digest_and_publishes_dec
     """Exercise both Critic call sites in missions.py (initial + post-Critic targeted revision) with presentation."""
     csv_path = tmp_path / "InvoicesDeck.csv"
     _sanitized_k6_frame().to_csv(csv_path, index=False)
-
-    strategy = runtime.single.return_value.output
-    strategy.business_hypothesis = "Channel and region cells differ on total sales and total cost."
-    strategy.primary_questions = ["Which channel and region cells lead and trail on sales and cost?"]
-    strategy.id_like_columns = []
-    strategy.excluded_from_profiling = []
-    strategy.correlation_columns = ["sales", "cost", "units"]
 
     captured: list[dict] = []
 

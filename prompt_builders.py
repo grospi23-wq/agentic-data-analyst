@@ -115,43 +115,6 @@ def build_retry_prompt(
         previous_narrative=previous_narrative
     )
 
-def build_self_validation_prompt(
-    template: str,
-    schema_context: str,
-    validation_notes: list[str],
-    draft_narrative: str
-) -> str:
-    """
-    Constructs the self-reflection prompt where the Analyst critiques its own draft
-    before sending it to the formal Critic.
-    """
-    validation_block = "\n".join(validation_notes)
-    
-    return (
-        f"CRITICAL — VERIFIED SCHEMA (use these EXACT names, do not guess):\n"
-        f"{schema_context}\n\n"
-        + template.format(
-            validation_notes=validation_block,
-            draft_narrative=draft_narrative
-        )
-    )
-
-def build_cdo_single_prompt(
-    sheet_name: str,
-    metadata_json: str,
-    planning_summary: Mapping[str, Any] | None = None,
-) -> str:
-    """Construct the single-sheet CDO prompt, keeping discovery metadata JSON first and unchanged."""
-    base = f"Define strategy for {sheet_name}: {metadata_json}"
-    if planning_summary is None:
-        return base
-    summary_json = json.dumps(planning_summary, separators=(",", ":"), ensure_ascii=False)
-    return (
-        f"{base}\n\n"
-        "PRELIMINARY PLANNING SUMMARY (read-only, non-citable hints):\n"
-        f"{summary_json}"
-    )
-
 
 def build_cdo_multisheet_prompt(
     pruned_map: Dict[str, Any],

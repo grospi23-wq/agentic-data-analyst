@@ -169,7 +169,8 @@ async def test_direct_single_sheet_requires_explicit_choice(tmp_path, runtime, w
     path = workbook_path(tmp_path, setup)
     result = await missions.execute_analysis_mission(str(path))
     assert result["preflight"] == "failed" and "target_sheet" in result["reason"]
-    runtime.single.assert_not_called()
+    runtime.multi.assert_not_called()
+    runtime.analyst.assert_not_called()
     _, frames = load_file_discovery(path, target_sheet="Sales", single_sheet=True)
     assert list(frames) == ["Sales"]
 

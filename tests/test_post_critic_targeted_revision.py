@@ -28,15 +28,22 @@ from test_validation_integrity import row_key
 
 
 @pytest.fixture
-def synthetic_retail_csv(sources):
-    """Sanitized synthetic table reproducing the structural shape of status + correlation findings."""
-    pd.DataFrame({
-        "status": ["Completed", "Completed", "Completed", "Voided", "Voided"],
-        "group_name": ["Alpha", "Beta", "Alpha", "Alpha", "Beta"],
-        "units": [10, 20, 15, 2, 1],
-        "sales": [100, 300, 180, 0, 0],
-        "profit": [40, 150, 72, 0, 0],
-    }).to_csv(sources["csv"], index=False)
+def synthetic_retail_csv(sources, runtime):
+    """Sanitized synthetic dataset reproducing the structural shape of status + correlation findings."""
+    with pd.ExcelWriter(sources["multi"]) as writer:
+        pd.DataFrame({
+            "status": ["Completed", "Completed", "Completed", "Voided", "Voided"],
+            "group_name": ["Alpha", "Beta", "Alpha", "Alpha", "Beta"],
+            "units": [10, 20, 15, 2, 1],
+            "sales": [100, 300, 180, 0, 0],
+            "profit": [40, 150, 72, 0, 0],
+        }).to_excel(writer, sheet_name="Sales", index=False)
+        pd.DataFrame({"note_id": [1, 2]}).to_excel(writer, sheet_name="Notes", index=False)
+    multi = runtime.multi.return_value.output
+    multi.analysis_mode = "separate"
+    multi.joins_to_execute = []
+    multi.per_sheet_plans[0].id_like_columns = []
+    multi.per_sheet_plans[0].excluded_from_profiling = []
     return sources
 
 
@@ -216,7 +223,7 @@ async def test_localized_post_critic_revision_succeeds_without_full_regeneration
     critic_payloads: list[dict] = []
 
     async def analyst(prompt, *, deps):
-        draft = await _build_run17_shaped_draft(deps, runtime.single.return_value.output)
+        draft = await _build_run17_shaped_draft(deps, runtime.multi.return_value.output)
         return SimpleNamespace(output=draft)
 
     def correct(prompt, *, usage_limits):
@@ -251,7 +258,7 @@ async def test_localized_post_critic_revision_succeeds_without_full_regeneration
     runtime.correction.side_effect = correct
     runtime.critic.side_effect = critic
 
-    result = await run_route("csv", synthetic_retail_csv)
+    result = await run_route("multi", synthetic_retail_csv)
 
     # Converged on Attempt 2 via targeted revision + fresh Critic 2, with ZERO full Analyst regeneration.
     assert result["presentation_status"] == "generated", result["reason"]
@@ -616,7 +623,7 @@ async def test_analytical_critic_rejection_retains_full_analyst_recovery(runtime
     async def analyst(prompt, *, deps):
         nonlocal analyst_calls
         analyst_calls += 1
-        draft = await _build_run17_shaped_draft(deps, runtime.single.return_value.output)
+        draft = await _build_run17_shaped_draft(deps, runtime.multi.return_value.output)
         if analyst_calls >= 2:
             # Genuinely add the requested stratified breakdown by group_name and status.
             ctx = SimpleNamespace(deps=deps)
@@ -679,7 +686,7 @@ async def test_analytical_critic_rejection_retains_full_analyst_recovery(runtime
 
     runtime.analyst.side_effect = analyst
     runtime.critic.side_effect = critic
-    result = await run_route("csv", synthetic_retail_csv)
+    result = await run_route("multi", synthetic_retail_csv)
     assert result["presentation_status"] == "generated", result["reason"]
     assert runtime.analyst.await_count == 2
     runtime.correction.assert_not_called()
@@ -694,7 +701,7 @@ async def test_failed_or_rejected_post_critic_revision_never_publishes_and_falls
 
     async def analyst(prompt, *, deps):
         analyst_prompts.append(prompt)
-        draft = await _build_run17_shaped_draft(deps, runtime.single.return_value.output)
+        draft = await _build_run17_shaped_draft(deps, runtime.multi.return_value.output)
         return SimpleNamespace(output=draft)
 
     def correct(prompt, *, usage_limits):
@@ -759,7 +766,7 @@ async def test_failed_or_rejected_post_critic_revision_never_publishes_and_falls
     runtime.correction.side_effect = correct
     runtime.critic.side_effect = critic
 
-    result = await run_route("csv", synthetic_retail_csv)
+    result = await run_route("multi", synthetic_retail_csv)
     assert result["presentation_status"] == "generated", result["reason"]
     assert runtime.correction.await_count == 1  # Never nested and never more than 1 per mission!
     assert runtime.analyst.await_count == 2  # Attempt 1 + Attempt 3 full fallback.
@@ -816,7 +823,7 @@ async def test_source_mutation_during_post_critic_revision_blocks_review_and_pub
     runtime, synthetic_retail_csv
 ):
     async def analyst(prompt, *, deps):
-        draft = await _build_run17_shaped_draft(deps, runtime.single.return_value.output)
+        draft = await _build_run17_shaped_draft(deps, runtime.multi.return_value.output)
         return SimpleNamespace(output=draft)
 
     def correct(prompt, *, usage_limits):
@@ -831,7 +838,7 @@ async def test_source_mutation_during_post_critic_revision_blocks_review_and_pub
         output=_run17_shaped_critic_rejection(json.loads(prompt))
     )
 
-    result = await run_route("csv", synthetic_retail_csv)
+    result = await run_route("multi", synthetic_retail_csv)
     runtime.correction.assert_awaited_once()
     assert runtime.critic.await_count == 1  # Never called Critic 2 after frame tamper.
     runtime.presentation.assert_not_called()
@@ -848,7 +855,7 @@ async def test_attempt4_rejection_respects_synthesis_attempt_ceiling(runtime, sy
         calls += 1
         if calls < 4:
             raise RuntimeError(f"Simulated failure on attempt {calls}")
-        draft = await _build_run17_shaped_draft(deps, runtime.single.return_value.output)
+        draft = await _build_run17_shaped_draft(deps, runtime.multi.return_value.output)
         return SimpleNamespace(output=draft)
 
     runtime.analyst.side_effect = analyst
@@ -856,7 +863,7 @@ async def test_attempt4_rejection_respects_synthesis_attempt_ceiling(runtime, sy
         output=_run17_shaped_critic_rejection(json.loads(prompt))
     )
 
-    result = await run_route("csv", synthetic_retail_csv)
+    result = await run_route("multi", synthetic_retail_csv)
     assert runtime.analyst.await_count == 4
     runtime.correction.assert_not_called()
     assert runtime.critic.await_count == 1
@@ -879,13 +886,13 @@ async def test_review_continuity_preserves_critic_feedback_and_validated_context
         analyst_prompts.append(prompt)
         call_num = len(analyst_prompts)
         if call_num == 1:
-            draft = await _build_run17_shaped_draft(deps, runtime.single.return_value.output)
+            draft = await _build_run17_shaped_draft(deps, runtime.multi.return_value.output)
             attempt1_refs.extend(draft.selected_evidence)
             return SimpleNamespace(output=draft)
         if call_num == 2:
             raise RuntimeError("Simulated Attempt 2 UnexpectedModelBehavior / 16k truncation")
         # Attempt 3 succeeds using current replayed refs plus requested stratified breakdown for Q1.
-        draft = await _build_run17_shaped_draft(deps, runtime.single.return_value.output)
+        draft = await _build_run17_shaped_draft(deps, runtime.multi.return_value.output)
         ctx = SimpleNamespace(deps=deps)
         strat = await measure(
             ctx, "sum", table="Sales", column="sales",
@@ -943,7 +950,7 @@ async def test_review_continuity_preserves_critic_feedback_and_validated_context
     runtime.analyst.side_effect = analyst
     runtime.critic.side_effect = critic
 
-    result = await run_route("csv", synthetic_retail_csv)
+    result = await run_route("multi", synthetic_retail_csv)
     assert result["presentation_status"] == "generated", result["reason"]
     assert runtime.analyst.await_count == 3
     assert runtime.critic.await_count == 2
@@ -989,7 +996,7 @@ async def test_historical_validated_context_cannot_authorize_citations_after_sta
         analyst_prompts.append(prompt)
         n = len(analyst_prompts)
         if n == 1:
-            draft = await _build_run17_shaped_draft(deps, runtime.single.return_value.output)
+            draft = await _build_run17_shaped_draft(deps, runtime.multi.return_value.output)
             attempt1_draft_box.append(draft.model_copy(deep=True))
             return SimpleNamespace(output=draft)
         if n == 2:
@@ -997,7 +1004,7 @@ async def test_historical_validated_context_cannot_authorize_citations_after_sta
         if n == 3:
             # Illegally reuse Attempt 1's historical draft & historical ev:... tokens verbatim!
             return SimpleNamespace(output=attempt1_draft_box[0].model_copy(deep=True))
-        return SimpleNamespace(output=await _build_run17_shaped_draft(deps, runtime.single.return_value.output))
+        return SimpleNamespace(output=await _build_run17_shaped_draft(deps, runtime.multi.return_value.output))
 
     critic_calls = 0
 
@@ -1037,7 +1044,7 @@ async def test_historical_validated_context_cannot_authorize_citations_after_sta
     runtime.analyst.side_effect = analyst
     runtime.critic.side_effect = critic
 
-    result = await run_route("csv", synthetic_retail_csv)
+    result = await run_route("multi", synthetic_retail_csv)
     assert result["presentation_status"] == "generated", result["reason"]
     assert runtime.analyst.await_count == 4
     assert runtime.critic.await_count == 2  # Attempt 3 never reached Critic!
@@ -1076,7 +1083,7 @@ async def test_real_correction_agent_post_critic_revision_single_http_call(
         })
 
     async def analyst(prompt, *, deps):
-        return SimpleNamespace(output=await _build_run17_shaped_draft(deps, runtime.single.return_value.output))
+        return SimpleNamespace(output=await _build_run17_shaped_draft(deps, runtime.multi.return_value.output))
 
     critic_calls = 0
 
@@ -1106,7 +1113,7 @@ async def test_real_correction_agent_post_critic_revision_single_http_call(
         runtime.analyst.side_effect = analyst
         runtime.critic.side_effect = critic
         with agents.correction_agent.override(model=model):
-            result = await run_route("csv", synthetic_retail_csv)
+            result = await run_route("multi", synthetic_retail_csv)
 
     assert len(http_calls) == 1  # Strictly one HTTP call (max_retries=0, at most once per mission).
     assert result["presentation_status"] == "generated", result["reason"]
@@ -1160,7 +1167,7 @@ async def test_citation_reordering_is_rejected_atomically():
 async def test_supplemented_coverage_draft_falls_back_to_full_recovery(runtime, synthetic_retail_csv):
     """When supplement_coverage altered compiled markdown (coverage_source_json set), retain full recovery."""
     async def analyst(prompt, *, deps):
-        draft = await _build_run17_shaped_draft(deps, runtime.single.return_value.output)
+        draft = await _build_run17_shaped_draft(deps, runtime.multi.return_value.output)
         # Drop the last citation from prose while keeping it in an answered obligation -> triggers supplement_coverage.
         if runtime.analyst.await_count == 1:
             r_last = draft.selected_evidence[-1]
@@ -1200,7 +1207,7 @@ async def test_supplemented_coverage_draft_falls_back_to_full_recovery(runtime, 
     runtime.analyst.side_effect = analyst
     runtime.critic.side_effect = critic
 
-    result = await run_route("csv", synthetic_retail_csv)
+    result = await run_route("multi", synthetic_retail_csv)
     assert result["presentation_status"] == "generated", result["reason"]
     assert runtime.analyst.await_count == 2  # Fell back to full Analyst recovery.
     runtime.correction.assert_not_called()
@@ -1647,7 +1654,7 @@ async def test_v2_meaningless_rewrite_or_missing_resolution_blocks_and_preserves
 
     async def analyst(prompt, *, deps):
         analyst_prompts.append(prompt)
-        draft = await _build_run17_shaped_draft(deps, runtime.single.return_value.output)
+        draft = await _build_run17_shaped_draft(deps, runtime.multi.return_value.output)
         if len(analyst_prompts) >= 2 and attempt3_mode == "legitimate_explicit_resolution_publishes":
             # Legitimate full recovery removes the unsupported economic-activity phrasing cleanly.
             draft.final_report_markdown = draft.final_report_markdown.replace(
@@ -1735,7 +1742,7 @@ async def test_v2_meaningless_rewrite_or_missing_resolution_blocks_and_preserves
     runtime.correction.side_effect = correct
     runtime.critic.side_effect = critic
 
-    result = await run_route("csv", synthetic_retail_csv)
+    result = await run_route("multi", synthetic_retail_csv)
     assert runtime.correction.await_count == 1
 
     if attempt3_mode == "unsafe_generic_approval_blocked":
@@ -1803,7 +1810,7 @@ async def test_v3_missing_resolution_followed_by_stage_error_retains_blockers_in
         if len(analyst_prompts) == 2:
             # Attempt 3 crashes with stage_error!
             raise RuntimeError("Simulated Attempt 3 stage_error")
-        draft = await _build_run17_shaped_draft(deps, runtime.single.return_value.output)
+        draft = await _build_run17_shaped_draft(deps, runtime.multi.return_value.output)
         if len(analyst_prompts) == 3:
             draft.final_report_markdown = draft.final_report_markdown.replace(
                 "while completed orders contain the economic activity in the table",
@@ -1839,7 +1846,7 @@ async def test_v3_missing_resolution_followed_by_stage_error_retains_blockers_in
     runtime.correction.side_effect = lambda prompt, **kw: SimpleNamespace(output=_cf_a1_correction(json.loads(prompt)))
     runtime.critic.side_effect = critic
 
-    result = await run_route("csv", synthetic_retail_csv)
+    result = await run_route("multi", synthetic_retail_csv)
     assert result["presentation_status"] == "generated", result["reason"]
     assert runtime.analyst.await_count == 3  # Attempts 1, 3 (stage_error), 4.
     assert runtime.correction.await_count == 1  # Attempt 2.
@@ -1863,7 +1870,7 @@ async def test_v3_legitimate_full_recovery_resolution_modes_publish_without_hist
     async def analyst(prompt, *, deps):
         nonlocal calls
         calls += 1
-        draft = await _build_run17_shaped_draft(deps, runtime.single.return_value.output)
+        draft = await _build_run17_shaped_draft(deps, runtime.multi.return_value.output)
         if calls == 2:
             r_ss, r_sp, r_cu, r_cs = draft.selected_evidence
             if resolution_strategy == "corrected_wording_new_position":
@@ -1929,7 +1936,7 @@ async def test_v3_legitimate_full_recovery_resolution_modes_publish_without_hist
     runtime.correction.side_effect = lambda prompt, **kw: SimpleNamespace(output=_cf_a1_correction(json.loads(prompt)))
     runtime.critic.side_effect = critic
 
-    result = await run_route("csv", synthetic_retail_csv)
+    result = await run_route("multi", synthetic_retail_csv)
     assert result["presentation_status"] == "generated", result["reason"]
     assert result["critic_score"] == 0.92
 
@@ -1953,7 +1960,7 @@ async def test_v3_multiple_outstanding_blockers_partial_resolution_and_stable_id
 
     async def analyst(prompt, *, deps):
         analyst_prompts.append(prompt)
-        draft = await _build_run17_shaped_draft(deps, runtime.single.return_value.output)
+        draft = await _build_run17_shaped_draft(deps, runtime.multi.return_value.output)
         if len(analyst_prompts) == 2:
             draft.final_report_markdown = draft.final_report_markdown.replace(
                 "while completed orders contain the economic activity in the table",
@@ -2040,7 +2047,7 @@ async def test_v3_multiple_outstanding_blockers_partial_resolution_and_stable_id
     runtime.correction.side_effect = lambda prompt, **kw: SimpleNamespace(output=_cf_a1_correction(json.loads(prompt)))
     runtime.critic.side_effect = critic
 
-    result = await run_route("csv", synthetic_retail_csv)
+    result = await run_route("multi", synthetic_retail_csv)
     assert result["presentation_status"] == "generated", result["reason"]
     diag3 = json.loads(analyst_prompts[1].split("Previous decision and diagnostics:\n")[1].split("\n\nPrevious attempt:")[0])
     expected_ids = ["BF2", "BF3"] if partial_mode == "complete_partial_with_new_finding" else ["BF1", "BF2"]
@@ -2059,7 +2066,7 @@ async def test_v3_structural_failure_reaches_both_correction_and_critic_resoluti
 
     async def analyst(prompt, *, deps):
         analyst_prompts.append(prompt)
-        return SimpleNamespace(output=await _build_run17_shaped_draft(deps, runtime.single.return_value.output))
+        return SimpleNamespace(output=await _build_run17_shaped_draft(deps, runtime.multi.return_value.output))
 
     def correct(prompt, *, usage_limits):
         req = json.loads(prompt)
@@ -2113,7 +2120,7 @@ async def test_v3_structural_failure_reaches_both_correction_and_critic_resoluti
     runtime.correction.side_effect = correct
     runtime.critic.side_effect = critic
 
-    result = await run_route("csv", synthetic_retail_csv)
+    result = await run_route("multi", synthetic_retail_csv)
     assert result["presentation_status"] == "generated", result["reason"]
 
     # 1. Reached correction_agent request!
@@ -2185,7 +2192,7 @@ async def test_v3_mixed_analytical_and_textual_request_rejected_and_preserved_if
 
     async def analyst(prompt, *, deps):
         analyst_prompts.append(prompt)
-        return SimpleNamespace(output=await _build_run17_shaped_draft(deps, runtime.single.return_value.output))
+        return SimpleNamespace(output=await _build_run17_shaped_draft(deps, runtime.multi.return_value.output))
 
     def correct(prompt, *, usage_limits):
         req = json.loads(prompt)
@@ -2227,7 +2234,7 @@ async def test_v3_mixed_analytical_and_textual_request_rejected_and_preserved_if
     runtime.correction.side_effect = correct
     runtime.critic.side_effect = critic
 
-    result = await run_route("csv", synthetic_retail_csv)
+    result = await run_route("multi", synthetic_retail_csv)
     assert result["presentation_status"] == "generated", result["reason"]
     assert captured_corr[0]["revision_instructions"] == unusual_mixed
     diag3 = json.loads(analyst_prompts[1].split("Previous decision and diagnostics:\n")[1].split("\n\nPrevious attempt:")[0])
@@ -2513,7 +2520,7 @@ async def test_v4_missing_resolution_plus_new_blockers_end_to_end(
         analyst_prompts.append(prompt)
         if recovery_path == "stage_error_then_complete_resolution_publishes" and len(analyst_prompts) == 2:
             raise RuntimeError("Simulated Attempt 3 stage_error")
-        draft = await _build_run17_shaped_draft(deps, runtime.single.return_value.output)
+        draft = await _build_run17_shaped_draft(deps, runtime.multi.return_value.output)
         if len(analyst_prompts) >= 2:
             draft.final_report_markdown = draft.final_report_markdown.replace(
                 "while completed orders contain the economic activity in the table",
@@ -2588,7 +2595,7 @@ async def test_v4_missing_resolution_plus_new_blockers_end_to_end(
     runtime.correction.side_effect = lambda prompt, **kw: SimpleNamespace(output=_cf_a1_correction(json.loads(prompt)))
     runtime.critic.side_effect = critic
 
-    result = await run_route("csv", synthetic_retail_csv)
+    result = await run_route("multi", synthetic_retail_csv)
 
     if recovery_path == "resolve_only_bf1_blocked":
         assert result["presentation_status"] == "skipped"
@@ -2624,7 +2631,7 @@ async def test_targeted_post_critic_revision_blocks_when_critic2_omits_evidence_
 ):
     """Evidence checks are enforced consistently on targeted post-Critic revision (Attempt 2) and full recovery."""
     async def analyst(prompt, *, deps):
-        return SimpleNamespace(output=await _build_run17_shaped_draft(deps, runtime.single.return_value.output))
+        return SimpleNamespace(output=await _build_run17_shaped_draft(deps, runtime.multi.return_value.output))
 
     critic_calls = 0
 
@@ -2656,7 +2663,7 @@ async def test_targeted_post_critic_revision_blocks_when_critic2_omits_evidence_
     runtime.correction.side_effect = lambda prompt, **kw: SimpleNamespace(output=_cf_a1_correction(json.loads(prompt)))
     runtime.critic.side_effect = critic
 
-    result = await run_route("csv", synthetic_retail_csv)
+    result = await run_route("multi", synthetic_retail_csv)
     assert result["presentation_status"] == "generated", result["reason"]
     assert runtime.correction.await_count == 1
     # Phase 1B repairs Attempt 2's omitted evidence_check_responses via 1 Critic-only retry without a full Analyst retry.

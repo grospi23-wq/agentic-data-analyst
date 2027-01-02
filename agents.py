@@ -15,7 +15,7 @@ from decimal import Decimal
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
-from typing import Callable, Dict, Literal, Optional, Any, Mapping, get_args
+from typing import Callable, Dict, Optional, Any, Mapping, get_args
 
 import numpy as np
 import pandas as pd
@@ -28,7 +28,6 @@ from pydantic_ai.settings import ModelSettings
 import logfire
 from execution_backend import LocalExecBackend, CodeExecutionBackend
 from schema import (
-    AnalysisStrategy,
     AnalystDraft,
     DraftCorrection,
     CriticReport,
@@ -163,8 +162,7 @@ CDO_MODEL = os.getenv("OPENROUTER_CDO_MODEL", DEFAULT_MODEL)
 ANALYST_MODEL = os.getenv("OPENROUTER_ANALYST_MODEL", DEFAULT_MODEL)
 CRITIC_MODEL = os.getenv("OPENROUTER_CRITIC_MODEL", DEFAULT_MODEL)
 
-# --- Heavy: High-capacity planning (CDO) ---
-# Used for complex schema mapping and strategy generation.
+# --- Per-Role Output Limits & Reasoning Effort ---
 DEFAULT_CDO_MAX_TOKENS = 8000
 DEFAULT_ANALYST_MAX_TOKENS = 8000
 DEFAULT_CRITIC_MAX_TOKENS = 5000
@@ -172,14 +170,28 @@ DEFAULT_CORRECTION_MAX_TOKENS = 2000
 MIN_ROLE_MAX_TOKENS = 1000
 MAX_ROLE_MAX_TOKENS = 16000
 _CANONICAL_POSITIVE_INT = re.compile(r"^[1-9][0-9]*$")
+_EXPLICIT_OPENROUTER_MODEL = re.compile(
+    r"^[a-z0-9][a-z0-9._-]*(?:/[a-zA-Z0-9][a-zA-Z0-9._-]*)+(?::[a-zA-Z0-9][a-zA-Z0-9._-]*)?$"
+)
 
-SUPPORTED_REASONING_MODEL = "openai/gpt-5.4-mini"
 ROLE_REASONING_EFFORTS: Mapping[str, tuple[str, ...]] = MappingProxyType({
     "CDO": ("none", "low", "medium", "high"),
     "ANALYST": ("none", "low", "medium", "high"),
-    "CRITIC": ("high",),
+    "CRITIC": ("none", "low", "medium", "high"),
     "CORRECTION": ("none", "low"),
 })
+
+
+def _is_explicit_reasoning_model(model: str) -> bool:
+    """Require an explicit provider/model OpenRouter ID (never openrouter/auto or router aliases)."""
+    return (
+        bool(model)
+        and model.isascii()
+        and len(model) <= 200
+        and model != DEFAULT_MODEL
+        and not model.startswith("openrouter/")
+        and _EXPLICIT_OPENROUTER_MODEL.fullmatch(model) is not None
+    )
 
 
 def _parse_role_max_tokens(env_var: str, default: int) -> int:
@@ -204,78 +216,54 @@ def _parse_role_reasoning_effort(role: str, env_var: str, model_env_var: str, mo
         return None
     allowed = ROLE_REASONING_EFFORTS[role]
     if effort not in allowed:
-        if len(allowed) == 1:
-            raise ValueError(f"{env_var} must be unset or set to {allowed[0]}.")
         raise ValueError(f"{env_var} must be unset or one of: {', '.join(allowed)}.")
-    if model != SUPPORTED_REASONING_MODEL:
-        raise ValueError(f"{env_var} requires {model_env_var}={SUPPORTED_REASONING_MODEL}.")
+    if not _is_explicit_reasoning_model(model):
+        raise ValueError(
+            f"{env_var} requires an explicit {model_env_var} in provider/model format (not {DEFAULT_MODEL})."
+        )
     return effort
 
 
-def _apply_reasoning_effort(settings: ModelSettings, effort: str | None) -> ModelSettings:
+def _role_settings(
+    role: str,
+    *,
+    default_max_tokens: int,
+    effort_env: str,
+    model_env: str,
+    model: str,
+    max_tokens_env: str | None = None,
+) -> ModelSettings:
+    max_tokens = (
+        _parse_role_max_tokens(max_tokens_env, default_max_tokens)
+        if max_tokens_env is not None
+        else default_max_tokens
+    )
+    settings = ModelSettings(max_tokens=max_tokens)
+    effort = _parse_role_reasoning_effort(role, effort_env, model_env, model)
     if effort is not None:
         # OpenAI Chat Completions forwards extra_body as top-level OpenRouter JSON.
         settings["extra_body"] = {"reasoning": {"effort": effort}}
     return settings
 
 
-def _cdo_settings() -> ModelSettings:
-    settings = ModelSettings(max_tokens=DEFAULT_CDO_MAX_TOKENS)
-    effort = _parse_role_reasoning_effort(
-        "CDO", "OPENROUTER_CDO_REASONING_EFFORT", "OPENROUTER_CDO_MODEL", CDO_MODEL
-    )
-    return _apply_reasoning_effort(settings, effort)
-
-
-def _analyst_settings() -> ModelSettings:
-    settings = ModelSettings(
-        max_tokens=_parse_role_max_tokens("OPENROUTER_ANALYST_MAX_TOKENS", DEFAULT_ANALYST_MAX_TOKENS)
-    )
-    effort = _parse_role_reasoning_effort(
-        "ANALYST", "OPENROUTER_ANALYST_REASONING_EFFORT", "OPENROUTER_ANALYST_MODEL", ANALYST_MODEL
-    )
-    return _apply_reasoning_effort(settings, effort)
-
-
-def _correction_settings() -> ModelSettings:
-    settings = ModelSettings(max_tokens=DEFAULT_CORRECTION_MAX_TOKENS)
-    effort = _parse_role_reasoning_effort(
-        "CORRECTION", "OPENROUTER_CORRECTION_REASONING_EFFORT", "OPENROUTER_ANALYST_MODEL", ANALYST_MODEL
-    )
-    return _apply_reasoning_effort(settings, effort)
-
-
-def _critic_settings() -> ModelSettings:
-    settings = ModelSettings(
-        max_tokens=_parse_role_max_tokens("OPENROUTER_CRITIC_MAX_TOKENS", DEFAULT_CRITIC_MAX_TOKENS)
-    )
-    effort = _parse_role_reasoning_effort(
-        "CRITIC", "OPENROUTER_CRITIC_REASONING_EFFORT", "OPENROUTER_CRITIC_MODEL", CRITIC_MODEL
-    )
-    return _apply_reasoning_effort(settings, effort)
-
-
-HEAVY_MODEL = _cdo_settings()
-
 # ---------------------------------------------------------------------------
 # Agent Definitions
 # ---------------------------------------------------------------------------
 
-# Agent 1: Chief Data Officer (Single-Sheet)
-orchestrator_agent: Agent[None, AnalysisStrategy] = Agent(
-    _configured_model(CDO_MODEL),
-    output_type=AnalysisStrategy,
-    system_prompt=load_prompt("cdo_strategy"),
-    model_settings=HEAVY_MODEL,
-)
-
-# Agent 2: Senior Data Analyst
+# Agent 1: Senior Data Analyst (autonomous for single-table; synthesis for relational)
 analyst_agent: Agent[AnalystDeps, AnalystDraft] = Agent(
     _configured_model(ANALYST_MODEL),
     deps_type=AnalystDeps,
     output_type=AnalystDraft,
     system_prompt=load_prompt("analyst_synthesis"),
-    model_settings=_analyst_settings(),
+    model_settings=_role_settings(
+        "ANALYST",
+        default_max_tokens=DEFAULT_ANALYST_MAX_TOKENS,
+        max_tokens_env="OPENROUTER_ANALYST_MAX_TOKENS",
+        effort_env="OPENROUTER_ANALYST_REASONING_EFFORT",
+        model_env="OPENROUTER_ANALYST_MODEL",
+        model=ANALYST_MODEL,
+    ),
 )
 
 # Separate output contract, no Analyst dependencies, conversation history or function tools.
@@ -283,26 +271,45 @@ correction_agent: Agent[None, DraftCorrection] = Agent(
     _configured_model(ANALYST_MODEL, single_request=True),
     output_type=DraftCorrection,
     system_prompt=load_prompt("self_validation"),
-    model_settings=_correction_settings(),
+    model_settings=_role_settings(
+        "CORRECTION",
+        default_max_tokens=DEFAULT_CORRECTION_MAX_TOKENS,
+        effort_env="OPENROUTER_CORRECTION_REASONING_EFFORT",
+        model_env="OPENROUTER_ANALYST_MODEL",
+        model=ANALYST_MODEL,
+    ),
     retries=0,
     output_retries=0,
 )
 
-# Agent 3: Critic / Auditor
+# Agent 2: Critic / Auditor
 critic_agent: Agent[None, CriticReport] = Agent(
     _configured_model(CRITIC_MODEL),
     output_type=CriticReport,
     system_prompt=load_prompt("critic_auditor"),
-    model_settings=_critic_settings(),
+    model_settings=_role_settings(
+        "CRITIC",
+        default_max_tokens=DEFAULT_CRITIC_MAX_TOKENS,
+        max_tokens_env="OPENROUTER_CRITIC_MAX_TOKENS",
+        effort_env="OPENROUTER_CRITIC_REASONING_EFFORT",
+        model_env="OPENROUTER_CRITIC_MODEL",
+        model=CRITIC_MODEL,
+    ),
 )
 
-# Agent 4: Multi-Sheet/SQL CDO
+# Agent 3: Multi-Sheet/SQL Relational CDO (join and relational planning)
 multi_orchestrator_agent: Agent[AgentDeps, MultiSheetStrategy] = Agent(
     _configured_model(CDO_MODEL),
     deps_type=AgentDeps,
     output_type=MultiSheetStrategy,
     system_prompt=load_prompt("cdo_multi_sheet"),
-    model_settings=HEAVY_MODEL,
+    model_settings=_role_settings(
+        "CDO",
+        default_max_tokens=DEFAULT_CDO_MAX_TOKENS,
+        effort_env="OPENROUTER_CDO_REASONING_EFFORT",
+        model_env="OPENROUTER_CDO_MODEL",
+        model=CDO_MODEL,
+    ),
 )
 
 # ---------------------------------------------------------------------------

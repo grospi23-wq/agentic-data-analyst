@@ -133,7 +133,7 @@ async def test_autonomous_single_table_completion_zero_cdo_calls(kind, sources, 
     assert result["pptx_path"] is not None and Path(result["pptx_path"]).is_file()
 
     # Zero CDO calls in autonomous mode.
-    runtime.single.assert_not_called()
+    assert not hasattr(agents, "orchestrator_agent")
     runtime.multi.assert_not_called()
     runtime.analyst.assert_awaited_once()
     runtime.critic.assert_awaited_once()
@@ -151,18 +151,27 @@ async def test_autonomous_single_table_completion_zero_cdo_calls(kind, sources, 
     assert "Hypothesis assessment:" not in first_notes
 
 
-@pytest.mark.parametrize("kind", ["csv", "one"])
-async def test_default_control_route_preserved(kind, sources, runtime):
-    result = await run_analysis_pipeline(sources[kind])
+@pytest.mark.parametrize("kind", ["csv", "one", "selected"])
+async def test_default_single_table_route_uses_autonomous_and_rejects_cdo(kind, sources, runtime):
+    target_sheet = "Sales" if kind == "selected" else None
+    result = await run_analysis_pipeline(sources[kind], target_sheet=target_sheet)
     assert mission_exit_code(result) == 0, result["reason"]
-    assert result["planning_mode"] == "cdo"
-    assert result["strategy"] is not None
-    runtime.single.assert_awaited_once()
+    assert result["route"] == "single-sheet"
+    assert result["planning_mode"] == "autonomous"
+    assert result["strategy"] is None
     runtime.multi.assert_not_called()
     critic_payload = json.loads(runtime.critic.await_args.args[0])
-    assert "planning_mode" not in critic_payload
-    assert [ob["obligation_id"] for ob in critic_payload["obligations"]] == ["H_business", "Q1"]
-    assert [ob.obligation_id for ob in result["analytical_result"].obligations] == ["H_business", "Q1"]
+    assert critic_payload["planning_mode"] == "autonomous"
+    assert critic_payload["obligations"] == []
+    assert result["analytical_result"].obligations == ()
+
+    rejected = await run_analysis_pipeline(sources[kind], target_sheet=target_sheet, planning_mode="cdo")
+    assert mission_exit_code(rejected) == 1
+    assert rejected["route"] == "single-sheet"
+    assert rejected["planning_mode"] == "cdo"
+    assert rejected["analysis_status"] == "incomplete"
+    assert "multi-sheet and sql" in (rejected["reason"] or "").lower()
+    runtime.multi.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -174,7 +183,6 @@ async def test_autonomous_model_facing_context_privacy_eligibility_and_prompt_co
     monkeypatch.setattr(missions, "openrouter_provider", Mock())
     monkeypatch.setattr(missions, "OUTPUT_DIR", tmp_path / "outputs")
     cdo_spy = Mock(side_effect=AssertionError("CDO must not be called in autonomous mode"))
-    monkeypatch.setattr(missions.orchestrator_agent, "run", cdo_spy)
     monkeypatch.setattr(missions.multi_orchestrator_agent, "run", cdo_spy)
 
     path = tmp_path / "Operations.csv"
@@ -322,7 +330,7 @@ async def test_autonomous_rejects_fabricated_obligations_and_empty_assessment(de
     assert mission_exit_code(result) == 1
     assert result["analytical_result"] is None
     assert result["validation_status"] == "failed"
-    runtime.single.assert_not_called()
+    runtime.multi.assert_not_called()
     runtime.critic.assert_not_called()
     if defect == "fabricated_obligation":
         assert "unknown obligation_id" in (result["reason"] or "")
@@ -387,7 +395,7 @@ async def test_autonomous_legitimate_absence_of_consequential_findings(tmp_path,
     assert result["analysis_status"] == "completed"
     assert result["critic_decision"] == "approved"
     assert result["strategy"] is None
-    runtime.single.assert_not_called()
+    runtime.multi.assert_not_called()
     released = result["analytical_result"]
     assert released is not None
     assert released.obligations == ()
@@ -420,7 +428,7 @@ async def test_autonomous_blocks_exploratory_python_citation(sources, runtime):
     assert mission_exit_code(result) == 1
     assert result["analytical_result"] is None
     assert "Exploratory Python" in (result["reason"] or "")
-    runtime.single.assert_not_called()
+    runtime.multi.assert_not_called()
     runtime.critic.assert_not_called()
 
 
@@ -445,7 +453,7 @@ async def test_autonomous_rejects_unsupported_claims_and_surfaces_failed_probes(
     assert mission_exit_code(result) == 1
     assert result["analytical_result"] is None
     assert result["validation_status"] == "failed"
-    runtime.single.assert_not_called()
+    runtime.multi.assert_not_called()
     runtime.critic.assert_not_called()
 
 
@@ -486,7 +494,7 @@ async def test_autonomous_allows_failed_or_invalid_exploratory_probe_with_critic
         assert len(audit["failed_or_undefined"]) == 1
     else:
         assert len(audit["invalid_attempts"]) == 1
-    runtime.single.assert_not_called()
+    runtime.multi.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -573,7 +581,7 @@ async def test_autonomous_critic_rejection_targeted_revision_and_blocker_continu
     )
 
     assert mission_exit_code(result) == 0, result["reason"]
-    runtime.single.assert_not_called()
+    runtime.multi.assert_not_called()
     runtime.analyst.assert_awaited_once()  # Targeted revision reused evidence without re-invoking Analyst.
     runtime.correction.assert_awaited_once()
     assert len(critic_calls) == 2
@@ -666,7 +674,7 @@ async def test_autonomous_critic_rejection_full_recovery_and_evidence_continuity
     )
 
     assert mission_exit_code(result) == 0, result["reason"]
-    runtime.single.assert_not_called()
+    runtime.multi.assert_not_called()
     runtime.correction.assert_not_called()
     assert len(analyst_prompts) == 2
     assert len(critic_calls) == 2
@@ -761,7 +769,7 @@ async def test_autonomous_analytical_completion_without_presentation(kind, sourc
     assert result["pptx_path"] is None
     preview.assert_not_called()
     runtime.presentation.assert_not_called()
-    runtime.single.assert_not_called()
+    runtime.multi.assert_not_called()
     critic_payload = json.loads(runtime.critic.await_args.args[0])
     assert "proposed_presentation" not in critic_payload
     released = result["analytical_result"]
@@ -800,7 +808,6 @@ async def test_autonomous_rejects_multi_sheet_sql_and_invalid_mode_without_fallb
     assert "single-table" in (direct_multi["reason"] or "").lower()
 
     # Zero agent calls on any rejected route/mode (no silent fallback to CDO).
-    runtime.single.assert_not_called()
     runtime.multi.assert_not_called()
     runtime.analyst.assert_not_called()
     runtime.critic.assert_not_called()
@@ -816,7 +823,6 @@ async def test_relational_routes_unchanged_in_default_mode(kind, sources, runtim
     assert "Joined sales" in result["join_audits"]
     assert result["analysis_status"] == "completed"
     runtime.multi.assert_awaited_once()
-    runtime.single.assert_not_called()
     assert [ob.obligation_id for ob in result["analytical_result"].obligations] == [
         "H_business", "H_cross_sheet", "Q1",
     ]
@@ -860,7 +866,7 @@ async def test_autonomous_preserves_excel_population_and_csv_precision_protectio
         render_presentation=False,
     )
     assert mission_exit_code(excel_res) == 0, excel_res["reason"]
-    runtime.single.assert_not_called()
+    runtime.multi.assert_not_called()
     excel_rel = excel_res["analytical_result"]
     assert excel_rel is not None
     assert excel_rel.claims[0].result.value == "100"
@@ -890,7 +896,7 @@ async def test_autonomous_preserves_excel_population_and_csv_precision_protectio
         render_presentation=False,
     )
     assert mission_exit_code(csv_res) == 0, csv_res["reason"]
-    runtime.single.assert_not_called()
+    runtime.multi.assert_not_called()
     csv_rel = csv_res["analytical_result"]
     assert csv_rel is not None
     assert csv_rel.claims[0].result.value == "9007199254740999"
@@ -950,4 +956,4 @@ async def test_autonomous_enforces_application_evidence_checks(tmp_path, runtime
     assert mission_exit_code(result) == 2
     assert result["analysis_status"] == "rejected"
     assert result["analytical_result"] is None
-    runtime.single.assert_not_called()
+    runtime.multi.assert_not_called()

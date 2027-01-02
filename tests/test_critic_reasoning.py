@@ -67,21 +67,54 @@ def load_agents(monkeypatch):
     return load
 
 
-@pytest.mark.parametrize("effort", ["", "medium", "HIGH", " high ", "untrusted-value"])
+@pytest.mark.parametrize("effort", ["", "HIGH", " high ", "xhigh", "untrusted-value"])
 def test_invalid_explicit_effort(load_agents, effort):
     with pytest.raises(ValueError) as exc:
         load_agents(MODEL, effort)
-    assert str(exc.value) == f"{EFFORT} must be unset or set to high."
+    assert str(exc.value) == f"{EFFORT} must be unset or one of: none, low, medium, high."
 
 
-@pytest.mark.parametrize("model", [None, "untrusted-model", "openai/gpt-5.4-mini-20260317"])
+@pytest.mark.parametrize(
+    "model",
+    [
+        None,
+        "openrouter/auto",
+        "openrouter/free",
+        "untrusted-model",
+        " openai/gpt-5.4 ",
+        "openai/",
+        "/gpt-5.4",
+        "openai//gpt-5.4",
+        "openai/gpt-5.4/",
+        "openai/gpt-5.4//mini",
+        "openai/gpt-5.4:",
+        "openai/gpt-5.4::free",
+        "openai/gpt-5.4:free:",
+        "openai/gpt-5.4:free:nitro",
+        "openai/gpt-5.4:/free",
+        "openai/gpt-5.4/:free",
+        "openai/gpt-5.4:free/extra",
+        "openai/:free",
+    ],
+)
 def test_incompatible_explicit_model(load_agents, model):
     with pytest.raises(ValueError) as exc:
         load_agents(model, "high")
-    assert str(exc.value) == f"{EFFORT} requires OPENROUTER_CRITIC_MODEL={MODEL}."
+    assert str(exc.value) == (
+        f"{EFFORT} requires an explicit OPENROUTER_CRITIC_MODEL in provider/model format (not openrouter/auto)."
+    )
 
 
-@pytest.mark.parametrize(("model", "effort"), [(MODEL, "high"), (MODEL, None), (None, None)])
+@pytest.mark.parametrize(("model", "effort"), [
+    (MODEL, "high"),
+    (MODEL, "medium"),
+    ("openai/gpt-5.4", "low"),
+    ("anthropic/claude-sonnet-4", "none"),
+    ("deepseek/deepseek-r1:free", "medium"),
+    ("provider/sub/model:thinking", "high"),
+    (MODEL, None),
+    (None, None),
+])
 async def test_serialized_reasoning_and_role_isolation(load_agents, model, effort):
     requests = []
 
@@ -107,6 +140,7 @@ async def test_serialized_reasoning_and_role_isolation(load_agents, model, effor
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
         agents = load_agents(model, effort, client)
+        assert not hasattr(agents, "orchestrator_agent")
         result = await agents.critic_agent.run("Review this synthetic report.")
         assert isinstance(result.output, CriticReport) and result.output.approved
         critic, = requests
@@ -115,11 +149,11 @@ async def test_serialized_reasoning_and_role_isolation(load_agents, model, effor
         assert critic["messages"][0]["content"] == agents.load_prompt("critic_auditor")
         assert "reasoning_effort" not in critic
         if effort:
-            assert critic["reasoning"] == {"effort": "high"}
+            assert critic["reasoning"] == {"effort": effort}
         else:
             assert "reasoning" not in critic
         for agent, cap in (
-            (agents.orchestrator_agent, 8000), (agents.multi_orchestrator_agent, 8000),
+            (agents.multi_orchestrator_agent, 8000),
             (agents.analyst_agent, 8000), (agents.correction_agent, 2000),
         ):
             before = len(requests)
@@ -161,7 +195,7 @@ def test_invalid_role_effort_rejected_without_echoing_input(load_agents, role_en
         ("OPENROUTER_CORRECTION_REASONING_EFFORT", "OPENROUTER_ANALYST_MODEL", "none"),
     ],
 )
-@pytest.mark.parametrize("bad_model", [None, "untrusted-secret-model", "openai/gpt-5.4-mini-20260317"])
+@pytest.mark.parametrize("bad_model", [None, "openrouter/auto", "openrouter/free", "untrusted-secret-model", "  "])
 def test_incompatible_role_model_rejected_without_echoing_input(
     load_agents, role_env, model_env, valid_effort, bad_model
 ):
@@ -170,12 +204,14 @@ def test_incompatible_role_model_rejected_without_echoing_input(
         env[model_env] = bad_model
     with pytest.raises(ValueError) as exc:
         load_agents(env=env)
-    assert str(exc.value) == f"{role_env} requires {model_env}={MODEL}."
+    assert str(exc.value) == (
+        f"{role_env} requires an explicit {model_env} in provider/model format (not openrouter/auto)."
+    )
     assert "untrusted-secret-model" not in str(exc.value)
 
 
-async def test_all_roles_wire_payloads_recommended_comparison_and_explicit_none(load_agents):
-    """Verify exact outgoing OpenRouter JSON across all five agents, including explicit none vs omitted."""
+async def test_all_roles_wire_payloads_decoupled_models_and_explicit_none(load_agents):
+    """Verify independent models and reasoning efforts across all four active agents, including explicit none vs omitted."""
     requests = []
 
     def respond(request):
@@ -183,12 +219,14 @@ async def test_all_roles_wire_payloads_recommended_comparison_and_explicit_none(
         return httpx.Response(400, json={"error": {"message": "Stop after capture."}})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        # 1. Recommended comparison profile: CDO medium, Analyst medium, Critic high, Correction provider default.
+        # 1. Decoupled Analyst vs Critic models and reasoning efforts:
+        #    Analyst on openai/gpt-5.4 (medium), Critic on openai/gpt-5.4-mini (high),
+        #    relational CDO on anthropic/claude-sonnet-4 (low), Correction inherits Analyst model with provider default.
         agents_rec = load_agents(
             env={
-                "OPENROUTER_CDO_MODEL": MODEL,
-                "OPENROUTER_CDO_REASONING_EFFORT": "medium",
-                "OPENROUTER_ANALYST_MODEL": MODEL,
+                "OPENROUTER_CDO_MODEL": "anthropic/claude-sonnet-4",
+                "OPENROUTER_CDO_REASONING_EFFORT": "low",
+                "OPENROUTER_ANALYST_MODEL": "openai/gpt-5.4",
                 "OPENROUTER_ANALYST_REASONING_EFFORT": "medium",
                 "OPENROUTER_CRITIC_MODEL": MODEL,
                 "OPENROUTER_CRITIC_REASONING_EFFORT": "high",
@@ -196,13 +234,12 @@ async def test_all_roles_wire_payloads_recommended_comparison_and_explicit_none(
             http_client=client,
         )
         checks = [
-            (agents_rec.orchestrator_agent, 8000, {"effort": "medium"}, None),
-            (agents_rec.multi_orchestrator_agent, 8000, {"effort": "medium"}, agents_rec.AgentDeps()),
-            (agents_rec.analyst_agent, 8000, {"effort": "medium"}, agents_rec.AnalystDeps(dfs={})),
-            (agents_rec.correction_agent, 2000, None, None),  # Unset -> omitted (provider default), isolated from Analyst!
-            (agents_rec.critic_agent, 5000, {"effort": "high"}, None),
+            (agents_rec.multi_orchestrator_agent, "anthropic/claude-sonnet-4", 8000, {"effort": "low"}, agents_rec.AgentDeps()),
+            (agents_rec.analyst_agent, "openai/gpt-5.4", 8000, {"effort": "medium"}, agents_rec.AnalystDeps(dfs={})),
+            (agents_rec.correction_agent, "openai/gpt-5.4", 2000, None, None),  # Unset -> omitted (provider default), isolated from Analyst!
+            (agents_rec.critic_agent, MODEL, 5000, {"effort": "high"}, None),
         ]
-        for agent, cap, expected_reasoning, deps in checks:
+        for agent, expected_model, cap, expected_reasoning, deps in checks:
             before = len(requests)
             with pytest.raises(ModelHTTPError, match="status_code: 400"):
                 if deps is not None:
@@ -210,7 +247,7 @@ async def test_all_roles_wire_payloads_recommended_comparison_and_explicit_none(
                 else:
                     await agent.run("Synthetic request.")
             body, = requests[before:]
-            assert body["model"] == MODEL
+            assert body["model"] == expected_model
             assert body["max_completion_tokens"] == cap
             assert "reasoning_effort" not in body
             if expected_reasoning is None:
@@ -227,16 +264,18 @@ async def test_all_roles_wire_payloads_recommended_comparison_and_explicit_none(
             env={
                 "OPENROUTER_CDO_MODEL": MODEL,
                 "OPENROUTER_CDO_REASONING_EFFORT": "none",
-                "OPENROUTER_ANALYST_MODEL": MODEL,
+                "OPENROUTER_ANALYST_MODEL": "openai/gpt-5.4",
                 "OPENROUTER_CORRECTION_REASONING_EFFORT": "none",
+                "OPENROUTER_CRITIC_MODEL": "openai/gpt-5.4",
+                "OPENROUTER_CRITIC_REASONING_EFFORT": "medium",
             },
             http_client=client,
         )
-        for agent, expected_reasoning, deps in (
-            (agents_none.orchestrator_agent, {"effort": "none"}, None),
-            (agents_none.multi_orchestrator_agent, {"effort": "none"}, agents_none.AgentDeps()),
-            (agents_none.analyst_agent, None, agents_none.AnalystDeps(dfs={})),  # Analyst unset -> omitted!
-            (agents_none.correction_agent, {"effort": "none"}, None),
+        for agent, expected_model, expected_reasoning, deps in (
+            (agents_none.multi_orchestrator_agent, MODEL, {"effort": "none"}, agents_none.AgentDeps()),
+            (agents_none.analyst_agent, "openai/gpt-5.4", None, agents_none.AnalystDeps(dfs={})),  # Analyst unset -> omitted!
+            (agents_none.correction_agent, "openai/gpt-5.4", {"effort": "none"}, None),
+            (agents_none.critic_agent, "openai/gpt-5.4", {"effort": "medium"}, None),
         ):
             before = len(requests)
             with pytest.raises(ModelHTTPError, match="status_code: 400"):
@@ -245,6 +284,7 @@ async def test_all_roles_wire_payloads_recommended_comparison_and_explicit_none(
                 else:
                     await agent.run("Synthetic request.")
             body, = requests[before:]
+            assert body["model"] == expected_model
             assert "reasoning_effort" not in body
             if expected_reasoning is None:
                 assert "reasoning" not in body

@@ -20,14 +20,14 @@ EXECUTION_BACKEND=local
 
 ### Role Models and Reasoning Effort
 
-The CDO, Analyst, and Critic default to `openrouter/auto`. Leave the role overrides unset to keep that default. The application sets output token limits by role and leaves sampling parameters such as temperature to the provider.
+The relational CDO (multi-sheet and SQL only), Analyst, and Critic default to `openrouter/auto`. Leave the role overrides unset to keep that default. Single-table CSV and Excel analyses default to autonomous Analyst planning without a CDO call. The application sets output token limits by role and leaves sampling parameters such as temperature to the provider.
 
-To opt in to role-level reasoning effort on `openai/gpt-5.4-mini`, set the corresponding role model and effort variables independently. Both CDO planner routes share CDO settings, and Correction uses `OPENROUTER_ANALYST_MODEL` while keeping its own effort setting and fixed 2,000-token single-request cap:
+To opt in to role-level reasoning effort, set the corresponding role model (to an explicit `provider/model` ID, not `openrouter/auto`) and effort variables independently. Analyst, Critic, and relational CDO can use different models and effort levels independently; Correction uses `OPENROUTER_ANALYST_MODEL` while keeping its own effort setting and fixed 2,000-token single-request cap:
 
 ```env
 OPENROUTER_CDO_MODEL=openai/gpt-5.4-mini
 OPENROUTER_CDO_REASONING_EFFORT=medium
-OPENROUTER_ANALYST_MODEL=openai/gpt-5.4-mini
+OPENROUTER_ANALYST_MODEL=openai/gpt-5.4
 OPENROUTER_ANALYST_REASONING_EFFORT=medium
 OPENROUTER_CRITIC_MODEL=openai/gpt-5.4-mini
 OPENROUTER_CRITIC_REASONING_EFFORT=high
@@ -36,10 +36,9 @@ OPENROUTER_CRITIC_REASONING_EFFORT=high
 
 - Leave any effort variable unset to keep the provider default (distinct from explicit `none`, which sends `{"reasoning": {"effort": "none"}}`).
 - Supported explicit values:
-  - CDO and Analyst: `none`, `low`, `medium`, `high`
-  - Critic: `high` only
+  - Relational CDO, Analyst, and Critic: `none`, `low`, `medium`, `high`
   - Correction: `none`, `low`
-- Empty, malformed, or unsupported values—or enabling reasoning effort with any other model, including `openrouter/auto`—raise a configuration error.
+- Empty, malformed, or unsupported values—or enabling reasoning effort without an explicit `provider/model` ID (such as `openrouter/auto`)—raise a configuration error.
 
 ### Per-Request Maximum Output Tokens
 

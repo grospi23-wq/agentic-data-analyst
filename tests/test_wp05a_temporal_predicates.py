@@ -543,7 +543,6 @@ async def test_transient_failed_temporal_measurement_does_not_block_and_critic_c
         return real_calculate(spec, frame, audit)
 
     monkeypatch.setattr(agents, "calculate", flaky_calculate)
-    runtime.single.return_value.output.primary_questions = ["What are second-half sales?"]
 
     async def analyst(prompt, *, deps):
         ctx = SimpleNamespace(deps=deps)
@@ -586,7 +585,6 @@ async def test_temporal_filtered_claims_publish_end_to_end_with_obligations_and_
         "amount": [Decimal("10"), Decimal("20"), Decimal("40"), Decimal("60"), Decimal("5")],
     }).to_excel(wb, sheet_name="Sales", index=False)
 
-    runtime.single.return_value.output.primary_questions = ["Compare first-half and second-half sales totals."]
     runtime.auto_obligations = False
 
     async def analyst(prompt, *, deps):

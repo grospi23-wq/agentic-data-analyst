@@ -50,7 +50,6 @@ from lib.validation import Attempt, Review, check_claims, immutable_blocker, obl
 from memory_manager import MemoryManager
 from memory_schema import generate_schema_hash, mission_memory_key
 from schema import (
-    AnalysisStrategy,
     AnalystDraft,
     AssertedAssociation,
     AssertedInteraction,
@@ -264,32 +263,43 @@ def test_varying_batch_sizes_catch_mean_of_row_rates_masquerading_as_ratio_of_su
 
 @pytest.mark.parametrize("n,expect_reversal", [(1, True), (3, False)])
 async def test_scripted_end_to_end_decisions_for_operations_i_and_ii(n, expect_reversal, tmp_path, runtime):
-    csv_path = tmp_path / "Operations.csv"
-    batches(n).to_csv(csv_path, index=False)
+    wb_path = tmp_path / "Operations.xlsx"
+    with pd.ExcelWriter(wb_path) as writer:
+        batches(n).to_excel(writer, sheet_name="Operations", index=False)
+        pd.DataFrame({"note_id": [1, 2]}).to_excel(writer, sheet_name="Notes", index=False)
 
     captured_cdo_prompts: list[str] = []
     captured_analyst_prompts: list[str] = []
     captured_critic_payloads: list[dict] = []
 
-    def cdo_script(prompt):
+    def cdo_script(prompt, **_kwargs):
         captured_cdo_prompts.append(prompt)
         # Extract the planning summary TVD to verify planner visibility before strategy generation.
         marker = "PRELIMINARY PLANNING SUMMARY (read-only, non-citable hints):\n"
         assert marker in prompt
-        summary = json.loads(prompt.split(marker, 1)[1])
-        tvd = summary["tables"][0]["category_mix"][0]["tvd"]
+        summary = json.loads(prompt.split(marker, 1)[1].splitlines()[0])
+        ops_table = next(t for t in summary["tables"] if t["table"] == "Operations")
+        tvd = ops_table["category_mix"][0]["tvd"]
         assert tvd == (0.4 if n == 1 else 0.2)
-        return SimpleNamespace(output=AnalysisStrategy(
-            run_outlier_detection=False,
-            target_columns_for_outliers=[],
-            run_correlation_matrix=False,
+        return SimpleNamespace(output=MultiSheetStrategy(
+            analysis_mode="separate",
             business_hypothesis="Team B appears to lead overall on-time rate, which may guide work reallocation.",
             primary_questions=["Compare team on-time rates overall and within workload tiers to inform work allocation."],
             reasoning="Planning summary indicates unequal category mix across team and tier; check stratified rates.",
-            id_like_columns=[],
-            excluded_from_profiling=[],
-            correlation_columns=[],
             specialist_type=SpecialistType.GENERAL,
+            per_sheet_plans=[SheetAnalysisPlan(
+                sheet_name="Operations",
+                should_profile=True,
+                id_like_columns=[],
+                excluded_from_profiling=[],
+                correlation_columns=[],
+                primary_focus="Team on-time rates",
+                run_correlation_matrix=False,
+                run_outlier_detection=False,
+                target_columns_for_outliers=[],
+            )],
+            joins_to_execute=[],
+            cross_sheet_hypothesis="",
             exploration=StrategyExploration(
                 competing_explanation="Unequal case mix across tiers may confound the pooled team comparison.",
                 discriminating_check="Compare ratio_of_sums(on_time, total) by team overall and by (team, tier) jointly.",
@@ -365,11 +375,11 @@ async def test_scripted_end_to_end_decisions_for_operations_i_and_ii(n, expect_r
         return SimpleNamespace(output=CriticReport(approved=True, presentation_approved=True, score=0.92, findings=[]))
 
     runtime.auto_obligations = False
-    runtime.single.side_effect = cdo_script
+    runtime.multi.side_effect = cdo_script
     runtime.analyst.side_effect = analyst_script
     runtime.critic.side_effect = critic_script
 
-    result = await missions.execute_analysis_mission(str(csv_path))
+    result = await missions.execute_multi_sheet_mission(str(wb_path))
     assert result["analysis_status"] == "completed", result["reason"]
     assert result["presentation_status"] == "generated"
     assert result["strategy"].exploration is not None
@@ -852,7 +862,10 @@ async def test_actual_negative_xz_correlation_and_reversed_operand_order_control
 
 async def test_qualitative_obligation_without_sums_or_pearson_needs_no_evidence_checks(sources, runtime):
     runtime.auto_obligations = False
-    runtime.single.return_value.output.primary_questions = ["Which columns are identifiers versus measures?"]
+    multi = runtime.multi.return_value.output
+    multi.analysis_mode = "separate"
+    multi.joins_to_execute = []
+    multi.primary_questions = ["Which columns are identifiers versus measures?"]
 
     async def analyst(prompt, *, deps):
         key = next(k for k, v in deps.evidence.records.items()
@@ -873,7 +886,7 @@ async def test_qualitative_obligation_without_sums_or_pearson_needs_no_evidence_
         ))
 
     runtime.analyst.side_effect = analyst
-    result = await run_route("csv", sources)
+    result = await run_route("multi", sources)
     assert result["presentation_status"] == "generated", result["reason"]
     payload = json.loads(runtime.critic.await_args.args[0])
     assert "evidence_checks" not in payload
@@ -1020,12 +1033,6 @@ async def test_missing_pearson_pair_forces_full_analytical_recovery_never_wordin
             evidence_check_responses=evidence_check_responses_for(payload),
         ))
 
-    runtime.single.return_value.output = AnalysisStrategy(
-        run_outlier_detection=False, target_columns_for_outliers=[], run_correlation_matrix=True,
-        business_hypothesis="Assess x-z relationship.", primary_questions=["How are x and z associated?"],
-        reasoning="Check pairwise associations.", id_like_columns=[], excluded_from_profiling=[],
-        correlation_columns=["x", "y", "z"],
-    )
     runtime.analyst.side_effect = analyst
     runtime.critic.side_effect = critic
 
@@ -1101,11 +1108,6 @@ async def test_scope_wording_correction_on_separate_sums_revalidates_and_recheck
             )],
         ))
 
-    runtime.single.return_value.output = AnalysisStrategy(
-        run_outlier_detection=False, target_columns_for_outliers=[], run_correlation_matrix=False,
-        business_hypothesis="Compare hours.", primary_questions=["Compare worked and paid hours."],
-        reasoning="Compare totals.", id_like_columns=[], excluded_from_profiling=[], correlation_columns=[],
-    )
     runtime.analyst.side_effect = analyst
     runtime.correction.side_effect = correct
     runtime.critic.side_effect = critic
@@ -1130,12 +1132,9 @@ async def test_planning_summary_and_exploration_preserve_route_provenance_and_me
         competing_explanation="Compositional differences across segments could shift totals.",
         discriminating_check="Compare grouped sums across available segments at the source grain.",
     )
-    runtime.single.return_value.output = runtime.single.return_value.output.model_copy(update={"exploration": exp})
     runtime.multi.return_value.output = runtime.multi.return_value.output.model_copy(update={"exploration": exp})
 
-    orig_single = runtime.single.return_value
     orig_multi = runtime.multi.return_value
-    runtime.single.side_effect = lambda prompt, **kw: (captured_cdo.append(prompt) or orig_single)
     runtime.multi.side_effect = lambda prompt, **kw: (captured_cdo.append(prompt) or orig_multi)
 
     orig_analyst = runtime.analyst.side_effect
@@ -1149,19 +1148,23 @@ async def test_planning_summary_and_exploration_preserve_route_provenance_and_me
     result = await run_route(kind, sources)
     assert result["analysis_status"] == "completed", result["reason"]
     assert result["presentation_status"] == "generated"
-    assert len(captured_cdo) == 1
-    assert "PRELIMINARY PLANNING SUMMARY (read-only, non-citable hints):" in captured_cdo[0]
+    if kind in {"multi", "sql"}:
+        assert len(captured_cdo) == 1
+        summary_source = captured_cdo[0]
+        assert "OPTIONAL EXPLORATORY CHECK" in captured_analyst[0]
+        assert exp.competing_explanation in captured_analyst[0]
+    else:
+        assert captured_cdo == []
+        summary_source = captured_analyst[0]
+    assert "PRELIMINARY PLANNING SUMMARY (read-only, non-citable hints):" in summary_source
     # Planning summary computes per original table only (never joined tables).
-    summary_text = captured_cdo[0].split("PRELIMINARY PLANNING SUMMARY (read-only, non-citable hints):\n", 1)[1].splitlines()[0]
+    summary_text = summary_source.split("PRELIMINARY PLANNING SUMMARY (read-only, non-citable hints):\n", 1)[1].splitlines()[0]
     summary = json.loads(summary_text)
     table_names = [t["table"] for t in summary["tables"]]
     assert "Joined sales" not in table_names
     assert "Sales" in table_names
     if kind in {"multi", "sql"}:
         assert "Regions" in table_names
-    # Exploration is passed to Analyst prompt and kept outside Required analytical obligations.
-    assert "OPTIONAL EXPLORATORY CHECK" in captured_analyst[0]
-    assert exp.competing_explanation in captured_analyst[0]
     ob_line = captured_analyst[0].split("\nRequired analytical obligations: ", 1)[1].splitlines()[0]
     assert all("exploration" not in o["obligation_id"] for o in json.loads(ob_line))
 
@@ -1171,7 +1174,7 @@ async def test_exploration_persists_into_retry_prompt_and_may_be_dropped_without
         competing_explanation="Subgroup composition might explain the pooled difference.",
         discriminating_check="Compare grouped totals across segments.",
     )
-    runtime.single.return_value.output = runtime.single.return_value.output.model_copy(update={"exploration": exp})
+    runtime.multi.return_value.output = runtime.multi.return_value.output.model_copy(update={"exploration": exp})
     analyst_prompts: list[str] = []
 
     async def analyst(prompt, *, deps):
@@ -1197,7 +1200,7 @@ async def test_exploration_persists_into_retry_prompt_and_may_be_dropped_without
     runtime.analyst.side_effect = analyst
     runtime.critic.side_effect = critic
 
-    result = await run_route("csv", sources)
+    result = await run_route("multi", sources)
     assert result["presentation_status"] == "generated", result["reason"]
     assert len(analyst_prompts) == 2
     assert "OPTIONAL EXPLORATORY CHECK" in analyst_prompts[0]
@@ -2248,12 +2251,6 @@ async def test_v2_unmeasured_profit_margin_and_unsupported_interaction_force_ana
             )],
         ))
 
-    runtime.single.return_value.output = AnalysisStrategy(
-        run_outlier_detection=False, target_columns_for_outliers=[], run_correlation_matrix=False,
-        business_hypothesis="Verify profit margin.", primary_questions=["What is the profit margin (profit/sales)?"],
-        reasoning="Compare sums and exact profit/sales ratio.", id_like_columns=[],
-        excluded_from_profiling=[], correlation_columns=[],
-    )
     runtime.analyst.side_effect = analyst
     runtime.critic.side_effect = critic
 
@@ -2392,13 +2389,6 @@ async def test_v2_unsupported_interaction_forces_full_analytical_recovery_and_pa
             ],
         ))
 
-    runtime.single.return_value.output = AnalysisStrategy(
-        run_outlier_detection=False, target_columns_for_outliers=[], run_correlation_matrix=True,
-        business_hypothesis="Test regional moderation of x-z association.",
-        primary_questions=["Does the x-z association vary across regions?"],
-        reasoning="Measure overall and region-stratified x-z association.",
-        id_like_columns=[], excluded_from_profiling=[], correlation_columns=["x", "z"],
-    )
     runtime.analyst.side_effect = analyst
     runtime.critic.side_effect = critic
 

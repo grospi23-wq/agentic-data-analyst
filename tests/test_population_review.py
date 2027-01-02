@@ -172,15 +172,16 @@ async def test_runtime_schema_substitution_is_rejected(stage, tmp_path, runtime,
         monkeypatch.setattr(missions, "load_file_discovery", load)
     else:
         original = missions._shared_phase5_synthesis
-        async def synthesize(deps, *args):
+        async def synthesize(deps, *args, **kwargs):
             deps.dfs["Sales"].rename(columns={"amount": "price"}, inplace=True)
-            return await original(deps, *args)
+            return await original(deps, *args, **kwargs)
         monkeypatch.setattr(missions, "_shared_phase5_synthesis", synthesize)
     result = await run_analysis_pipeline(str(path))
     assert result["pptx_path"] is None
     if stage == "backend":
         assert result["preflight"] == "failed"
-        runtime.single.assert_not_called()
+        runtime.multi.assert_not_called()
+        runtime.analyst.assert_not_called()
     else:
         assert result["validation_status"] == "failed" and "reconciled source population" in result["reason"]
     runtime.presentation.assert_not_called()

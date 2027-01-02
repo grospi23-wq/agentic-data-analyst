@@ -101,16 +101,27 @@ def _valid_association_response(payload: dict) -> list[AssociationCheckResponse]
 
 @pytest.mark.parametrize("planning_mode", ["cdo", "autonomous"])
 async def test_k5_omitted_ec1_repaired_by_single_critic_only_retry_both_modes(planning_mode, tmp_path, runtime):
-    csv_path = tmp_path / "InvoicesK5.csv"
-    _sanitized_k5_frame().to_csv(csv_path, index=False)
-
     if planning_mode == "cdo":
-        strategy = runtime.single.return_value.output
-        strategy.business_hypothesis = "Units, sales, and cost move together pairwise."
-        strategy.primary_questions = ["How do units and sales, and sales and cost, correlate?"]
-        strategy.id_like_columns = []
-        strategy.excluded_from_profiling = []
-        strategy.correlation_columns = ["units", "sales", "cost"]
+        source_path = tmp_path / "InvoicesK5.xlsx"
+        with pd.ExcelWriter(source_path) as writer:
+            _sanitized_k5_frame().to_excel(writer, sheet_name="InvoicesK5", index=False)
+            pd.DataFrame({"note_id": [1, 2]}).to_excel(writer, sheet_name="Notes", index=False)
+        multi = runtime.multi.return_value.output
+        multi.analysis_mode = "separate"
+        multi.joins_to_execute = []
+        multi.business_hypothesis = "Units, sales, and cost move together pairwise."
+        multi.primary_questions = ["How do units and sales, and sales and cost, correlate?"]
+        multi.per_sheet_plans = [
+            multi.per_sheet_plans[0].model_copy(update={
+                "sheet_name": "InvoicesK5",
+                "id_like_columns": [],
+                "excluded_from_profiling": [],
+                "correlation_columns": ["units", "sales", "cost"],
+            })
+        ]
+    else:
+        source_path = tmp_path / "InvoicesK5.csv"
+        _sanitized_k5_frame().to_csv(source_path, index=False)
 
     critic_payloads: list[dict] = []
     critic_kwargs: list[dict] = []
@@ -137,9 +148,12 @@ async def test_k5_omitted_ec1_repaired_by_single_critic_only_retry_both_modes(pl
     runtime.analyst.side_effect = analyst
     runtime.critic.side_effect = critic
 
-    result = await missions.execute_analysis_mission(
-        str(csv_path), render_presentation=False, planning_mode=planning_mode
-    )
+    if planning_mode == "cdo":
+        result = await missions.execute_multi_sheet_mission(str(source_path), render_presentation=False)
+    else:
+        result = await missions.execute_analysis_mission(
+            str(source_path), render_presentation=False, planning_mode="autonomous"
+        )
 
     assert result["analysis_status"] == "completed", result["reason"]
     assert result["critic_decision"] == "approved"
@@ -180,17 +194,10 @@ async def test_targeted_post_critic_revision_call_path_repairs_omitted_ec1_in_pl
     csv_path = tmp_path / "InvoicesK5Rev.csv"
     _sanitized_k5_frame().to_csv(csv_path, index=False)
 
-    strategy = runtime.single.return_value.output
-    strategy.business_hypothesis = "Units, sales, and cost correlate pairwise."
-    strategy.primary_questions = ["What are the pairwise correlations among units, sales, and cost?"]
-    strategy.id_like_columns = []
-    strategy.excluded_from_profiling = []
-    strategy.correlation_columns = ["units", "sales", "cost"]
-
     critic_payloads: list[dict] = []
 
     async def analyst(prompt, *, deps):
-        draft = await _k5_analyst_draft(prompt, deps=deps, planning_mode="cdo", table="InvoicesK5Rev")
+        draft = await _k5_analyst_draft(prompt, deps=deps, planning_mode="autonomous", table="InvoicesK5Rev")
         draft.final_report_markdown = draft.final_report_markdown.replace(
             "Direct units-to-cost correlation is neither measured nor asserted.",
             "This pattern holds across every market nationwide while direct units-to-cost correlation is not measured.",

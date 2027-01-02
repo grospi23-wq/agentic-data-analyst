@@ -199,7 +199,8 @@ async def test_empty_override_stops_before_strategy(tmp_path, runtime):
     pop = result["populations"]["Sales"]
     assert (pop.loaded_count, pop.included_count, pop.excluded_count) == (54, 0, 54)
     assert result["preflight"] == "passed" and "zero rows" in result["reason"]
-    runtime.single.assert_not_called()
+    runtime.multi.assert_not_called()
+    runtime.analyst.assert_not_called()
 
 
 @pytest.mark.parametrize("fault", ["none", "wrong_percentage", "entity_claim", "layout_omission"])
@@ -232,7 +233,7 @@ async def test_end_to_end_denominator_and_mandatory_scope(tmp_path, runtime, fau
         break_layout(monkeypatch, omit="limitations")
     result = await run_analysis_pipeline(str(path))
     assert result["profile_results"]["Sales"].missing_data.column_stats["Title"] == {"count": 33, "pct": 73.33}
-    assert '"row_count":45' in runtime.single.await_args.args[0]
+    assert '"row_count":45' in runtime.analyst.await_args.args[0]
     payload = json.loads(json.dumps(runtime.validate.call_args.args[0].review_payload()))
     assert runtime.critic.await_count == int(fault in {"none", "layout_omission"})
     assert payload["populations"]["Sales"]["included_ranges"] == [[2, 46]]
@@ -261,7 +262,8 @@ async def test_preflight_rejects_equal_size_row_substitution(tmp_path, runtime, 
     monkeypatch.setattr(missions, "load_file_discovery", changed)
     result = await run_analysis_pipeline(str(path))
     assert result["preflight"] == "failed"
-    runtime.single.assert_not_called()
+    runtime.multi.assert_not_called()
+    runtime.analyst.assert_not_called()
 
 
 @pytest.mark.parametrize("source", ["csv", "sql"])
@@ -300,9 +302,9 @@ def test_excluded_cells_cannot_change_analytical_schema_or_numeric_inference(tmp
 async def test_source_substitution_after_preflight_blocks_review(tmp_path, runtime, monkeypatch):
     path = workbook_path(tmp_path, footer_sheet)
     synthesize = missions._shared_phase5_synthesis
-    async def change(deps, *args):
+    async def change(deps, *args, **kwargs):
         deps.dfs["Sales"].index = list(reversed(deps.dfs["Sales"].index))
-        return await synthesize(deps, *args)
+        return await synthesize(deps, *args, **kwargs)
     monkeypatch.setattr(missions, "_shared_phase5_synthesis", change)
     result = await run_analysis_pipeline(str(path))
     assert result["preflight"] == "passed" and result["critic_decision"] == "unavailable"

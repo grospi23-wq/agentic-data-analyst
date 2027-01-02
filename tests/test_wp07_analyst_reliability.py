@@ -581,7 +581,6 @@ async def test_end_to_end_multi_attempt_mission_diagnostics_retry_retention_and_
     from pydantic_ai import Agent
     from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart
     from pydantic_ai.models.function import AgentInfo, FunctionModel
-    from schema import AnalysisStrategy, SpecialistType
 
     df = pd.DataFrame({
         "region": ["North", "North", "South", "South"],
@@ -589,19 +588,6 @@ async def test_end_to_end_multi_attempt_mission_diagnostics_retry_retention_and_
     })
     csv_path = tmp_path / "Sales.csv"
     df.to_csv(csv_path, index=False)
-
-    runtime.single.return_value = SimpleNamespace(output=AnalysisStrategy(
-        run_outlier_detection=False,
-        target_columns_for_outliers=[],
-        run_correlation_matrix=False,
-        business_hypothesis="Regional revenue varies.",
-        primary_questions=["Compare regional revenue sums and means."],
-        reasoning="Compare grouped revenue.",
-        id_like_columns=[],
-        excluded_from_profiling=[],
-        correlation_columns=[],
-        specialist_type=SpecialistType.RETAIL,
-    ))
 
     seen_analyst_prompts: list[str] = []
     seen_critic_prompts: list[str] = []
@@ -655,12 +641,7 @@ async def test_end_to_end_multi_attempt_mission_diagnostics_retry_retention_and_
             # AND invalid multi-ref grouped bar chart.
             bad_draft = {
                 "selected_evidence": [r1, r1],
-                "obligations": [
-                    {"obligation_id": "H_business", "status": "answered", "evidence_refs": [r1],
-                     "summary": f"Revenue by region [[{r1}]]."},
-                    {"obligation_id": "Q1", "status": "answered", "evidence_refs": [r1, r2],
-                     "summary": f"Sum [[{r1}]] and mean [[{r2}]]."},
-                ],
+                "obligations": [],
                 "unsupported_claims": [],
                 "material_limitations": [],
                 "validation_notes": ["Measured grouped revenue."],
@@ -692,12 +673,7 @@ async def test_end_to_end_multi_attempt_mission_diagnostics_retry_retention_and_
         r1, r2 = refs[0], refs[1]
         good_draft = {
             "selected_evidence": [r1, r2],
-            "obligations": [
-                {"obligation_id": "H_business", "status": "answered", "evidence_refs": [r1],
-                 "summary": f"Revenue by region [[{r1}]]."},
-                {"obligation_id": "Q1", "status": "answered", "evidence_refs": [r1, r2],
-                 "summary": f"Sum [[{r1}]] and mean [[{r2}]]."},
-            ],
+            "obligations": [],
             "unsupported_claims": [],
             "material_limitations": [],
             "validation_notes": ["Recovered cleanly preserving both grouped findings and split charts."],

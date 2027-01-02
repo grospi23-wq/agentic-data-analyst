@@ -464,26 +464,31 @@ async def test_multi_sheet_mission_propagates_join_audit_to_phase4_profiling(tmp
     assert [o.column for o in inv_profile.outliers] == ["fee"]
 
 
-async def test_single_sheet_mission_respects_explicit_outlier_targets_below_20_distinct(tmp_path, runtime):
+async def test_relational_mission_respects_explicit_outlier_targets_below_20_distinct(tmp_path, runtime):
     source = tmp_path / "small.xlsx"
-    pd.DataFrame({
-        "id": list(range(1, 11)),
-        "revenue": [10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 17.0, 18.0, 500.0],
-        "cost": [5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0],
-    }).to_excel(source, sheet_name="Sales", index=False)
+    with pd.ExcelWriter(source) as writer:
+        pd.DataFrame({
+            "id": list(range(1, 11)),
+            "revenue": [10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 17.0, 18.0, 500.0],
+            "cost": [5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0],
+        }).to_excel(writer, sheet_name="Sales", index=False)
+        pd.DataFrame({"id": [1, 2], "region": ["A", "B"]}).to_excel(writer, sheet_name="Regions", index=False)
 
-    single = runtime.single.return_value.output
-    single.run_outlier_detection = True
-    single.target_columns_for_outliers = ["revenue"]
-    single.run_correlation_matrix = False
-    single.correlation_columns = []
+    multi = runtime.multi.return_value.output
+    multi.analysis_mode = "separate"
+    multi.joins_to_execute = []
+    plan = multi.per_sheet_plans[0]
+    plan.run_outlier_detection = True
+    plan.target_columns_for_outliers = ["revenue"]
+    plan.run_correlation_matrix = False
+    plan.correlation_columns = []
 
     async def analyst(prompt, *, deps):
         row = await measure(SimpleNamespace(deps=deps), "outlier_count", table="Sales", column="revenue")
         return SimpleNamespace(output=draft_for(row["report_refs"][0]))
 
     runtime.analyst.side_effect = analyst
-    result = await missions.execute_analysis_mission(str(source))
+    result = await missions.execute_multi_sheet_mission(str(source))
     assert result["presentation_status"] == "generated", result["reason"]
 
     profile = result["profile_results"]["Sales"]

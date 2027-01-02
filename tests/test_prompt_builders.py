@@ -10,8 +10,6 @@ import pytest
 from prompt_builders import (
     build_analyst_mission_prompt,
     build_retry_prompt,
-    build_self_validation_prompt,
-    build_cdo_single_prompt,
     build_cdo_multisheet_prompt,
 )
 from schema import StrategyExploration
@@ -171,51 +169,6 @@ class TestBuildRetryPrompt:
 
 
 # ---------------------------------------------------------------------------
-# build_self_validation_prompt
-# ---------------------------------------------------------------------------
-
-class TestBuildSelfValidationPrompt:
-    TEMPLATE = "Validation notes:\n{validation_notes}\n\nDraft:\n{draft_narrative}"
-
-    def test_schema_header_prepended(self):
-        result = build_self_validation_prompt(
-            template=self.TEMPLATE,
-            schema_context="Table 'orders'",
-            validation_notes=["step 1", "step 2"],
-            draft_narrative="Draft report here.",
-        )
-        assert result.startswith("CRITICAL — VERIFIED SCHEMA")
-
-    def test_validation_notes_joined_with_newlines(self):
-        result = build_self_validation_prompt(
-            template=self.TEMPLATE,
-            schema_context="ctx",
-            validation_notes=["First validation note.", "Second validation note."],
-            draft_narrative="draft",
-        )
-        assert "First validation note." in result
-        assert "Second validation note." in result
-
-    def test_draft_narrative_injected(self):
-        result = build_self_validation_prompt(
-            template=self.TEMPLATE,
-            schema_context="ctx",
-            validation_notes=[],
-            draft_narrative="Final narrative text.",
-        )
-        assert "Final narrative text." in result
-
-    def test_empty_validation_notes(self):
-        result = build_self_validation_prompt(
-            template=self.TEMPLATE,
-            schema_context="ctx",
-            validation_notes=[],
-            draft_narrative="draft",
-        )
-        assert isinstance(result, str)
-
-
-# ---------------------------------------------------------------------------
 # build_cdo_multisheet_prompt
 # ---------------------------------------------------------------------------
 
@@ -333,13 +286,8 @@ async def test_cdo_memory_context_sent_exactly_once(populated):
         assert request_text.count("UNIQUE_MARK_COL") == 1
 
 
-def test_build_cdo_single_and_multisheet_planning_summary_preserve_first_json_object():
+def test_build_cdo_multisheet_planning_summary_preserves_first_json_object():
     summary = {"citable": False, "tables": [{"table": "Sales", "row_count": 10}]}
-    single = build_cdo_single_prompt("Sales", '{"name":"Sales","row_count":10}', summary)
-    first_single, _ = json.JSONDecoder().raw_decode(single[single.index("{"):])
-    assert first_single == {"name": "Sales", "row_count": 10}
-    assert "PRELIMINARY PLANNING SUMMARY (read-only, non-citable hints):" in single
-
     multi = build_cdo_multisheet_prompt({"sheets": {"Sales": {}}}, "MEMORY", lean_mode=True, planning_summary=summary)
     first_multi, _ = json.JSONDecoder().raw_decode(multi[multi.index("{"):])
     assert first_multi == {"sheets": {"Sales": {}}}

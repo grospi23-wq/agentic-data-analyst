@@ -150,8 +150,8 @@ async def test_strategy_and_excluded_missingness(tmp_path, runtime, sheets):
     multi = runtime.multi.return_value.output
     multi.analysis_mode = "separate"
     multi.joins_to_execute = []
-    plan = runtime.single.return_value.output if sheets == 1 else multi.per_sheet_plans[0]
-    plan.excluded_from_profiling = ["label"]
+    if sheets > 1:
+        multi.per_sheet_plans[0].excluded_from_profiling = ["label"]
     result = await run_analysis_pipeline(str(path))
     assert result["analysis_status"] == "completed" and result["presentation_status"] == "generated"
     profile = result["profile_results"]["Sales"]
@@ -165,14 +165,20 @@ async def test_strategy_and_excluded_missingness(tmp_path, runtime, sheets):
         and e.spec.column == "id" and e.result.value == "2"
         for e in deps.evidence.records.values()
     )
-    prompt = (runtime.single if sheets == 1 else runtime.multi).await_args.args[0]
-    assert "PRIVATE_SAMPLE" not in prompt and "sample_values" not in prompt and "sample_rows" not in prompt
-    payload, _ = json.JSONDecoder().raw_decode(prompt[prompt.index("{"):])
-    sheet = payload if sheets == 1 else payload["sheets"]["Sales"]
+    if sheets == 1:
+        prompt = runtime.analyst.await_args.args[0]
+        assert "PRIVATE_SAMPLE" not in prompt and "sample_values" not in prompt and "sample_rows" not in prompt
+        marker = "DISCOVERY DIAGNOSTIC HINTS"
+        hints_section = prompt[prompt.index(marker):]
+        sheet, _ = json.JSONDecoder().raw_decode(hints_section[hints_section.index("{"):])
+    else:
+        prompt = runtime.multi.await_args.args[0]
+        assert "PRIVATE_SAMPLE" not in prompt and "sample_values" not in prompt and "sample_rows" not in prompt
+        payload, _ = json.JSONDecoder().raw_decode(prompt[prompt.index("{"):])
+        sheet = payload["sheets"]["Sales"]
+        assert ("Lean Context" in prompt) == (sheets > 10)
     fields = {c["name"]: c for c in sheet["columns"]}
     assert sheet["inspected_rows"] == sheet["row_count"] == 3
-    if sheets > 1:
-        assert ("Lean Context" in prompt) == (sheets > 10)
     assert fields["id"]["inferred_role"] == "identifier_candidate"
     assert fields["amount"]["numeric_measurement"] and fields["amount"]["unit_step"] == 1
     assert fields["cost"]["value_family"] == "numeric" and fields["cost"]["profile"] == "numeric"

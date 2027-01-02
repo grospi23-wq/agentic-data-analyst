@@ -67,7 +67,7 @@ The service routes CSV, single-sheet Excel, multi-sheet Excel, and SQL sources t
 flowchart TD
     Input["CLI (main.py) / Gradio GUI (gui.py)"] --> Service["Service Layer (service_layer.py): 50 MB guard, path resolution, route selection"]
     Service --> P1["Phase 1: Deterministic Preflight & Ingestion (CSV/Excel/SQL discovery, population manifests, SHA-256 frame digests, scoped SQLite memory load)"]
-    P1 --> P2["Phase 2: CDO Strategy (LLM Planner: schema metadata, key overlap counts, bounded planning summary; no raw rows)"]
+    P1 --> P2["Phase 2: Planning (Single-table: autonomous Analyst prep; Multi-sheet/SQL: relational CDO join & strategy planning)"]
     P2 --> P3["Phase 3: Relational Joins (multi-sheet/SQL only: pre-merge cardinality check, post-merge lineage & fan-out audit)"]
     P3 --> P4["Phase 4: Deterministic Profiling (missingness, exact Tukey 1.5xIQR outliers, Pearson correlations; omits fanned-out columns)"]
     P4 --> P5["Phase 5: Synthesis, Verification & Review Loop (up to 4 attempts)"]
@@ -133,7 +133,7 @@ uv run python main.py ./workbook.xlsx
 uv run python main.py ./workbook.xlsx --sheet "Q4 Report"
 ```
 
-See [docs/configuration-and-operations.md](docs/configuration-and-operations.md) for per-role model overrides, `openai/gpt-5.4-mini` reasoning effort settings, output token limits, opt-in Logfire/Gradio telemetry, path resolution, and `--refresh-family` memory scoping.
+See [docs/configuration-and-operations.md](docs/configuration-and-operations.md) for independent per-role model and reasoning effort overrides, output token limits, opt-in Logfire/Gradio telemetry, path resolution, and `--refresh-family` memory scoping.
 
 ## Scope and Limitations
 
@@ -150,7 +150,7 @@ See [docs/configuration-and-operations.md](docs/configuration-and-operations.md)
 | `service_layer.py` | 50 MB size guard, path resolution, and route selection |
 | `missions.py` | Six-phase orchestration for single-sheet, multi-sheet, and SQL missions |
 | `agents.py`, `prompt_builders.py`, `prompts/` | Pydantic-AI agent definitions, tool wrappers, and role/domain prompts |
-| `schema.py` | Typed contracts (`AnalysisStrategy`, `MultiSheetStrategy`, `AnalystDraft`, `CriticReport`, `MissionResult`) |
+| `schema.py` | Typed contracts (`MultiSheetStrategy`, `AnalystDraft`, `CriticReport`, `MissionResult`) |
 | `lib/data_discovery_lib.py`, `lib/csv_ingestion.py`, `lib/population.py` | Schema/semantic discovery, strict CSV typing, and Excel row-population manifests |
 | `lib/joins.py`, `lib/frame_integrity.py` | Cardinality-checked relational joins, lineage audits, and SHA-256 frame digests |
 | `lib/measurements.py`, `lib/descriptive_statistics.py`, `lib/grouped_measurements.py` | Exact rational measurement engine and Tukey/Pearson primitives |

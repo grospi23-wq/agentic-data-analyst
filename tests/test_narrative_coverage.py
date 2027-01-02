@@ -116,7 +116,7 @@ async def test_review_and_recovery_paths(mode, runtime, sources, monkeypatch):
             })
             return SimpleNamespace(output=response)
         runtime.correction.side_effect = correct
-    result = await run_route("csv", sources)
+    result = await run_route("multi", sources)
     attempt = runtime.validate.call_args.args[0]
     if mode == "revalidation_fails":
         assert runtime.correction.await_count == 1

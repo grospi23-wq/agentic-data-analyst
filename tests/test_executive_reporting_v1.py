@@ -33,13 +33,14 @@ from lib.report_compiler import compile_report, diagnose_draft, evidence_ref
 from lib.selection import reconcile_selection
 from lib.validation import VALIDATION_SCOPE, describe_claim
 from schema import (
-    AnalysisStrategy,
     AnalystDraft,
     AnalystOutput,
     CriticReport,
     DraftChart,
     DraftObligation,
+    MultiSheetStrategy,
     PresentationSpec,
+    SheetAnalysisPlan,
     SlideContent,
     SpecialistType,
     TableSpec,
@@ -107,14 +108,13 @@ def build_reference_decision_csv(path: Path) -> Path:
 
 
 async def run_reference_decision_mission(csv_path: Path, runtime):
-    """Run the reference decision example end-to-end through missions.execute_analysis_mission."""
-    runtime.single.return_value.output = AnalysisStrategy(
-        id_like_columns=[],
-        excluded_from_profiling=[],
-        correlation_columns=["on_time_cases", "total_cases"],
-        run_outlier_detection=False,
-        target_columns_for_outliers=[],
-        run_correlation_matrix=False,
+    """Run the reference decision example end-to-end through missions.execute_multi_sheet_mission."""
+    wb_path = csv_path.with_suffix(".xlsx")
+    with pd.ExcelWriter(wb_path) as writer:
+        pd.read_csv(csv_path).to_excel(writer, sheet_name="ServiceCases", index=False)
+        pd.DataFrame({"note_id": [1, 2]}).to_excel(writer, sheet_name="Notes", index=False)
+    runtime.multi.return_value.output = MultiSheetStrategy(
+        analysis_mode="separate",
         business_hypothesis="Reassigning cases from Team A to Team B would improve overall on-time performance.",
         primary_questions=[
             "How do overall and workload-stratified on-time rates compare across teams?",
@@ -122,6 +122,19 @@ async def run_reference_decision_mission(csv_path: Path, runtime):
         ],
         reasoning="Compare overall and workload-adjusted ratio-of-sums on-time rates.",
         specialist_type=SpecialistType.GENERAL,
+        per_sheet_plans=[SheetAnalysisPlan(
+            sheet_name="ServiceCases",
+            should_profile=True,
+            id_like_columns=[],
+            excluded_from_profiling=[],
+            correlation_columns=["on_time_cases", "total_cases"],
+            primary_focus="On-time rate comparison",
+            run_correlation_matrix=False,
+            run_outlier_detection=False,
+            target_columns_for_outliers=[],
+        )],
+        joins_to_execute=[],
+        cross_sheet_hypothesis="",
     )
 
     async def analyst(prompt, *, deps):
@@ -201,7 +214,7 @@ async def run_reference_decision_mission(csv_path: Path, runtime):
 
     runtime.analyst.side_effect = analyst
     runtime.critic.return_value.output = CriticReport(approved=True, presentation_approved=True, score=0.94, findings=[])
-    return await missions.execute_analysis_mission(str(csv_path))
+    return await missions.execute_multi_sheet_mission(str(wb_path))
 
 
 def build_stress_csv(path: Path) -> Path:
@@ -243,13 +256,12 @@ def build_stress_csv(path: Path) -> Path:
 
 async def run_stress_mission(csv_path: Path, runtime):
     """Run the 32-claim, 103-citation, 3-chart, 5-obligation stress scenario through the product path."""
-    runtime.single.return_value.output = AnalysisStrategy(
-        id_like_columns=[],
-        excluded_from_profiling=[],
-        correlation_columns=["metric_a", "metric_b"],
-        run_outlier_detection=False,
-        target_columns_for_outliers=[],
-        run_correlation_matrix=False,
+    wb_path = csv_path.with_suffix(".xlsx")
+    with pd.ExcelWriter(wb_path) as writer:
+        pd.read_csv(csv_path).to_excel(writer, sheet_name="StressOps", index=False)
+        pd.DataFrame({"note_id": [1, 2]}).to_excel(writer, sheet_name="Notes", index=False)
+    runtime.multi.return_value.output = MultiSheetStrategy(
+        analysis_mode="separate",
         business_hypothesis="Metric_a totals differ more across regions than across periods, while metric_b is concentrated in one channel.",
         primary_questions=[
             "How do metric_a totals compare across regions?",
@@ -259,6 +271,19 @@ async def run_stress_mission(csv_path: Path, runtime):
         ],
         reasoning="Compare orthogonal regional, temporal, channel, and secondary metric aggregates.",
         specialist_type=SpecialistType.GENERAL,
+        per_sheet_plans=[SheetAnalysisPlan(
+            sheet_name="StressOps",
+            should_profile=True,
+            id_like_columns=[],
+            excluded_from_profiling=[],
+            correlation_columns=["metric_a", "metric_b"],
+            primary_focus="Stress metric comparison",
+            run_correlation_matrix=False,
+            run_outlier_detection=False,
+            target_columns_for_outliers=[],
+        )],
+        joins_to_execute=[],
+        cross_sheet_hypothesis="",
     )
 
     async def analyst(prompt, *, deps):
@@ -400,7 +425,7 @@ async def run_stress_mission(csv_path: Path, runtime):
         )
 
     runtime.critic.side_effect = critic_side_effect
-    return await missions.execute_analysis_mission(str(csv_path))
+    return await missions.execute_multi_sheet_mission(str(wb_path))
 
 
 # ---------------------------------------------------------------------------

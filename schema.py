@@ -35,20 +35,6 @@ class StrategyExploration(BaseModel):
     )
 
 
-class AnalysisStrategy(BaseModel):
-    run_outlier_detection: bool
-    target_columns_for_outliers: List[str]
-    run_correlation_matrix: bool
-    business_hypothesis: str
-    primary_questions: List[str]
-    reasoning: str
-    id_like_columns: List[str]
-    excluded_from_profiling: List[str]
-    correlation_columns: List[str]
-    specialist_type: SpecialistType = SpecialistType.GENERAL
-    exploration: Optional[StrategyExploration] = None
-
-
 UnitScore = Annotated[float, Field(ge=0, le=1, allow_inf_nan=False, strict=True)]
 ValueTier = Literal["low_value", "moderate_value", "high_value"]
 
@@ -842,6 +828,28 @@ class PresentationSpec(BaseModel):
 
 MissionRoute = Literal["single-sheet", "multi-sheet", "sql", "undetermined"]
 PlanningMode = Literal["cdo", "autonomous"]
+VALID_PLANNING_MODES: tuple[PlanningMode, ...] = ("cdo", "autonomous")
+
+
+def default_planning_mode(route: MissionRoute) -> PlanningMode:
+    """Resolve the default planning mode for a route: autonomous for single-table, CDO for relational."""
+    return "autonomous" if route == "single-sheet" else "cdo"
+
+
+def resolve_planning_mode(
+    route: MissionRoute,
+    planning_mode: PlanningMode | None = None,
+) -> tuple[PlanningMode, str | None]:
+    """Resolve and validate planning_mode against a mission route without silent fallback."""
+    if planning_mode is None:
+        return default_planning_mode(route), None
+    if planning_mode not in VALID_PLANNING_MODES:
+        return default_planning_mode(route), "Unsupported planning mode. Use 'cdo' or 'autonomous'."
+    if route == "single-sheet" and planning_mode == "cdo":
+        return planning_mode, "CDO planning mode applies only to multi-sheet and SQL analyses."
+    if route in {"multi-sheet", "sql"} and planning_mode == "autonomous":
+        return planning_mode, "Autonomous planning mode applies only to single-table CSV and Excel analyses."
+    return planning_mode, None
 
 
 class MissionResult(TypedDict):
@@ -875,11 +883,12 @@ def mission_result(
     route: MissionRoute,
     source_error: str | None = None,
     *,
-    planning_mode: PlanningMode = "cdo",
+    planning_mode: PlanningMode | None = None,
 ) -> MissionResult:
+    resolved_mode = default_planning_mode(route) if planning_mode is None else planning_mode
     return MissionResult(
         memory_status="not_used", memory_notices=[], analytical_result=None,
-        route=route, planning_mode=planning_mode, backend=None,
+        route=route, planning_mode=resolved_mode, backend=None,
         preflight="failed" if source_error else "not_run", analysis_status="incomplete",
         validation_status="not_checked", critic_decision="unavailable", critic_score=None, presentation_status="skipped",
         revision_history=[], measurement_replay=[], pptx_path=None, narrative="", reason=source_error, strategy=None, profile_results={}, populations={}, join_audits={}, join_failure=None,

@@ -64,7 +64,7 @@ def load_agents(monkeypatch):
 
 def test_default_production_limits_preserved(load_agents):
     agents = load_agents()
-    assert agents.orchestrator_agent.model_settings == {"max_tokens": 8000}
+    assert not hasattr(agents, "orchestrator_agent")
     assert agents.multi_orchestrator_agent.model_settings == {"max_tokens": 8000}
     assert agents.analyst_agent.model_settings == {"max_tokens": 8000}
     assert agents.critic_agent.model_settings == {"max_tokens": 5000}
@@ -90,7 +90,6 @@ def test_valid_normal_and_boundary_overrides_preserve_role_isolation(
     agents = load_agents(env={env_var: value})
     assert agents.analyst_agent.model_settings == {"max_tokens": expected_analyst}
     assert agents.critic_agent.model_settings == {"max_tokens": expected_critic}
-    assert agents.orchestrator_agent.model_settings == {"max_tokens": 8000}
     assert agents.multi_orchestrator_agent.model_settings == {"max_tokens": 8000}
     assert agents.correction_agent.model_settings == {"max_tokens": 2000}
 
@@ -143,14 +142,14 @@ def test_critic_override_preserves_reasoning_effort_validation(load_agents):
         "extra_body": {"reasoning": {"effort": "high"}},
     }
     assert agents.analyst_agent.model_settings == {"max_tokens": 16000}
-    assert agents.orchestrator_agent.model_settings == {"max_tokens": 8000}
+    assert agents.multi_orchestrator_agent.model_settings == {"max_tokens": 8000}
     assert agents.correction_agent.model_settings == {"max_tokens": 2000}
 
-    with pytest.raises(ValueError, match="OPENROUTER_CRITIC_REASONING_EFFORT must be unset or set to high"):
+    with pytest.raises(ValueError, match="OPENROUTER_CRITIC_REASONING_EFFORT must be unset or one of: none, low, medium, high"):
         load_agents(
             env={
                 "OPENROUTER_CRITIC_MODEL": GPT54_MINI,
-                EFFORT_ENV: "medium",
+                EFFORT_ENV: "xhigh",
                 CRITIC_ENV: "16000",
             }
         )
@@ -176,7 +175,6 @@ async def test_effective_serialized_requests_and_role_isolation(load_agents):
             http_client=client,
         )
         expected = [
-            (agents.orchestrator_agent, 8000, False, None),
             (agents.multi_orchestrator_agent, 8000, False, None),
             (agents.analyst_agent, 16000, False, agents.AnalystDeps(dfs={})),
             (agents.correction_agent, 2000, False, None),
@@ -306,7 +304,7 @@ def test_dotenv_isolation_and_process_env_precedence(tmp_path):
         "import json, agents; "
         "print(json.dumps({'analyst': agents.analyst_agent.model_settings['max_tokens'], "
         "'critic': agents.critic_agent.model_settings['max_tokens'], "
-        "'cdo': agents.orchestrator_agent.model_settings['max_tokens'], "
+        "'cdo': agents.multi_orchestrator_agent.model_settings['max_tokens'], "
         "'correction': agents.correction_agent.model_settings['max_tokens']}))"
     )
     base_env = {

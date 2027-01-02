@@ -24,13 +24,14 @@ from lib.critic_review import critic_review_payload
 from lib.report_compiler import compile_report, evidence_ref
 from lib.validation import Attempt, Evidence, EvidenceLedger, check_claims, immutable_blocker
 from schema import (
-    AnalysisStrategy,
     AnalystDraft,
     BlockingFindingResolution,
     CriticalFinding,
     CriticReport,
     DraftObligation,
+    MultiSheetStrategy,
     RevisionRewrite,
+    SheetAnalysisPlan,
     SpecialistType,
 )
 from service_layer import run_analysis_pipeline
@@ -84,25 +85,39 @@ async def test_measure_table_rejects_unexpected_required_kwarg():
 # ---------------------------------------------------------------------------
 
 async def test_k4_pattern_invalid_grouped_iqr_recovers_in_attempt1_and_never_waives_obligations(tmp_path, runtime):
-    csv_path = tmp_path / "shipments.csv"
-    pd.DataFrame({
-        "hub": ["North", "North", "South", "South"],
-        "carrier": ["Oak", "Pine", "Oak", "Pine"],
-        "service": ["priority", "standard", "priority", "standard"],
-        "transit_days": [2, 4, 2, 6],
-        "promised_days": [2, 4, 2, 4],
-    }).to_csv(csv_path, index=False)
+    wb_path = tmp_path / "shipments.xlsx"
+    with pd.ExcelWriter(wb_path) as writer:
+        pd.DataFrame({
+            "hub": ["North", "North", "South", "South"],
+            "carrier": ["Oak", "Pine", "Oak", "Pine"],
+            "service": ["priority", "standard", "priority", "standard"],
+            "transit_days": [2, 4, 2, 6],
+            "promised_days": [2, 4, 2, 4],
+        }).to_excel(writer, sheet_name="shipments", index=False)
+        pd.DataFrame({"note_id": [1, 2]}).to_excel(writer, sheet_name="notes", index=False)
 
-    runtime.single.return_value.output = AnalysisStrategy(
-        run_outlier_detection=False, target_columns_for_outliers=[], run_correlation_matrix=False,
+    runtime.multi.return_value.output = MultiSheetStrategy(
+        analysis_mode="separate",
         business_hypothesis="Transit times vary by hub, carrier, and service.",
         primary_questions=[
             "How do median transit days vary by hub and service?",
             "What is overall transit_days IQR?",
         ],
         reasoning="Compare transit_days across operational groupings and inspect dispersion.",
-        id_like_columns=[], excluded_from_profiling=[], correlation_columns=[],
         specialist_type=SpecialistType.LOGISTICS,
+        per_sheet_plans=[SheetAnalysisPlan(
+            sheet_name="shipments",
+            should_profile=True,
+            id_like_columns=[],
+            excluded_from_profiling=[],
+            correlation_columns=[],
+            primary_focus="Transit times",
+            run_correlation_matrix=False,
+            run_outlier_detection=False,
+            target_columns_for_outliers=[],
+        )],
+        joins_to_execute=[],
+        cross_sheet_hypothesis="",
     )
     runtime.auto_obligations = False
     critic_payloads: list[dict] = []
@@ -155,7 +170,7 @@ async def test_k4_pattern_invalid_grouped_iqr_recovers_in_attempt1_and_never_wai
     runtime.analyst.side_effect = analyst
     runtime.critic.side_effect = critic
 
-    result = await run_analysis_pipeline(str(csv_path), planning_mode="cdo", render_presentation=False)
+    result = await run_analysis_pipeline(str(wb_path), planning_mode="cdo", render_presentation=False)
     assert result["analysis_status"] == "completed", result["reason"]
     assert runtime.analyst.await_count == 1 and runtime.critic.await_count == 1
     assert result["measurement_replay"] == []
@@ -188,7 +203,7 @@ async def test_k4_pattern_invalid_grouped_iqr_recovers_in_attempt1_and_never_wai
     runtime.analyst.reset_mock()
     runtime.critic.reset_mock()
     runtime.analyst.side_effect = analyst_unresolved_q2
-    blocked = await run_analysis_pipeline(str(csv_path), planning_mode="cdo", render_presentation=False)
+    blocked = await run_analysis_pipeline(str(wb_path), planning_mode="cdo", render_presentation=False)
     assert blocked["analysis_status"] == "incomplete"
     assert blocked["reason"] == "Analytical obligation Q2 is unresolved."
     runtime.critic.assert_not_called()
@@ -279,24 +294,38 @@ async def test_k5_pattern_text_date_failure_no_replay_loop_and_phase1b_critic_re
 # ---------------------------------------------------------------------------
 
 async def test_k6_pattern_invalid_grouped_outliers_reach_critic_and_phase1a_catches_contradiction(tmp_path, runtime):
-    csv_path = tmp_path / "invoices.csv"
-    pd.DataFrame({
-        "channel": ["mkt", "partner", "direct", "mkt", "partner", "direct"],
-        "sales_region": ["Central", "Central", "Central", "West", "West", "West"],
-        "net_sales_usd": [500, 480, 420, 410, 300, 350],
-        "total_cost_usd": [300, 450, 290, 280, 260, 200],
-    }).to_csv(csv_path, index=False)
+    wb_path = tmp_path / "invoices.xlsx"
+    with pd.ExcelWriter(wb_path) as writer:
+        pd.DataFrame({
+            "channel": ["mkt", "partner", "direct", "mkt", "partner", "direct"],
+            "sales_region": ["Central", "Central", "Central", "West", "West", "West"],
+            "net_sales_usd": [500, 480, 420, 410, 300, 350],
+            "total_cost_usd": [300, 450, 290, 280, 260, 200],
+        }).to_excel(writer, sheet_name="invoices", index=False)
+        pd.DataFrame({"note_id": [1, 2]}).to_excel(writer, sheet_name="notes", index=False)
 
-    runtime.single.return_value.output = AnalysisStrategy(
-        run_outlier_detection=False, target_columns_for_outliers=[], run_correlation_matrix=False,
+    runtime.multi.return_value.output = MultiSheetStrategy(
+        analysis_mode="separate",
         business_hypothesis="Channel-region cells differ on total sales, cost, and outlier concentration.",
         primary_questions=[
             "Which channel-region cells lead and lag on net sales and total cost?",
             "How many high-value outlier invoices appear in the mkt channel?",
         ],
         reasoning="Compare grouped sales/cost and check filtered channel outliers.",
-        id_like_columns=[], excluded_from_profiling=[], correlation_columns=[],
         specialist_type=SpecialistType.RETAIL,
+        per_sheet_plans=[SheetAnalysisPlan(
+            sheet_name="invoices",
+            should_profile=True,
+            id_like_columns=[],
+            excluded_from_profiling=[],
+            correlation_columns=[],
+            primary_focus="Channel-region totals",
+            run_correlation_matrix=False,
+            run_outlier_detection=False,
+            target_columns_for_outliers=[],
+        )],
+        joins_to_execute=[],
+        cross_sheet_hypothesis="",
     )
     runtime.auto_obligations = False
     analyst_calls = 0
@@ -415,7 +444,7 @@ async def test_k6_pattern_invalid_grouped_outliers_reach_critic_and_phase1a_catc
     # Force full recovery on Attempt 3 by making correction unavailable (isolating Attempt 1 -> 2 -> 3 flow).
     runtime.correction.side_effect = RuntimeError("No targeted edit")
 
-    result = await run_analysis_pipeline(str(csv_path), planning_mode="cdo", render_presentation=False)
+    result = await run_analysis_pipeline(str(wb_path), planning_mode="cdo", render_presentation=False)
     assert result["analysis_status"] == "completed", result["reason"]
     # Attempt 1 was NOT killed by immutable_blocker; Q2 unresolved triggered retry, Attempt 2 reached Critic
     # where Phase 1A caught K6 contradiction, Attempt 3 fixed it and published!
@@ -543,7 +572,7 @@ async def test_k7_clean_run_omits_measurement_audit_when_no_uncited_or_failed_ca
     runtime.analyst.side_effect = analyst
     runtime.critic.side_effect = critic
 
-    result = await run_analysis_pipeline(str(csv_path), planning_mode="cdo", render_presentation=False)
+    result = await run_analysis_pipeline(str(csv_path), render_presentation=False)
     assert result["analysis_status"] == "completed", result["reason"]
     assert "measurement_audit" not in critic_payloads[0]
 

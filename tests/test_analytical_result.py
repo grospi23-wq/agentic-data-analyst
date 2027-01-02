@@ -47,7 +47,10 @@ async def test_analysis_only_is_reviewed_and_detached(kind, sources, runtime, mo
     assert released.claims[0].evidence_id in attempt.review_payload()["evidence"]
     assert payload["cited_claims"][0]["evidence_id"] == released.claims[0].evidence_id
     assert payload["review_digest"] == attempt.digest()
-    assert released.obligations[0].claim_refs == [1]
+    if kind in {"multi", "sql"}:
+        assert released.obligations[0].claim_refs == [1]
+    else:
+        assert released.obligations == ()
     assert released.critic_warnings == (warning(),)
     assert released.population_limitations and released.populations["Sales"].included_count == 2
     assert released.source_fingerprints == attempt.evidence.source_fingerprints
@@ -57,7 +60,8 @@ async def test_analysis_only_is_reviewed_and_detached(kind, sources, runtime, mo
         assert released.join_audits["Joined sales"].actual_rows == 2
         assert released.join_limitations == tuple(payload["report"]["join_limitations"])
     before = released.model_dump_json()
-    attempt.report.obligations[0].claim_refs.clear()
+    if attempt.report.obligations:
+        attempt.report.obligations[0].claim_refs.clear()
     attempt.evidence.source_fingerprints.clear()
     result["populations"].clear()
     assert released.model_dump_json() == before and attempt.paired_decision() is None
@@ -70,11 +74,6 @@ async def test_mixed_pearson_proposals_do_not_lose_verified_claims(tmp_path, run
         "cnt": [10, 20, 30, 40, 50], "temp": [1, 2, 3, 4, 5], "wind": [6, 5, 4, 3, 2],
         "hum": [2, 3, 1, 3, 2], "feels": [5, 7, 9, 11, 13],
     }).to_csv(path, index=False)
-    strategy = runtime.single.return_value.output
-    strategy.business_hypothesis = "Temperature and demand move together."
-    strategy.primary_questions = ["How do weather measurements relate to demand?"]
-    strategy.correlation_columns = ["temp", "cnt"]
-    strategy.id_like_columns = strategy.excluded_from_profiling = []
 
     async def analyst(prompt, *, deps):
         refs = []
@@ -97,10 +96,7 @@ async def test_mixed_pearson_proposals_do_not_lose_verified_claims(tmp_path, run
             "selected_evidence": refs[:1], "validation_notes": ["PRIVATE_DIAGNOSTIC"],
             "hypothesis_validation": f"Positive sample association [[{refs[0]}]].",
             "final_report_markdown": text, "material_limitations": ["Associations do not establish causality."],
-            "obligations": [
-                {"obligation_id": oid, "status": "answered", "summary": text, "evidence_refs": refs}
-                for oid in ("H_business", "Q1")
-            ],
+            "obligations": [],
             "presentation_plan": {"lead_chart_index": 1, "obligation_chart_indices": {"H_business": 1, "Q1": 1}},
             "charts": proposals,
         }))
@@ -243,7 +239,7 @@ async def test_analysis_only_fails_closed(fault, sources, runtime, monkeypatch):
                 attempt.review = missions.Review("0" * 64, attempt.review.decision_json)
             return attempt
         monkeypatch.setattr(missions, "_shared_phase5_synthesis", change)
-    result = await run_analysis_pipeline(sources["csv"], render_presentation=False)
+    result = await run_analysis_pipeline(sources["multi" if fault == "omitted" else "csv"], render_presentation=False)
     assert mission_exit_code(result) == (2 if fault == "rejected" else 1)
     assert result["analytical_result"] is None and result["pptx_path"] is None
     runtime.presentation.assert_not_called()
@@ -271,10 +267,6 @@ async def test_presentation_veto_withholds_series_even_when_mechanically_valid(r
 async def test_inexact_chart_integer_keeps_exact_analytical_evidence(tmp_path, runtime):
     path = tmp_path / "Totals.csv"
     pd.DataFrame({"amount": [9007199254740992, 1]}).to_csv(path, index=False)
-    strategy = runtime.single.return_value.output
-    strategy.correlation_columns = strategy.id_like_columns = strategy.excluded_from_profiling = []
-    strategy.business_hypothesis = "The total is positive."
-    strategy.primary_questions = ["How much was recorded?"]
 
     async def analyst(prompt, *, deps):
         row = await measure(SimpleNamespace(deps=deps), "sum", table="Totals", column="amount")
